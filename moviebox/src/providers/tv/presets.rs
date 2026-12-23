@@ -53,6 +53,7 @@ pub fn iptv_language_url(code: &str) -> String {
 pub fn builtin_language_presets() -> Vec<TvPlaylistSource> {
     let langs = [
         ("Hindi", "hin", true),
+        ("English", "eng", false),
         ("Tamil", "tam", false),
         ("Telugu", "tel", false),
         ("Malayalam", "mal", false),
@@ -60,6 +61,9 @@ pub fn builtin_language_presets() -> Vec<TvPlaylistSource> {
         ("Punjabi", "pan", false),
         ("Marathi", "mar", false),
         ("Urdu", "urd", false),
+        ("Spanish", "spa", false),
+        ("French", "fra", false),
+        ("Arabic", "ara", false),
     ];
     langs
         .into_iter()
@@ -72,7 +76,21 @@ pub fn builtin_language_presets() -> Vec<TvPlaylistSource> {
 }
 
 pub fn fallback_countries() -> Vec<IptvCountry> {
-    let entries = [("India", "IN", "🇮🇳")];
+    let entries = [
+        ("India", "IN", "🇮🇳"),
+        ("United States", "US", "🇺🇸"),
+        ("United Kingdom", "GB", "🇬🇧"),
+        ("Canada", "CA", "🇨🇦"),
+        ("Australia", "AU", "🇦🇺"),
+        ("Germany", "DE", "🇩🇪"),
+        ("France", "FR", "🇫🇷"),
+        ("Japan", "JP", "🇯🇵"),
+        ("South Korea", "KR", "🇰🇷"),
+        ("Brazil", "BR", "🇧🇷"),
+        ("Pakistan", "PK", "🇵🇰"),
+        ("Bangladesh", "BD", "🇧🇩"),
+        ("United Arab Emirates", "AE", "🇦🇪"),
+    ];
     entries
         .into_iter()
         .map(|(name, code, flag)| IptvCountry {
@@ -127,11 +145,7 @@ pub async fn fetch_iptv_countries() -> Result<Vec<IptvCountry>, String> {
 
 pub fn parse_countries_json(raw: &str) -> Result<Vec<IptvCountry>, String> {
     let mut list: Vec<IptvCountry> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-    list.retain(|c| !c.name.trim().is_empty() && c.code.trim().eq_ignore_ascii_case("IN"));
-    list.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-    });
+    list.retain(|c| !c.name.trim().is_empty() && !c.code.trim().is_empty());
+    list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     Ok(list)
 }

@@ -558,6 +558,8 @@ fn mpv_command(
     command.arg(format!("{prefix}demuxer-max-back-bytes={back_bytes}"));
     command.arg(format!("{prefix}demuxer-readahead-secs=120"));
     command.arg(format!("{prefix}demuxer-lavf-buffersize=1048576"));
+    command.arg(format!("{prefix}demuxer-lavf-probesize=1048576"));
+    command.arg(format!("{prefix}demuxer-lavf-analyzeduration=2"));
     command.arg(format!("{prefix}stream-buffer-size=4M"));
     if is_dash {
         command.arg(format!("{prefix}ytdl=yes"));

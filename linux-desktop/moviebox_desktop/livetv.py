@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import http.server
 import json
@@ -60,8 +61,11 @@ SONY_USER_AGENT = (
 
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _M3U8_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
-_MPD_BASEURL_RE = re.compile(r"(<BaseURL[^>]*>)(https?://[^<]+)(</BaseURL>)", re.IGNORECASE)
+_MPD_BASEURL_RE = re.compile(r"(<BaseURL[^>]*>)([^<]+)(</BaseURL>)", re.IGNORECASE)
+_MPD_OPEN_TAG_RE = re.compile(r"(<MPD\b[^>]*>)", re.IGNORECASE)
 _MPD_ATTR_URL_RE = re.compile(r'(\b(?:media|initialization|sourceURL)=")(https?://[^"]+)(")', re.IGNORECASE)
+_HDNEA_EXP_RE = re.compile(r"(?:^|~)exp=(\d+)")
+_SAFE_EXT_RE = re.compile(r"\.(m3u8|m3u|mpd|ts|m4s|m4a|m4v|mp4|aac|key|vtt|cmfv|cmfa|webm|mkv)$", re.IGNORECASE)
 
 # Muted, aesthetic badge hues for channel monogram fallbacks
 _BADGE_COLORS: list[tuple[float, float, float]] = [
@@ -137,11 +141,49 @@ def _extract_hdnea_token(text: str) -> str | None:
     return None
 
 
+def _is_hdnea_expired(token: str | None, margin_sec: int = 120) -> bool:
+    if not token:
+        return True
+    m = _HDNEA_EXP_RE.search(token)
+    if not m:
+        return False
+    try:
+        exp = int(m.group(1))
+        return exp <= int(time.time()) + margin_sec
+    except ValueError:
+        return False
+
+
+def _replace_hdnea(url: str, token: str | None) -> str:
+    if not token:
+        return url
+    if "__hdnea__=" in url:
+        return re.sub(r"__hdnea__=[^&]*", f"__hdnea__={token}", url, count=1)
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}__hdnea__={token}"
+
+
 def _append_hdnea(url: str, token: str | None) -> str:
     if not token or "__hdnea__" in url:
         return url
     sep = "&" if "?" in url else "?"
     return f"{url}{sep}__hdnea__={token}"
+
+
+def _b64url_encode(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(token: str) -> str:
+    pad = (-len(token)) % 4
+    return base64.urlsafe_b64decode((token + ("=" * pad)).encode("ascii")).decode("utf-8")
+
+
+def _url_dir(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or "/"
+    dir_path = path.rsplit("/", 1)[0] + "/" if "/" in path else "/"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, dir_path, "", ""))
 
 
 def _channel_initials(name: str) -> str:
@@ -379,6 +421,7 @@ class _ProxySession:
     upstream_url: str
     headers: dict[str, str]
     hdnea_token: str | None
+    resolved_base_url: str | None = None
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -427,14 +470,42 @@ class LiveTvProxy:
                         return
 
                     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                    rest = parts[2] if len(parts) == 3 else ""
+                    is_entry = False
+
                     if "u" in qs and qs["u"]:
                         target_url = qs["u"][0]
-                    elif len(parts) == 3 and parts[2] not in ("manifest.m3u8", "manifest.mpd", "stream"):
-                        target_url = urllib.parse.urljoin(sess.upstream_url, parts[2])
+                    elif rest.startswith("b64/"):
+                        sub = rest[4:]
+                        if "/" in sub:
+                            b64_part, rel_part = sub.split("/", 1)
+                        else:
+                            b64_part, rel_part = sub, ""
+                        try:
+                            base_dir = _b64url_decode(b64_part)
+                        except Exception:
+                            self.send_error(400, "Invalid base64 route")
+                            return
+                        target_url = urllib.parse.urljoin(base_dir, rel_part)
                         if parsed.query:
-                            target_url = f"{target_url}?{parsed.query}"
+                            sep = "&" if "?" in target_url else "?"
+                            target_url = f"{target_url}{sep}{parsed.query}"
+                    elif rest.startswith("rel/"):
+                        rel_part = rest[4:]
+                        base = sess.resolved_base_url or sess.upstream_url
+                        target_url = urllib.parse.urljoin(base, rel_part)
+                        if parsed.query:
+                            sep = "&" if "?" in target_url else "?"
+                            target_url = f"{target_url}{sep}{parsed.query}"
+                    elif rest and rest not in ("manifest.m3u8", "manifest.mpd", "stream"):
+                        base = sess.resolved_base_url or sess.upstream_url
+                        target_url = urllib.parse.urljoin(base, rest)
+                        if parsed.query:
+                            sep = "&" if "?" in target_url else "?"
+                            target_url = f"{target_url}{sep}{parsed.query}"
                     else:
                         target_url = sess.upstream_url
+                        is_entry = True
 
                     target_url = _append_hdnea(target_url, sess.hdnea_token)
 
@@ -455,25 +526,52 @@ class LiveTvProxy:
                         self.send_error(502, f"Upstream fetch failed: {exc}")
                         return
 
+                    if is_entry and final_url:
+                        sess.resolved_base_url = final_url
+
                     try:
                         ctype = ""
+                        cenc = ""
                         for k, v in resp_hdrs.items():
-                            if k.lower() == "content-type":
+                            kl = k.lower()
+                            if kl == "content-type":
                                 ctype = v
-                                break
+                            elif kl == "content-encoding":
+                                cenc = v.lower()
                         lower_ct = ctype.lower()
-                        lower_final = final_url.lower()
-                        is_hls = (
-                            "mpegurl" in lower_ct
-                            or lower_final.split("?", 1)[0].endswith(".m3u8")
-                        )
-                        is_dash = (
-                            "dash+xml" in lower_ct
-                            or lower_final.split("?", 1)[0].endswith(".mpd")
-                        )
+                        lower_final = final_url.lower().split("?", 1)[0]
+                        is_hls = "mpegurl" in lower_ct or lower_final.endswith(".m3u8")
+                        is_dash = "dash+xml" in lower_ct or lower_final.endswith(".mpd")
+
+                        # For extensionless entry URLs, sniff the first chunk if Content-Type is generic.
+                        peek_body: bytes | None = None
+                        if method == "GET" and status == 200 and not (is_hls or is_dash) and is_entry:
+                            if not lower_ct or "text/" in lower_ct or "xml" in lower_ct or "octet-stream" in lower_ct:
+                                raw_all = resp.read(2 * 1024 * 1024)
+                                if "gzip" in cenc or (len(raw_all) >= 2 and raw_all[0] == 0x1F and raw_all[1] == 0x8B):
+                                    try:
+                                        raw_all = gzip.decompress(raw_all)
+                                    except Exception:
+                                        pass
+                                head_str = raw_all[:256].decode("utf-8", errors="ignore").lstrip()
+                                if head_str.startswith("#EXTM3U"):
+                                    is_hls = True
+                                    peek_body = raw_all
+                                elif "<MPD" in head_str or "<mpd" in head_str:
+                                    is_dash = True
+                                    peek_body = raw_all
+                                else:
+                                    peek_body = raw_all
 
                         if method == "GET" and status == 200 and (is_hls or is_dash):
-                            raw_body = resp.read()
+                            raw_body = peek_body if peek_body is not None else resp.read()
+                            if peek_body is None and (
+                                "gzip" in cenc or (len(raw_body) >= 2 and raw_body[0] == 0x1F and raw_body[1] == 0x8B)
+                            ):
+                                try:
+                                    raw_body = gzip.decompress(raw_body)
+                                except Exception:
+                                    pass
                             text = raw_body.decode("utf-8", errors="ignore")
                             if is_hls:
                                 rewritten = proxy_ref.rewrite_m3u8(sid, final_url, text, sess.hdnea_token)
@@ -501,11 +599,15 @@ class LiveTvProxy:
                                 "content-encoding",
                             ):
                                 continue
+                            if peek_body is not None and kl == "content-length":
+                                continue
                             self.send_header(k, v)
                         self.send_header("Connection", "close")
                         self.end_headers()
                         if method == "HEAD":
                             return
+                        if peek_body is not None:
+                            self.wfile.write(peek_body)
                         while True:
                             chunk = resp.read(65536)
                             if not chunk:
@@ -562,8 +664,17 @@ class LiveTvProxy:
 
     def _proxify_url(self, sid: str, base_url: str, ref: str, hdnea_token: str | None) -> str:
         abs_url = _append_hdnea(urllib.parse.urljoin(base_url, ref), hdnea_token)
+        # Preserve media extension in the proxy path so FFmpeg 6+ allowed_extensions never rejects it.
+        path_only = urllib.parse.urlsplit(abs_url).path
+        m = _SAFE_EXT_RE.search(path_only)
+        ext = m.group(0).lower() if m else ".ts"
         q = urllib.parse.urlencode({"u": abs_url})
-        return f"http://127.0.0.1:{self._port}/s/{sid}/seg?{q}"
+        return f"http://127.0.0.1:{self._port}/s/{sid}/seg{ext}?{q}"
+
+    def _proxify_base_dir(self, sid: str, base_dir: str) -> str:
+        if not base_dir.endswith("/"):
+            base_dir = base_dir + "/"
+        return f"http://127.0.0.1:{self._port}/s/{sid}/b64/{_b64url_encode(base_dir)}/"
 
     def rewrite_m3u8(self, sid: str, base_url: str, text: str, hdnea_token: str | None) -> str:
         out_lines: list[str] = []
@@ -586,15 +697,41 @@ class LiveTvProxy:
         return "\n".join(out_lines) + "\n"
 
     def rewrite_mpd(self, sid: str, base_url: str, text: str, hdnea_token: str | None) -> str:
-        # Ensure relative segment templates resolve against our proxy base URL when no BaseURL exists.
-        rewritten = _MPD_BASEURL_RE.sub(
-            lambda m: f"{m.group(1)}{self._proxify_url(sid, base_url, m.group(2), hdnea_token)}{m.group(3)}",
-            text,
-        )
-        rewritten = _MPD_ATTR_URL_RE.sub(
-            lambda m: f"{m.group(1)}{self._proxify_url(sid, base_url, m.group(2), hdnea_token)}{m.group(3)}",
-            rewritten,
-        )
+        # Preserve DASH template placeholders ($Number$, $Time$, $RepresentationID$) by routing
+        # via /s/{sid}/b64/{b64_dir}/<filename> instead of URL-encoding into ?u=...
+        found_baseurl = False
+
+        def repl_baseurl(m: re.Match[str]) -> str:
+            nonlocal found_baseurl
+            found_baseurl = True
+            raw_val = m.group(2).strip()
+            abs_base = urllib.parse.urljoin(base_url, raw_val)
+            return f"{m.group(1)}{self._proxify_base_dir(sid, abs_base)}{m.group(3)}"
+
+        rewritten = _MPD_BASEURL_RE.sub(repl_baseurl, text)
+
+        def repl_attr(m: re.Match[str]) -> str:
+            abs_u = m.group(2).strip()
+            if "$" in abs_u:
+                # Split directory and template filename so $Number$/$Time$ remain intact.
+                parsed = urllib.parse.urlsplit(abs_u)
+                dir_url = _url_dir(abs_u)
+                fname = (parsed.path or "").rsplit("/", 1)[-1]
+                if parsed.query:
+                    fname = f"{fname}?{parsed.query}"
+                return f"{m.group(1)}{self._proxify_base_dir(sid, dir_url)}{fname}{m.group(3)}"
+            return f"{m.group(1)}{self._proxify_url(sid, base_url, abs_u, hdnea_token)}{m.group(3)}"
+
+        rewritten = _MPD_ATTR_URL_RE.sub(repl_attr, rewritten)
+
+        if not found_baseurl:
+            # Inject a root <BaseURL> pointing at our proxy's b64 route for the redirected CDN dir.
+            root_base = self._proxify_base_dir(sid, _url_dir(base_url))
+            rewritten = _MPD_OPEN_TAG_RE.sub(
+                lambda m: f"{m.group(1)}\n  <BaseURL>{root_base}</BaseURL>",
+                rewritten,
+                count=1,
+            )
         return rewritten
 
     def shutdown(self) -> None:
@@ -609,7 +746,6 @@ class LiveTvProxy:
             except Exception:
                 pass
 
-
 class LiveTvRepository:
     """Fetches and caches Live TV sources, dynamic JioTV tokens, and logos with Cloudflare DoH."""
 
@@ -623,6 +759,8 @@ class LiveTvRepository:
         self._jio_cookie_lock = threading.Lock()
         self._jio_cookie: str | None = None
         self._jio_cookie_ts: float = 0.0
+        self._fallback_keys_lock = threading.Lock()
+        self._fallback_keys: dict[str, tuple[str, str]] | None = None
 
     def logo_cache_path(self, url: str) -> Path:
         digest = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()
@@ -702,11 +840,13 @@ class LiveTvRepository:
                         break
 
         if is_jio_cdn:
-            # Refresh live JioTV token if missing (or when URL lacks __hdnea__)
-            if not hdnea_token:
-                hdnea_token = self.get_active_dynamic_jio_cookie()
+            # Refresh live JioTV token if missing OR expired (cached playlists often hold expired __hdnea__!)
+            if not hdnea_token or _is_hdnea_expired(hdnea_token):
+                fresh = self.get_active_dynamic_jio_cookie(force=_is_hdnea_expired(hdnea_token))
+                if fresh:
+                    hdnea_token = fresh
             if hdnea_token:
-                url = _append_hdnea(url, hdnea_token)
+                url = _replace_hdnea(url, hdnea_token)
                 headers["Cookie"] = f"__hdnea__={hdnea_token}"
 
         if is_sony:
@@ -722,6 +862,8 @@ class LiveTvRepository:
             norm_key = _normalize_clearkey_hex(ch.key)
             if norm_key:
                 clearkey = (ch.key_id or "", norm_key)
+        if clearkey is None and is_jio_cdn:
+            clearkey = self._lookup_fallback_clearkey(ch.id)
 
         # Route JioTV, SonyLIV, ClearKey, or header/token-bearing streams through the local DoH proxy
         # so mpv bypasses ISP DNS blocks and appends __hdnea__ to every DASH/HLS segment.
@@ -740,6 +882,42 @@ class LiveTvRepository:
             return proxied_url, [], clearkey
 
         return url, list(headers.items()), clearkey
+
+    def _lookup_fallback_clearkey(self, channel_id: str) -> tuple[str, str] | None:
+        """Ports MovieBox-Tv fallback ClearKey DB (jjtvxweb.pages.dev/jstr4web.json)."""
+        if not channel_id:
+            return None
+        with self._fallback_keys_lock:
+            keys_map = self._fallback_keys
+        if keys_map is None:
+            loaded: dict[str, tuple[str, str]] = {}
+            try:
+                raw = fetch_text("https://jjtvxweb.pages.dev/jstr4web.json", timeout=6.0, prefer_doh=True)
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        cid = str(it.get("id") or "").strip()
+                        if not cid:
+                            continue
+                        kid = _normalize_clearkey_hex(str(it.get("keyId") or ""))
+                        key = _normalize_clearkey_hex(str(it.get("key") or ""))
+                        if not key and isinstance(it.get("keys"), list):
+                            for pair in it["keys"]:
+                                if isinstance(pair, dict):
+                                    kid = _normalize_clearkey_hex(str(pair.get("keyId") or ""))
+                                    key = _normalize_clearkey_hex(str(pair.get("key") or ""))
+                                    if key:
+                                        break
+                        if key:
+                            loaded[cid] = (kid or "", key)
+            except Exception:
+                pass
+            with self._fallback_keys_lock:
+                self._fallback_keys = loaded
+                keys_map = loaded
+        return keys_map.get(channel_id)
 
     def load_favorites(self) -> set[str]:
         try:
@@ -860,33 +1038,54 @@ class LiveTvRepository:
         except Exception:
             return []
 
-    def _fetch_india_all(self) -> list[LiveChannel]:
-        ts = int(time.time())
-        tasks: list[Callable[[], list[LiveChannel]]] = [
-            self._fetch_manish_worker,
-            lambda: self._fetch_first_working_m3u(
-                [
-                    "https://tghub.lindahicks827.workers.dev/",
-                    "https://master.ranasufyan5205007.workers.dev/jiotvplus.m3u?token=jiotvplus",
-                    "https://master.ranasufyan5205007.workers.dev/jiotv.m3u?token=jiotv",
-                    f"https://still-haze-50d5.lindahicks827.workers.dev/playlist.m3u?t={ts}",
-                ],
-                "JioTV",
-                is_jiotv=True,
-            ),
-            lambda: self._safe_m3u(
+    def _fetch_jiotv_primary(self, ts: int) -> list[LiveChannel]:
+        # Match MovieBox-Tv: try primary worker M3U first, fall back to Manish worker & zio.m3u only if empty.
+        chs = self._fetch_first_working_m3u(
+            [
+                "https://tghub.lindahicks827.workers.dev/",
+                "https://master.ranasufyan5205007.workers.dev/jiotvplus.m3u?token=jiotvplus",
+                "https://master.ranasufyan5205007.workers.dev/jiotv.m3u?token=jiotv",
+                f"https://still-haze-50d5.lindahicks827.workers.dev/playlist.m3u?t={ts}",
+            ],
+            "JioTV",
+            is_jiotv=True,
+        )
+        if not chs:
+            chs = self._fetch_manish_worker()
+        if not chs:
+            chs = self._safe_m3u(
                 f"https://raw.githubusercontent.com/sportlive18/sportlink-update/main/zio.m3u?t={ts}",
                 "JioTV",
                 True,
-            ),
-            lambda: self._fetch_first_working_m3u(
-                [
-                    "https://fancodeyash.mehengipadegi.workers.dev/",
-                    f"https://raw.githubusercontent.com/sayanpal514-hue/FANCODE-AUTO-UPDATED-PLAYLIST/main/fancode.m3u?t={ts}",
-                    f"https://raw.githubusercontent.com/drmlive/fancode-live-events/refs/heads/main/fancode.m3u?t={ts}",
-                ],
-                "FanCode",
-            ),
+            )
+        return chs
+
+    def _fetch_fancode_live(self, ts: int) -> list[LiveChannel]:
+        # Match MovieBox-Tv: filter out upcoming/finished/ended FanCode placeholders.
+        dead_words = ("upcoming", "finished", "ended", "completed", "not started", "starts at", "starts in")
+        chs = self._fetch_first_working_m3u(
+            [
+                "https://fancodeyash.mehengipadegi.workers.dev/",
+                f"https://raw.githubusercontent.com/sayanpal514-hue/FANCODE-AUTO-UPDATED-PLAYLIST/main/fancode.m3u?t={ts}",
+                f"https://raw.githubusercontent.com/drmlive/fancode-live-events/refs/heads/main/fancode.m3u?t={ts}",
+            ],
+            "FanCode",
+        )
+        out: list[LiveChannel] = []
+        for ch in chs:
+            label = f"{ch.name} {ch.category}".lower()
+            if any(w in label for w in dead_words):
+                continue
+            ch.category = "FanCode"
+            ch.is_jiotv = False
+            out.append(ch)
+        return out
+
+    def _fetch_india_all(self) -> list[LiveChannel]:
+        ts = int(time.time())
+        tasks: list[Callable[[], list[LiveChannel]]] = [
+            lambda: self._fetch_jiotv_primary(ts),
+            lambda: self._fetch_fancode_live(ts),
             lambda: self._safe_m3u(
                 f"https://raw.githubusercontent.com/sportlive18/Sonyliv-Playlist-Autoupdate/main/sony.m3u?t={ts}",
                 "SonyLIV",
@@ -934,8 +1133,9 @@ class LiveTvRepository:
             for fut in as_completed(futs):
                 try:
                     for ch in fut.result():
-                        if ch.stream_url not in seen_urls:
-                            seen_urls.add(ch.stream_url)
+                        base_u = re.sub(r"[?&]__hdnea__=[^&]*", "", ch.stream_url)
+                        if base_u not in seen_urls:
+                            seen_urls.add(base_u)
                             merged.append(ch)
                 except Exception:
                     pass
@@ -1341,17 +1541,30 @@ class LiveTvWindow(Gtk.Window):
         return False
 
     def _fetch_logo(self, url: str) -> None:
-        pixbuf: GdkPixbuf.Pixbuf | None = None
+        """Fetch raw logo bytes off-thread; decode & Cairo-frame on the GTK main thread for X11/GDK safety."""
         cache_file = self.repo.logo_cache_path(url)
         try:
             if cache_file.is_file() and (time.time() - cache_file.stat().st_mtime) < LOGO_CACHE_TTL_SEC:
+                GLib.idle_add(self._on_logo_bytes_ready, url, None, cache_file)
+                return
+            data = fetch_bytes(
+                url,
+                headers={"Accept": "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8"},
+                timeout=4.0,
+            )
+            GLib.idle_add(self._on_logo_bytes_ready, url, data, cache_file)
+        except Exception:
+            mark_host_dead(url, ttl=60.0)
+            GLib.idle_add(self._on_logo_ready, url, None)
+
+    def _on_logo_bytes_ready(self, url: str, data: bytes | None, cache_file: Path) -> bool:
+        if self._closed:
+            return False
+        pixbuf: GdkPixbuf.Pixbuf | None = None
+        try:
+            if data is None:
                 pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_file))
             else:
-                data = fetch_bytes(
-                    url,
-                    headers={"Accept": "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8"},
-                    timeout=4.0,
-                )
                 loader = GdkPixbuf.PixbufLoader()
                 loader.connect("size-prepared", self._fit_logo)
                 try:
@@ -1360,16 +1573,14 @@ class LiveTvWindow(Gtk.Window):
                     loader.close()
                 raw_pb = loader.get_pixbuf()
                 if raw_pb is not None:
-                    framed = _frame_logo_pixbuf(raw_pb)
-                    pixbuf = framed
+                    pixbuf = _frame_logo_pixbuf(raw_pb)
                     try:
-                        framed.savev(str(cache_file), "png", [], [])
+                        pixbuf.savev(str(cache_file), "png", [], [])
                     except Exception:
                         pass
         except Exception:
-            mark_host_dead(url, ttl=60.0)
             pixbuf = None
-        GLib.idle_add(self._on_logo_ready, url, pixbuf)
+        return self._on_logo_ready(url, pixbuf)
 
     @staticmethod
     def _fit_logo(loader: GdkPixbuf.PixbufLoader, width: int, height: int) -> None:

@@ -245,18 +245,27 @@ class PlayerBridge:
             if ipc_socket:
                 cmd.append(f"--input-ipc-server={ipc_socket}")
 
+            # Override tiny user mpv.conf probe limits so HLS/DASH/proxied streams open reliably.
+            cmd.extend(
+                [
+                    "--demuxer-lavf-probesize=1048576",
+                    "--demuxer-lavf-analyzeduration=2",
+                ]
+            )
+
             if is_live:
-                # Bypass ytdl_hook-try_ytdl_first and tiny probesize in user mpv.conf so
-                # DASH (.mpd), HLS, and extensionless IPTV streams open reliably.
+                # Bypass ytdl_hook-try_ytdl_first, allow proxied/extensionless segments on FFmpeg 6+,
+                # and prioritize Hindi/English audio tracks like MovieBox-Tv.
                 cmd.extend(
                     [
                         "--ytdl=no",
-                        "--demuxer-lavf-probesize=1048576",
-                        "--demuxer-lavf-analyzeduration=2",
+                        "--demuxer-lavf-o-add=allowed_extensions=ALL",
+                        "--alang=hi,hin,en,eng",
                         "--network-timeout=15",
                         "--cache=yes",
                         "--demuxer-max-bytes=32MiB",
                         "--force-seekable=no",
+                        "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
                     ]
                 )
 
@@ -270,13 +279,10 @@ class PlayerBridge:
                     # Use -add per header so Cookie values containing commas never get split.
                     cmd.append(f"--http-header-fields-add={k}: {v}")
             if clearkey and clearkey[1]:
-                clean_key = clearkey[1].strip().replace("-", "")
+                clean_key = clearkey[1].strip().replace("-", "").lower()
                 if len(clean_key) == 32:
-                    lower_url = url.lower()
-                    if ".mpd" in lower_url or "dash" in lower_url or "/manifest" in lower_url:
-                        cmd.append(f"--demuxer-lavf-o=cenc_decryption_key={clean_key}")
-                    else:
-                        cmd.append(f"--demuxer-lavf-o=decryption_key={clean_key}")
+                    # Use -add so we never clobber allowed_extensions=ALL; cenc_decryption_key handles DASH/CENC.
+                    cmd.append(f"--demuxer-lavf-o-add=cenc_decryption_key={clean_key}")
             cmd.append(url)
             return cmd
 
@@ -376,34 +382,56 @@ class PlayerBridge:
             ).start()
 
     @staticmethod
-    def _mpv_get_prop(sock_path: str, prop: str) -> float | None:
+    def _mpv_get_props(sock_path: str) -> tuple[float | None, float | None]:
+        pos: float | None = None
+        dur: float | None = None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(0.6)
                 s.connect(sock_path)
-                req = json.dumps({"command": ["get_property", prop]}) + "\n"
+                req = (
+                    json.dumps({"command": ["get_property", "time-pos"], "request_id": 1})
+                    + "\n"
+                    + json.dumps({"command": ["get_property", "duration"], "request_id": 2})
+                    + "\n"
+                )
                 s.sendall(req.encode("utf-8"))
-                data = s.recv(4096).decode("utf-8", errors="ignore")
-                for line in data.splitlines():
-                    obj = json.loads(line)
-                    if obj.get("error") == "success" and isinstance(obj.get("data"), (int, float)):
-                        return float(obj["data"])
+                buf = ""
+                deadline = time.monotonic() + 0.6
+                while time.monotonic() < deadline and (pos is None or dur is None):
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if not line.strip():
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        rid = obj.get("request_id")
+                        if obj.get("error") == "success" and isinstance(obj.get("data"), (int, float)):
+                            if rid == 1:
+                                pos = float(obj["data"])
+                            elif rid == 2:
+                                dur = float(obj["data"])
         except Exception:
-            return None
-        return None
+            pass
+        return pos, dur
 
     def _watch_mpv_progress(self, proc: subprocess.Popen, ipc_socket: str, state_path: str) -> None:
         last_pos = -1.0
         last_dur = -1.0
         while proc.poll() is None and not self._shutdown:
             if os.path.exists(ipc_socket):
-                pos = self._mpv_get_prop(ipc_socket, "time-pos")
-                dur = self._mpv_get_prop(ipc_socket, "duration")
+                pos, dur = self._mpv_get_props(ipc_socket)
                 if pos is not None and pos >= 0:
                     last_pos = pos
                 if dur is not None and dur > 0:
                     last_dur = dur
-            time.sleep(2.0)
+            time.sleep(2.5)
 
         try:
             if os.path.exists(ipc_socket):

@@ -54,17 +54,20 @@ fn fallback_config() -> ResolverConfig {
 }
 
 fn build_resolver() -> Option<TokioResolver> {
-    #[cfg(target_os = "android")]
-    let mut builder = TokioResolver::builder_with_config(fallback_config(), Default::default());
-
-    #[cfg(not(target_os = "android"))]
-    let mut builder = match TokioResolver::builder_tokio() {
-        Ok(builder) => builder,
-        Err(e) => {
-            log::warn!(
-                "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
-            );
-            TokioResolver::builder_with_config(fallback_config(), Default::default())
+    let use_public_primary = cfg!(target_os = "android")
+        || std::env::var("MOVIEBOX_GUI_HOST")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut builder = if use_public_primary {
+        TokioResolver::builder_with_config(fallback_config(), Default::default())
+    } else {
+        match TokioResolver::builder_tokio() {
+            Ok(builder) => builder,
+            Err(e) => {
+                log::warn!(
+                    "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
+                );
+                TokioResolver::builder_with_config(fallback_config(), Default::default())
+            }
         }
     };
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
@@ -135,10 +138,20 @@ fn filter_public_addrs(name: &str, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 static DOH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    let cf_addrs = [
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443),
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)), 443),
+    ];
+    let gg_addrs = [
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 443),
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4)), 443),
+    ];
     reqwest::Client::builder()
         .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
+        .resolve_to_addrs("cloudflare-dns.com", &cf_addrs)
+        .resolve_to_addrs("dns.google", &gg_addrs)
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
         .pool_idle_timeout(Some(Duration::from_secs(60)))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -231,13 +244,13 @@ async fn resolve_via_doh(host: &str) -> Vec<SocketAddr> {
 
     let encoded = encode_path_segment(host);
     let mut ips = query_doh_endpoint(
-        &format!("https://1.1.1.1/dns-query?name={encoded}&type=A"),
+        &format!("https://cloudflare-dns.com/dns-query?name={encoded}&type=A"),
         host,
     )
     .await;
     if ips.is_empty() {
         ips = query_doh_endpoint(
-            &format!("https://8.8.8.8/resolve?name={encoded}&type=A"),
+            &format!("https://dns.google/resolve?name={encoded}&type=A"),
             host,
         )
         .await;

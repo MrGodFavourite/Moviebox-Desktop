@@ -1,7 +1,8 @@
-"""Cloudflare/Google DNS-over-HTTPS (1.1.1.1 / 8.8.8.8) HTTP helper with streaming & system DNS fallback."""
+"""Cloudflare/Google DNS-over-HTTPS (1.1.1.1 / 8.8.8.8) HTTP helper with singleflight cache, keep-alive & system DNS fallback."""
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import socket
@@ -13,6 +14,7 @@ import urllib.request
 from typing import Callable
 
 _DOH_CACHE: dict[str, tuple[float, list[str]]] = {}
+_DOH_INFLIGHT: dict[str, threading.Event] = {}
 _DEAD_HOST_CACHE: dict[str, float] = {}
 _DOH_LOCK = threading.Lock()
 _DOH_TTL_SEC = 600.0
@@ -50,6 +52,22 @@ def mark_host_dead(url: str, ttl: float = _DEAD_HOST_TTL_SEC) -> None:
         _DEAD_HOST_CACHE[host] = time.monotonic() + ttl
 
 
+def _open_tls_conn(ip: str, port: int, server_hostname: str, timeout: float) -> http.client.HTTPSConnection:
+    """Open an HTTPSConnection to an explicit IP while presenting the proper TLS SNI hostname."""
+    raw_sock = socket.create_connection((ip, port), timeout=timeout)
+    try:
+        tls_sock = _SSL_CTX.wrap_socket(raw_sock, server_hostname=server_hostname)
+    except Exception:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+        raise
+    conn = http.client.HTTPSConnection(server_hostname, port, timeout=timeout, context=_SSL_CTX)
+    conn.sock = tls_sock
+    return conn
+
+
 def _query_doh_server(
     server_ip: str,
     path_prefix: str,
@@ -60,12 +78,17 @@ def _query_doh_server(
     ips: list[str] = []
     conn: http.client.HTTPSConnection | None = None
     try:
-        conn = http.client.HTTPSConnection(server_ip, 443, timeout=timeout, context=_SSL_CTX)
+        conn = _open_tls_conn(server_ip, 443, host_header, timeout)
         q = urllib.parse.urlencode({"name": hostname, "type": "A"})
         conn.request(
             "GET",
             f"{path_prefix}?{q}",
-            headers={"Accept": "application/dns-json", "Host": host_header},
+            headers={
+                "Accept": "application/dns-json",
+                "Accept-Encoding": "identity",
+                "Host": host_header,
+                "Connection": "close",
+            },
         )
         resp = conn.getresponse()
         if resp.status == 200:
@@ -86,40 +109,66 @@ def _query_doh_server(
     return ips
 
 
-def resolve_doh(hostname: str, timeout: float = 4.0) -> list[str]:
-    """Resolve IPv4 addresses via Cloudflare (1.1.1.1) / Google (8.8.8.8) DoH with system DNS fallback."""
+def resolve_doh(hostname: str, timeout: float = 3.0) -> list[str]:
+    """Resolve IPv4 addresses via Cloudflare (1.1.1.1) / Google (8.8.8.8) DoH with singleflight & system DNS fallback."""
     if not hostname:
         return []
+    host_key = hostname.strip().lower()
     # Already an IP literal?
     try:
-        socket.inet_aton(hostname)
-        return [hostname]
+        socket.inet_aton(host_key)
+        return [host_key]
     except OSError:
         pass
 
     now = time.monotonic()
+    wait_ev: threading.Event | None = None
+    own_ev: threading.Event | None = None
     with _DOH_LOCK:
-        cached = _DOH_CACHE.get(hostname)
+        cached = _DOH_CACHE.get(host_key)
         if cached and cached[0] > now:
             return list(cached[1])
+        wait_ev = _DOH_INFLIGHT.get(host_key)
+        if wait_ev is None:
+            own_ev = threading.Event()
+            _DOH_INFLIGHT[host_key] = own_ev
 
-    ips = _query_doh_server("1.1.1.1", "/dns-query", "cloudflare-dns.com", hostname, timeout)
-    if not ips:
-        ips = _query_doh_server("8.8.8.8", "/resolve", "dns.google", hostname, timeout)
-
-    if not ips:
-        try:
-            infos = socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM)
-            ips = list(dict.fromkeys(info[4][0] for info in infos))
-        except Exception:
-            ips = []
-
-    if ips:
+    if wait_ev is not None:
+        wait_ev.wait(timeout=timeout + 1.0)
         with _DOH_LOCK:
-            if len(_DOH_CACHE) > 256:
-                _DOH_CACHE.clear()
-            _DOH_CACHE[hostname] = (now + _DOH_TTL_SEC, ips)
-    return ips
+            cached = _DOH_CACHE.get(host_key)
+            if cached and cached[0] > time.monotonic():
+                return list(cached[1])
+        # Fall through to system DNS if in-flight failed
+        try:
+            infos = socket.getaddrinfo(host_key, None, socket.AF_INET, socket.SOCK_STREAM)
+            return list(dict.fromkeys(info[4][0] for info in infos))
+        except Exception:
+            return []
+
+    try:
+        ips = _query_doh_server("1.1.1.1", "/dns-query", "cloudflare-dns.com", host_key, timeout)
+        if not ips:
+            ips = _query_doh_server("8.8.8.8", "/resolve", "dns.google", host_key, timeout)
+
+        if not ips:
+            try:
+                infos = socket.getaddrinfo(host_key, None, socket.AF_INET, socket.SOCK_STREAM)
+                ips = list(dict.fromkeys(info[4][0] for info in infos))
+            except Exception:
+                ips = []
+
+        if ips:
+            with _DOH_LOCK:
+                if len(_DOH_CACHE) > 256:
+                    _DOH_CACHE.clear()
+                _DOH_CACHE[host_key] = (time.monotonic() + _DOH_TTL_SEC, ips)
+        return ips
+    finally:
+        with _DOH_LOCK:
+            _DOH_INFLIGHT.pop(host_key, None)
+        if own_ev is not None:
+            own_ev.set()
 
 
 def open_via_doh(
@@ -133,9 +182,17 @@ def open_via_doh(
 
     Returns (status, response_headers_dict, http_response, close_fn, final_url).
     """
-    req_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+    req_headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+    }
     if headers:
-        req_headers.update(headers)
+        for k, v in headers.items():
+            # Preserve caller headers while avoiding accidental gzip on proxied manifests
+            if k.lower() == "accept-encoding":
+                continue
+            req_headers[k] = v
 
     current_url = url
     for _ in range(max_redirects + 1):
@@ -143,7 +200,7 @@ def open_via_doh(
         host = parsed.hostname
         if not host:
             raise ValueError(f"Invalid URL: {current_url}")
-        ips = resolve_doh(host, timeout=min(timeout, 4.0))
+        ips = resolve_doh(host, timeout=min(timeout, 3.0))
         if not ips:
             raise OSError(f"DoH could not resolve {host}")
 
@@ -160,11 +217,7 @@ def open_via_doh(
         for ip in ips[:2]:
             try:
                 if parsed.scheme == "https":
-                    raw_sock = socket.create_connection((ip, port), timeout=timeout)
-                    tls_sock = _SSL_CTX.wrap_socket(raw_sock, server_hostname=host)
-                    c = http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CTX)
-                    c.sock = tls_sock
-                    conn = c
+                    conn = _open_tls_conn(ip, port, host, timeout)
                 else:
                     conn = http.client.HTTPConnection(ip, port, timeout=timeout)
                 conn.request(method, path, headers=hdrs)
@@ -198,6 +251,20 @@ def open_via_doh(
     raise OSError(f"Too many redirects for {url}")
 
 
+def _maybe_decompress(raw: bytes, headers: dict[str, str]) -> bytes:
+    enc = ""
+    for k, v in headers.items():
+        if k.lower() == "content-encoding":
+            enc = v.lower()
+            break
+    if "gzip" in enc or (len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B):
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            return raw
+    return raw
+
+
 def fetch_bytes(
     url: str,
     headers: dict[str, str] | None = None,
@@ -206,33 +273,34 @@ def fetch_bytes(
     prefer_doh: bool = False,
 ) -> bytes:
     """Fetch URL bytes with DoH support (can prefer DoH directly or fall back to DoH)."""
-    req_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+    req_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*", "Accept-Encoding": "identity"}
     if headers:
         req_headers.update(headers)
 
     if prefer_doh:
-        status, _hdrs, resp, close_fn, _final = open_via_doh(
+        status, resp_hdrs, resp, close_fn, _final = open_via_doh(
             url, headers=req_headers, timeout=timeout, max_redirects=max_redirects
         )
         try:
             if status >= 400:
                 raise OSError(f"HTTP {status} for {url}")
-            return resp.read()
+            return _maybe_decompress(resp.read(), resp_hdrs)
         finally:
             close_fn()
 
     try:
         req = urllib.request.Request(url, headers=req_headers)
         with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
-            return resp.read()
+            resp_hdrs = dict(resp.headers.items())
+            return _maybe_decompress(resp.read(), resp_hdrs)
     except Exception:
-        status, _hdrs, resp, close_fn, _final = open_via_doh(
+        status, resp_hdrs, resp, close_fn, _final = open_via_doh(
             url, headers=req_headers, timeout=timeout, max_redirects=max_redirects
         )
         try:
             if status >= 400:
                 raise OSError(f"HTTP {status} for {url}")
-            return resp.read()
+            return _maybe_decompress(resp.read(), resp_hdrs)
         finally:
             close_fn()
 

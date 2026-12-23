@@ -96,7 +96,8 @@ class MovieBoxDesktopApp(Gtk.Window):
         self.prefs = Prefs(self.config_dir)
         self.palette = ThemePalette()
         self.backup = BackupManager(self.config_dir, self.data_dir, self.prefs)
-        self.backup.restore_sync(force=False)
+        if not (self.config_dir / "config.json").is_file():
+            self.backup.restore_sync(force=False)
 
         self._font_size = int(self.prefs.get("font_size", 12))
         self._is_fullscreen = False
@@ -300,7 +301,6 @@ class MovieBoxDesktopApp(Gtk.Window):
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["MOVIEBOX_GUI_HOST"] = "1"
-        env["MOVIEBOX_DOH"] = "1"
         env["MOVIEBOX_NATIVE_POSTERS"] = "1"
         env["MOVIEBOX_IMAGE_PROTOCOL"] = "halfblocks"
         env["MOVIEBOX_FILES"] = str(self.runtime_dir)
