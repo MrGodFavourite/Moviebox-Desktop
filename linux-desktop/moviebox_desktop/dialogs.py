@@ -1,0 +1,477 @@
+"""Quick menu, type dialog, USB/download folder picker, self-test, and diagnostics exporter."""
+
+from __future__ import annotations
+
+import datetime
+import getpass
+import os
+import platform
+import shutil
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+from .prefs import Prefs
+
+
+@dataclass(frozen=True)
+class DownloadChoice:
+    label: str
+    path: Path | None
+    is_removable: bool = False
+    free_bytes: int = -1
+
+
+def _free_space_bytes(path: Path) -> int:
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    try:
+        return shutil.disk_usage(cur).free
+    except Exception:
+        return -1
+
+
+def _fmt_bytes(n: int) -> str:
+    if n < 0:
+        return "size unknown"
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024 or unit == "TB":
+            return f"{val:.1f} {unit} free"
+        val /= 1024.0
+    return f"{val:.1f} TB free"
+
+
+def _probe_writable(directory: Path) -> bool:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / f".mb_write_probe_{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        ok = probe.is_file() and probe.stat().st_size > 0
+        probe.unlink(missing_ok=True)
+        return ok
+    except Exception:
+        return False
+
+
+def _detect_removable_drives() -> list[tuple[str, Path]]:
+    user = getpass.getuser()
+    roots: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for base in (Path("/media") / user, Path("/run/media") / user, Path("/mnt")):
+        if not base.is_dir():
+            continue
+        try:
+            for child in sorted(base.iterdir()):
+                if child.is_dir() and os.path.ismount(child):
+                    key = str(child.resolve())
+                    if key not in seen:
+                        seen.add(key)
+                        roots.append((child.name, child))
+        except Exception:
+            pass
+    return roots
+
+
+class DialogManager:
+    """Ports DialogManager.kt completely to lightweight GTK3 dialogs."""
+
+    def __init__(
+        self,
+        window: Gtk.Window,
+        prefs: Prefs,
+        send: Callable[[str], None],
+        show_toast: Callable[[str], None],
+        on_pick_player: Callable[[], None],
+        on_adjust_text_size: Callable[[int], None],
+        on_restart_session: Callable[[], None],
+        on_open_livetv: Callable[[], None],
+        on_check_updates: Callable[[], None],
+        on_run_self_test: Callable[[], None],
+        on_export_diagnostics: Callable[[], None],
+        on_backup_now: Callable[[], None],
+        on_restore_now: Callable[[], None],
+        on_toggle_topbar: Callable[[], None],
+        on_toggle_fullscreen: Callable[[], None],
+        on_exit_app: Callable[[], None],
+    ) -> None:
+        self.window = window
+        self.prefs = prefs
+        self.send = send
+        self.show_toast = show_toast
+        self.on_pick_player = on_pick_player
+        self.on_adjust_text_size = on_adjust_text_size
+        self.on_restart_session = on_restart_session
+        self.on_open_livetv = on_open_livetv
+        self.on_check_updates = on_check_updates
+        self.on_run_self_test = on_run_self_test
+        self.on_export_diagnostics = on_export_diagnostics
+        self.on_backup_now = on_backup_now
+        self.on_restore_now = on_restore_now
+        self.on_toggle_topbar = on_toggle_topbar
+        self.on_toggle_fullscreen = on_toggle_fullscreen
+        self.on_exit_app = on_exit_app
+        self._menu_dlg: Gtk.Dialog | None = None
+
+    def show_type_dialog(self) -> None:
+        dlg = Gtk.Dialog(
+            title="Type text or /command",
+            transient_for=self.window,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.get_style_context().add_class("mb-dialog")
+        dlg.set_default_size(420, 120)
+
+        box = dlg.get_content_area()
+        box.set_border_width(14)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("Search query or /command (e.g. /browse, /settings)")
+        entry.get_style_context().add_class("mb-entry")
+        entry.set_activates_default(True)
+        box.pack_start(entry, False, False, 0)
+
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        send_btn = dlg.add_button("Send", Gtk.ResponseType.OK)
+        send_btn.set_can_default(True)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+        entry.grab_focus()
+
+        resp = dlg.run()
+        text = entry.get_text()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and text:
+            self.send(text + "\r")
+
+    def _save_download_dir(self, path: str | None) -> None:
+        if path is None:
+            self.prefs.remove("download_dir")
+        else:
+            self.prefs.set("download_dir", path)
+        self.on_restart_session()
+        self.show_toast(f"Downloads: {path or 'default (~/Downloads)'}")
+
+    def pick_download_folder(self) -> None:
+        choices: list[DownloadChoice] = [DownloadChoice("Default (reset to ~/Downloads)", None)]
+
+        dl = Path.home() / "Downloads"
+        choices.append(DownloadChoice(f"Downloads ({_fmt_bytes(_free_space_bytes(dl))})", dl, False, _free_space_bytes(dl)))
+
+        vid = Path.home() / "Videos"
+        choices.append(DownloadChoice(f"Videos ({_fmt_bytes(_free_space_bytes(vid))})", vid, False, _free_space_bytes(vid)))
+
+        for name, root in _detect_removable_drives():
+            free = _free_space_bytes(root)
+            choices.append(
+                DownloadChoice(
+                    f"USB / Drive: {name} ({_fmt_bytes(free)})",
+                    root / "MovieBox",
+                    is_removable=True,
+                    free_bytes=free,
+                )
+            )
+
+        dlg = Gtk.Dialog(
+            title="Download Folder",
+            transient_for=self.window,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.get_style_context().add_class("mb-dialog")
+        dlg.set_default_size(450, 320)
+
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(14)
+
+        cur = self.prefs.get("download_dir") or str(dl)
+        lbl = Gtk.Label(label=f"Current download folder:\n{cur}")
+        lbl.set_xalign(0.0)
+        lbl.get_style_context().add_class("mb-muted")
+        box.pack_start(lbl, False, False, 0)
+
+        lb = Gtk.ListBox()
+        for ch in choices:
+            row = Gtk.ListBoxRow()
+            rl = Gtk.Label(label=ch.label)
+            rl.set_xalign(0.0)
+            rl.set_margin_top(7)
+            rl.set_margin_bottom(7)
+            rl.set_margin_start(8)
+            rl.set_margin_end(8)
+            row.add(rl)
+            lb.add(row)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_min_content_height(170)
+        sc.add(lb)
+        box.pack_start(sc, True, True, 0)
+
+        dlg.add_button("Browse any folder...", Gtk.ResponseType.APPLY)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Use Selected", Gtk.ResponseType.OK)
+        dlg.show_all()
+
+        resp = dlg.run()
+        sel = lb.get_selected_row()
+        dlg.destroy()
+
+        if resp == Gtk.ResponseType.APPLY:
+            fc = Gtk.FileChooserDialog(
+                title="Select Download Folder",
+                transient_for=self.window,
+                action=Gtk.FileChooserAction.SELECT_FOLDER,
+            )
+            fc.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Select", Gtk.ResponseType.OK)
+            if fc.run() == Gtk.ResponseType.OK and fc.get_filename():
+                chosen = Path(fc.get_filename())
+                fc.destroy()
+                if _probe_writable(chosen):
+                    self._save_download_dir(str(chosen))
+                else:
+                    self.show_toast(f"Folder is not writable: {chosen}")
+            else:
+                fc.destroy()
+            return
+
+        if resp != Gtk.ResponseType.OK or sel is None:
+            return
+
+        choice = choices[sel.get_index()]
+        if choice.path is None:
+            self._save_download_dir(None)
+            return
+
+        if not _probe_writable(choice.path):
+            self.show_toast(f"Could not write to {choice.path}. Check permissions.")
+            return
+
+        if choice.is_removable:
+            warn = Gtk.MessageDialog(
+                transient_for=self.window,
+                flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+                message_type=Gtk.MessageType.INFO,
+                buttons=Gtk.ButtonsType.OK_CANCEL,
+                text="USB download folder ready",
+            )
+            warn.format_secondary_text(
+                f"Saving to {choice.path} ({_fmt_bytes(choice.free_bytes)}).\n\n"
+                "Note: FAT32 USB drives cannot store single files larger than 4 GB. "
+                "If the drive is unplugged, downloads will pause instead of switching to internal storage."
+            )
+            ok = warn.run() == Gtk.ResponseType.OK
+            warn.destroy()
+            if ok:
+                self._save_download_dir(str(choice.path))
+        else:
+            self._save_download_dir(str(choice.path))
+
+    def show_menu(self) -> None:
+        if self._menu_dlg is not None:
+            self._menu_dlg.present()
+            return
+
+        dlg = Gtk.Dialog(
+            title="MovieBox Quick Menu",
+            transient_for=self.window,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.get_style_context().add_class("mb-dialog")
+        dlg.set_default_size(360, 560)
+        self._menu_dlg = dlg
+
+        content = dlg.get_content_area()
+        content.set_border_width(12)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sc.add(vbox)
+        content.pack_start(sc, True, True, 0)
+
+        def close_menu() -> None:
+            if self._menu_dlg is not None:
+                d = self._menu_dlg
+                self._menu_dlg = None
+                d.destroy()
+
+        def add_section(title: str) -> None:
+            lbl = Gtk.Label(label=title)
+            lbl.set_xalign(0.0)
+            lbl.get_style_context().add_class("mb-section-title")
+            vbox.pack_start(lbl, False, False, 0)
+
+        def add_action(label: str, fn: Callable[[], None]) -> None:
+            btn = Gtk.Button(label=label)
+            btn.get_style_context().add_class("mb-menu-item")
+            child = btn.get_child()
+            if isinstance(child, Gtk.Label):
+                child.set_xalign(0.0)
+            btn.connect("clicked", lambda *_: (close_menu(), fn()))
+            vbox.pack_start(btn, False, False, 0)
+
+        add_section("THIS TITLE")
+        add_action("Favorite / Unfavorite  (f)", lambda: self.send("f"))
+        add_action("Download  (d)", lambda: self.send("d"))
+
+        add_section("GO TO")
+        add_action("Search  (/)", lambda: self.send("/"))
+        add_action("Browse  (/browse)", lambda: self.send("/browse\r"))
+        add_action("Watch History  (/history)", lambda: self.send("/history\r"))
+        add_action("Favorites  (/favorites)", lambda: self.send("/favorites\r"))
+        add_action("Addons / TV Sources  (/config)", lambda: self.send("/config\r"))
+        add_action("Live TV — Native GUI  (Ctrl+T)", self.on_open_livetv)
+        add_action("Live TV — TUI / M3U  (/list)", lambda: self.send("/list\r"))
+        add_action("Live TV Sources  (/list sources)", lambda: self.send("/list sources\r"))
+        add_action("Refresh Channels  (/list refresh)", lambda: self.send("/list refresh\r"))
+
+        add_section("APP & SYSTEM")
+        add_action("Settings  (/settings)", lambda: self.send("/settings\r"))
+        add_action("Help  (/help)", lambda: self.send("/help\r"))
+        add_action("Type Text / Command", self.show_type_dialog)
+        add_action("Default Video Player  (Ctrl+P)", self.on_pick_player)
+        add_action("Download Folder / USB Drive", self.pick_download_folder)
+        add_action("Text Bigger  (Ctrl++)", lambda: self.on_adjust_text_size(1))
+        add_action("Text Smaller  (Ctrl+-)", lambda: self.on_adjust_text_size(-1))
+        add_action("Toggle Top Bar  (Ctrl+Shift+H)", self.on_toggle_topbar)
+        add_action("Toggle Fullscreen  (F11)", self.on_toggle_fullscreen)
+        add_action("MovieBox Self-Test", self.on_run_self_test)
+        add_action("Export Diagnostics", self.on_export_diagnostics)
+        add_action("Backup Settings & History Now", self.on_backup_now)
+        add_action("Restore from Backup", self.on_restore_now)
+        add_action("Check for Updates", self.on_check_updates)
+        add_action("Restart Engine", self.on_restart_session)
+        add_action("Exit App", self.on_exit_app)
+
+        dlg.connect("destroy", lambda *_: setattr(self, "_menu_dlg", None))
+        dlg.show_all()
+
+    def show_scrollable_text(
+        self,
+        title: str,
+        body: str,
+        extra_button: tuple[str, Callable[[], None]] | None = None,
+    ) -> None:
+        dlg = Gtk.Dialog(
+            title=title,
+            transient_for=self.window,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.get_style_context().add_class("mb-dialog")
+        dlg.set_default_size(620, 440)
+
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.get_buffer().set_text(body)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sc.add(tv)
+        box.pack_start(sc, True, True, 0)
+
+        if extra_button:
+            dlg.add_button(extra_button[0], Gtk.ResponseType.APPLY)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.show_all()
+
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.APPLY and extra_button:
+            extra_button[1]()
+
+    def dismiss_all(self) -> None:
+        if self._menu_dlg is not None:
+            try:
+                self._menu_dlg.destroy()
+            except Exception:
+                pass
+            self._menu_dlg = None
+
+
+def run_self_test_async(
+    bin_path: str,
+    env: dict[str, str],
+    log_dir: Path,
+    on_done: Callable[[str], None],
+) -> None:
+    def worker() -> None:
+        try:
+            proc = subprocess.run(
+                [bin_path, "--moviebox-self-test"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=45,
+            )
+            text = (proc.stdout or "").strip()
+            if not text:
+                text = f"Self-test exited with code {proc.returncode} (no output)."
+        except subprocess.TimeoutExpired as exc:
+            partial = (exc.stdout or "").decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            text = (partial.strip() + "\n\n" if partial.strip() else "") + "Timed out after 45 seconds."
+        except Exception as exc:
+            text = f"Self-test failed to start: {exc}"
+
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "moviebox_selftest.txt").write_text(text + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        GLib.idle_add(on_done, text)
+
+    threading.Thread(target=worker, daemon=True, name="mb-selftest").start()
+
+
+def export_diagnostics_async(
+    log_dir: Path,
+    player_label: str,
+    on_done: Callable[[str], None],
+) -> None:
+    def worker() -> None:
+        try:
+            dl = Path.home() / "Downloads"
+            dl.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            out_file = dl / f"moviebox-diagnostics-{stamp}.txt"
+
+            parts: list[str] = [
+                f"MovieBox Linux Desktop Diagnostics ({stamp})\n",
+                f"System: {platform.system()} {platform.release()} ({platform.machine()})\n",
+                f"Desktop: {os.environ.get('XDG_CURRENT_DESKTOP', 'unknown')}\n",
+                f"Player: {player_label}\n\n",
+            ]
+
+            def append_tail(title: str, path: Path, max_bytes: int) -> None:
+                parts.append(f"=== {title} ===\n")
+                if not path.is_file():
+                    parts.append("(not found)\n\n")
+                    return
+                raw = path.read_bytes()
+                if len(raw) > max_bytes:
+                    raw = raw[-max_bytes:]
+                parts.append(raw.decode("utf-8", errors="replace") + "\n\n")
+
+            append_tail("Self-test", log_dir / "moviebox_selftest.txt", 32 * 1024)
+            append_tail("App log", log_dir / "moviebox-tui_rCURRENT.log", 128 * 1024)
+            append_tail("Proxy log", log_dir / "proxy.log", 64 * 1024)
+
+            out_file.write_text("".join(parts), encoding="utf-8")
+            msg = f"Saved diagnostics to:\n{out_file}"
+        except Exception as exc:
+            msg = f"Failed to export diagnostics: {exc}"
+        GLib.idle_add(on_done, msg)
+
+    threading.Thread(target=worker, daemon=True, name="mb-diag").start()

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MovieBox Desktop
+GenericName=Movie & Live TV Player
+Comment=Lightweight MovieBox desktop app with native posters, Live TV, and mpv/VLC playback
+Exec=/usr/bin/moviebox-desktop
+Icon=moviebox-desktop
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+Keywords=moviebox;movies;tv;iptv;mpv;streaming;
+StartupNotify=true
+StartupWMClass=moviebox-desktop

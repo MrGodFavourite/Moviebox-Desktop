@@ -1,0 +1,138 @@
+<div align="center">
+
+<img src="linux-desktop/assets/icon.png" alt="Moviebox-Desktop Icon" width="96" />
+
+# Moviebox-Desktop
+
+**A lightweight native Linux Mint XFCE desktop app for movies, series, and Live TV — powered by a fast Rust core, crisp native posters, and instant playback in `mpv`, VLC, or any video player.**
+
+<p>
+  <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest">
+    <img src="https://img.shields.io/github/v/release/MrGodFavourite/Moviebox-Desktop?style=for-the-badge&logo=github&color=7c3aed&labelColor=18181b" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases">
+    <img src="https://img.shields.io/github/downloads/MrGodFavourite/Moviebox-Desktop/total?style=for-the-badge&color=0ea5e9&labelColor=18181b" alt="Total Downloads" />
+  </a>
+  <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/actions/workflows/build-linux.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/MrGodFavourite/Moviebox-Desktop/build-linux.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=Build&labelColor=18181b" alt="Build Status" />
+  </a>
+  <img src="https://img.shields.io/badge/Linux%20Mint-XFCE%20%2F%20Ubuntu%2024.04-87cf3e?style=for-the-badge&logo=linuxmint&logoColor=white&labelColor=18181b" alt="Linux Mint XFCE" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/MrGodFavourite/Moviebox-Desktop?style=for-the-badge&color=10b981&labelColor=18181b" alt="MIT License" />
+  </a>
+  <a href="https://t.me/+zaQZHojweZA2Zjll">
+    <img src="https://img.shields.io/badge/Telegram-Community-26A5E4?style=for-the-badge&logo=telegram&logoColor=white&labelColor=18181b" alt="Telegram Group" />
+  </a>
+</p>
+
+<p>
+  <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.deb">
+    <img src="https://img.shields.io/badge/Download-.deb%20(Linux%20Mint%20%2F%20Ubuntu)-2563eb?style=for-the-badge&logo=debian&logoColor=white&labelColor=18181b" alt="Download .deb" />
+  </a>
+  <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz">
+    <img src="https://img.shields.io/badge/Download-Portable%20.tar.gz-0f766e?style=for-the-badge&logo=linux&logoColor=white&labelColor=18181b" alt="Download .tar.gz" />
+  </a>
+</p>
+
+<p>
+  <a href="#download--install">Download</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#credits">Credits</a> ·
+  <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/issues">Issues</a>
+</p>
+
+</div>
+
+> [!WARNING]
+> **Community / AI-assisted port.** Based on [MovieBox-Tui](https://github.com/mesamirh/MovieBox-Tui) by **mesamirh** and [MovieBox-Tv](https://github.com/MrGodFavourite/MovieBox-Tv), with Live TV catalogs adapted from [AnyFilm](https://github.com/solo12345689/AnyFilm) by **solo12345689**. Full credit for the original concepts and upstream code goes to their creators.
+
+---
+
+## Download & Install
+
+| Package | Direct Download | Best For |
+| :--- | :--- | :--- |
+| **Debian / Linux Mint `.deb`** | [**Download `moviebox-desktop-amd64.deb`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.deb) | Linux Mint 22.x XFCE, Ubuntu 24.04+, Debian (auto-installs desktop icon & menu entry) |
+| **Portable `.tar.gz`** | [**Download `moviebox-desktop-amd64.tar.gz`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz) | User-local install in `~/.local` via `install-local.sh` |
+| **All Releases** | [**Browse GitHub Releases**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest) | Versioned builds, changelogs, and older packages |
+
+### Quick Install on Linux Mint XFCE
+
+```bash
+wget https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.deb
+sudo apt install ./moviebox-desktop-amd64.deb
+```
+
+Launch **MovieBox Desktop** from your XFCE Applications menu (*Multimedia → MovieBox Desktop*) or run `moviebox-desktop` in a terminal.
+
+> [!NOTE]
+> Built with baseline **`x86-64` (no AVX / AVX2)** flags so it runs smoothly on older dual-core CPUs (such as Intel Pentium G2010) and low-RAM laptops (4 GB RAM) without `SIGILL` crashes.
+
+---
+
+## Features
+
+### Lightweight Native GTK3 GUI (~30 MB RAM)
+- **Zero Electron / Zero Chromium:** Built on native GTK3 + VTE 2.91 + Cairo for instant startup and minimal memory usage on XFCE.
+- **Crisp Native Poster Overlay:** Click-through Cairo + GdkPixbuf rounded-corner posters (`MOVIEBOX_NATIVE_POSTERS=1`) replace blocky terminal art while keeping full mouse click and scroll support.
+- **Live Synced Themes:** Pure-black **OLED (`#000000`)**, **Catppuccin Mocha**, **Nord**, **Dracula**, **Gruvbox**, and **Tokyo Night** synced live between the Rust engine and GTK3 window.
+- **Clean Desktop UX:** Hideable top toolbar (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd>), fullscreen mode (<kbd>F11</kbd>), live text zoom (<kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd>), and non-intrusive in-app toasts.
+
+### Plays in `mpv` or Any External Video Player
+- **First-class `mpv` integration:** Uses your `~/.config/mpv/mpv.conf` directly with automatic **resume progress sync** back to Watch History.
+- **Multi-player switcher (<kbd>Ctrl</kbd>+<kbd>P</kbd>):** Switch anytime between **mpv**, **VLC**, **Celluloid**, **SMPlayer**, **Haruna**, **Parole**, **Totem**, **Kodi**, a **Custom command**, or **Ask every time**.
+- **Full stream forwarding:** Passes `User-Agent`, `Referer`, `Origin`, `Cookie`, subtitle tracks, and resume timestamps cleanly to your player.
+
+### Native Live TV Window (<kbd>Ctrl</kbd>+<kbd>T</kbd>)
+- **India (All-in-One):** JioTV (multi-worker & ManishWorker API fallbacks), FanCode, SonyLIV, SunXT, Live Sports / CricHD, DishTV, Waves, Dangal, LG TV, and India IPTV.
+- **Global Free TV:** Local Now, Vizio TV, Fire TV, TDT Global, and DhanyTV.
+- **World Countries & Custom M3U:** Dynamic `iptv-org` country picker plus local `.m3u` file or remote URL loading.
+- **Fast & Resilient:** Built-in **Cloudflare DNS-over-HTTPS (`1.1.1.1`)** fallback, 6-hour disk cache, category sidebar, instant search, persistent favorites, and 1-click playback in `mpv` / VLC.
+
+### Movies, Series, Addons & Fast Downloads
+- **Multi-provider engine:** MovieBox (with H5 web resolver, Morphe improvements, CloudFront host racing, and caption merging), 4KHDHub, Dramachi, BDIX (CircleFTP / DhakaFlix), and Stremio addons (Torrentio, Nuvio, etc.).
+- **High-speed downloads & USB drive picker:** Multi-chunk downloader with auto-detected mounted USB/SD drives (`/media/$USER`), free-space readout, and FAT32 4 GB warnings.
+- **Built-in Maintenance Tools:** Quick Menu (<kbd>F10</kbd>), automatic Backup & Restore (`~/Documents/MovieBox-backup/`), **MovieBox Self-Test**, **Export Diagnostics**, and **In-App GitHub Releases Auto-Updater**.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| <kbd>F10</kbd> · <kbd>Ctrl</kbd>+<kbd>M</kbd> | Open the Quick Menu |
+| <kbd>Ctrl</kbd>+<kbd>T</kbd> | Open Native Live TV window |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> | Choose default video player (`mpv`, VLC, custom, etc.) |
+| <kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd> | Increase / decrease / reset text size |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> | Show or hide the top toolbar |
+| <kbd>F11</kbd> | Toggle fullscreen mode |
+| <kbd>/</kbd> · <kbd>f</kbd> · <kbd>d</kbd> | Search · Favorite · Download (inside TUI) |
+
+---
+
+## Build from Source
+
+<details>
+<summary><strong>Click to expand local build instructions (Linux Mint / Ubuntu 24.04)</strong></summary>
+
+```bash
+git clone https://github.com/MrGodFavourite/Moviebox-Desktop.git
+cd Moviebox-Desktop
+./build-linux.sh
+./build-deb.sh
+sudo apt install ./dist/moviebox-desktop_*_amd64.deb
+```
+
+</details>
+
+---
+
+## Credits
+
+- **[MovieBox-Tui](https://github.com/mesamirh/MovieBox-Tui)** by **mesamirh** — Core Rust TUI & streaming engine.
+- **[MovieBox-Tv](https://github.com/MrGodFavourite/MovieBox-Tv)** — Upstream Android TV wrapper, provider patches, and native poster protocol.
+- **[AnyFilm](https://github.com/solo12345689/AnyFilm)** by **solo12345689** — Live TV catalog inspiration (MIT License).
+
+Released under the **MIT License** — see [`LICENSE`](LICENSE) for details.

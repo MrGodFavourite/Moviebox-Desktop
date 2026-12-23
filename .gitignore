@@ -1,0 +1,7 @@
+moviebox/target/
+linux-desktop/bin/
+dist/
+__pycache__/
+*.pyc
+*.deb
+*.tar.gz

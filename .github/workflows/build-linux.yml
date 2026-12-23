@@ -1,0 +1,115 @@
+name: Build Moviebox-Desktop
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: "What to publish"
+        type: choice
+        options: [release, prerelease, draft, artifact-only]
+        default: release
+      version:
+        description: "New version, e.g. 1.1.1 (empty = keep current)"
+        type: string
+        default: ""
+      run_tests:
+        description: "Run Rust tests, clippy, and Python syntax checks"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: moviebox-desktop-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RELEASE_TYPE: ${{ inputs.release_type || 'artifact-only' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set version
+        id: ver
+        env:
+          NEW: ${{ inputs.version }}
+        run: |
+          CUR=$(grep -m1 '^version' moviebox/Cargo.toml | cut -d'"' -f2)
+          if [ -n "$NEW" ]; then
+            NEW="${NEW#v}"
+            if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version must look like 1.1.1"; exit 1
+            fi
+            sed -i "0,/^version *=.*/s//version = \"$NEW\"/" moviebox/Cargo.toml
+            sed -i "/^name = \"moviebox-tui\"\$/{n;s/.*/version = \"$NEW\"/}" moviebox/Cargo.lock
+            CUR="$NEW"
+          fi
+          echo "version=$CUR" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy -t x86_64-unknown-linux-gnu
+          rustup default stable
+          rustc --version
+
+      - name: Run Python syntax checks
+        if: inputs.run_tests != false
+        run: |
+          python3 -m py_compile linux-desktop/moviebox_desktop/*.py linux-desktop/moviebox-desktop
+
+      - name: Run Rust tests and clippy
+        if: inputs.run_tests != false
+        continue-on-error: true
+        working-directory: moviebox
+        run: |
+          cargo test
+          cargo clippy --all-targets
+
+      - name: Build Rust moviebox-tui (non-AVX x86_64)
+        run: bash build-linux.sh
+
+      - name: Build Debian .deb package
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          bash build-deb.sh "$VERSION"
+          cp "dist/moviebox-desktop_${VERSION}_amd64.deb" "dist/moviebox-desktop-amd64.deb"
+
+      - name: Build portable .tar.gz bundle
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          BUNDLE="Moviebox-Desktop-${VERSION}-amd64"
+          mkdir -p "dist/${BUNDLE}"
+          cp -r linux-desktop install-local.sh LICENSE README.md "dist/${BUNDLE}/"
+          tar -C dist -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+          cp "dist/${BUNDLE}.tar.gz" "dist/moviebox-desktop-amd64.tar.gz"
+          rm -rf "dist/${BUNDLE}"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Moviebox-Desktop-Packages
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch' && env.RELEASE_TYPE != 'artifact-only'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Moviebox-Desktop ${{ steps.ver.outputs.version }} (build ${{ github.run_number }})
+          files: |
+            dist/*.deb
+            dist/*.tar.gz
+          prerelease: ${{ env.RELEASE_TYPE == 'prerelease' }}
+          draft: ${{ env.RELEASE_TYPE == 'draft' }}
