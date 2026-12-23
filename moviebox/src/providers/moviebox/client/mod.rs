@@ -39,7 +39,7 @@ pub const EXTENDED_EXTRA_HOST: &str = "https://apig.inmoviebox.com";
 const HOST_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const RETRY_STATUS_CODES: &[u16] = &[406, 407, 429, 500, 502, 503, 504];
 const REGION_BLOCK_MESSAGE: &str = "Service not available in current region";
-const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 const ESCALATION_STATE_TTL: Duration = Duration::from_secs(5 * 60);
 const ESCALATION_MAX_HOSTS: usize = 3;
 const RESPONSE_BODY_CAP_BYTES: usize = 16 * 1024 * 1024;
@@ -150,7 +150,7 @@ impl MovieBoxClient {
             crate::net::http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(12))
-                .connect_timeout(Duration::from_secs(3))
+                .connect_timeout(Duration::from_secs(5))
                 .tcp_keepalive(Duration::from_secs(30))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(4)
@@ -1055,6 +1055,7 @@ impl MovieBoxClient {
         let pool_len = self.host_pool().len().max(1);
         let mut backoff_ms: u64 = 50;
         let mut region_fallback_used = false;
+        let mut saw_403 = false;
 
         for (i, (idx, base)) in host_order.into_iter().enumerate() {
             let now = Instant::now();
@@ -1155,6 +1156,19 @@ impl MovieBoxClient {
                                 .store((idx + 1) % pool_len, Ordering::Relaxed);
                             continue;
                         }
+                        saw_403 = true;
+                        let lower_body = resp_body.to_ascii_lowercase();
+                        let looks_like_waf_or_isp_block = auth_token.is_none()
+                            || lower_body.contains("<html")
+                            || lower_body.contains("<!doctype")
+                            || lower_body.contains("cloudfront")
+                            || lower_body.contains("access denied");
+                        if looks_like_waf_or_isp_block && i + 1 < pool_len {
+                            self.mark_host_unhealthy(&base);
+                            self.active_base_idx
+                                .store((idx + 1) % pool_len, Ordering::Relaxed);
+                            continue;
+                        }
                         return Err(ScraperError::ApiStatus(403));
                     }
 
@@ -1216,6 +1230,9 @@ impl MovieBoxClient {
             }
         }
 
+        if saw_403 {
+            return Err(ScraperError::ApiStatus(403));
+        }
         log::error!("moviebox: all hosts exhausted for [redacted]");
         Err(ScraperError::HostsExhausted)
     }

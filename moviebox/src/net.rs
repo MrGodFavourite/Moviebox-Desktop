@@ -1,5 +1,7 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
@@ -132,12 +134,136 @@ fn filter_public_addrs(name: &str, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         .collect()
 }
 
+static DOH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .pool_idle_timeout(Some(Duration::from_secs(60)))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+static DOH_CACHE: std::sync::LazyLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const DOH_CACHE_TTL: Duration = Duration::from_secs(600);
+const DOH_CACHE_MAX_ENTRIES: usize = 256;
+
+const DOH_PREFERRED_SUFFIXES: &[&str] = &[
+    "aoneroom.com",
+    "inmoviebox.com",
+    "hakunaymatata.com",
+    "movieboxhd.net",
+    "sportslive.wine",
+    "workers.dev",
+    "pages.dev",
+    "strem.fun",
+];
+
+fn should_prefer_doh(host: &str) -> bool {
+    if name_allows_non_public(host) || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if let Ok(val) = std::env::var("MOVIEBOX_DOH") {
+        if val == "0" || val.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if val == "1" || val.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    DOH_PREFERRED_SUFFIXES
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+}
+
+async fn query_doh_endpoint(url: &str, host: &str) -> Vec<IpAddr> {
+    let resp = match DOH_CLIENT
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/dns-json")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let Some(answers) = json.get("Answer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for ans in answers {
+        let rec_type = ans.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+        if rec_type != 1 && rec_type != 28 {
+            continue;
+        }
+        if let Some(data) = ans.get("data").and_then(|v| v.as_str()) {
+            if let Ok(ip) = data.trim().parse::<IpAddr>() {
+                if !is_non_public_ip(ip) && !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    if !ips.is_empty() {
+        log::debug!("DoH resolved {host} -> {} addr(s)", ips.len());
+    }
+    ips
+}
+
+async fn resolve_via_doh(host: &str) -> Vec<SocketAddr> {
+    if name_allows_non_public(host) || host.parse::<IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    {
+        let cache = DOH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((expires_at, ips)) = cache.get(host) {
+            if *expires_at > now && !ips.is_empty() {
+                return ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect();
+            }
+        }
+    }
+
+    let encoded = encode_path_segment(host);
+    let mut ips = query_doh_endpoint(
+        &format!("https://1.1.1.1/dns-query?name={encoded}&type=A"),
+        host,
+    )
+    .await;
+    if ips.is_empty() {
+        ips = query_doh_endpoint(
+            &format!("https://8.8.8.8/resolve?name={encoded}&type=A"),
+            host,
+        )
+        .await;
+    }
+
+    if !ips.is_empty() {
+        let mut cache = DOH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= DOH_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (exp, _)| *exp > now);
+            if cache.len() >= DOH_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(host.to_string(), (now + DOH_CACHE_TTL, ips.clone()));
+    }
+
+    ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()
+}
+
 impl Resolve for FallbackResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let primary = GLOBAL_RESOLVER.as_ref().map(Arc::clone);
         let fallback = FALLBACK_RESOLVER.as_ref().map(Arc::clone);
         Box::pin(async move {
             let host = name.as_str().to_string();
+            let prefer_doh = should_prefer_doh(&host);
             let lookup_to_addrs = |lookup: hickory_resolver::lookup_ip::LookupIp| {
                 let addrs: Vec<SocketAddr> = lookup
                     .into_iter()
@@ -145,6 +271,17 @@ impl Resolve for FallbackResolver {
                     .collect();
                 filter_public_addrs(&host, addrs)
             };
+
+            // For ISP-blocked streaming/provider domains (or when MOVIEBOX_DOH=1),
+            // resolve over HTTPS (1.1.1.1 / 8.8.8.8) first to bypass ISP DNS poisoning.
+            if prefer_doh {
+                let doh_addrs = resolve_via_doh(&host).await;
+                if !doh_addrs.is_empty() {
+                    let addrs: Addrs = Box::new(doh_addrs.into_iter());
+                    return Ok(addrs);
+                }
+            }
+
             let mut saw_non_public = false;
             if let Some(primary) = primary {
                 match primary.lookup_ip(&host).await {
@@ -179,6 +316,13 @@ impl Resolve for FallbackResolver {
                     Err(fallback_err) => {
                         log::warn!("fallback DNS lookup for {host} also failed: {fallback_err}");
                     }
+                }
+            }
+            if !prefer_doh {
+                let doh_addrs = resolve_via_doh(&host).await;
+                if !doh_addrs.is_empty() {
+                    let addrs: Addrs = Box::new(doh_addrs.into_iter());
+                    return Ok(addrs);
                 }
             }
             if !saw_non_public {

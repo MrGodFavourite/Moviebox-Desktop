@@ -102,6 +102,8 @@ class MovieBoxDesktopApp(Gtk.Window):
         self._is_fullscreen = False
         self._topbar_visible = bool(self.prefs.get("topbar_visible", True))
         self._toast_timer_id: int | None = None
+        self._resize_timer_id: int | None = None
+        self._last_term_size: tuple[int, int] = (0, 0)
         self._livetv_win: LiveTvWindow | None = None
         self._child_pid: int | None = None
 
@@ -298,6 +300,7 @@ class MovieBoxDesktopApp(Gtk.Window):
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["MOVIEBOX_GUI_HOST"] = "1"
+        env["MOVIEBOX_DOH"] = "1"
         env["MOVIEBOX_NATIVE_POSTERS"] = "1"
         env["MOVIEBOX_IMAGE_PROTOCOL"] = "halfblocks"
         env["MOVIEBOX_FILES"] = str(self.runtime_dir)
@@ -389,8 +392,19 @@ class MovieBoxDesktopApp(Gtk.Window):
                 self.prefs.set("ui_theme", theme_name)
                 self.palette.apply(theme_name, self.terminal)
 
-    def _on_terminal_resized(self, *_args) -> None:
+    def _on_terminal_resized(self, _widget, alloc) -> None:
+        size = (alloc.width, alloc.height)
+        if size == self._last_term_size:
+            return
+        self._last_term_size = size
+        if self._resize_timer_id is not None:
+            GLib.source_remove(self._resize_timer_id)
+        self._resize_timer_id = GLib.timeout_add(60, self._flush_terminal_resize)
+
+    def _flush_terminal_resize(self) -> bool:
+        self._resize_timer_id = None
         self.posters.update()
+        return False
 
     def _on_child_exited(self, _term, status: int) -> None:
         self._child_pid = None
@@ -490,6 +504,9 @@ class MovieBoxDesktopApp(Gtk.Window):
         return False
 
     def _on_delete_event(self, *_args) -> bool:
+        if self._resize_timer_id is not None:
+            GLib.source_remove(self._resize_timer_id)
+            self._resize_timer_id = None
         self.dialogs.dismiss_all()
         self.updater.cancel()
         self.player.shutdown()

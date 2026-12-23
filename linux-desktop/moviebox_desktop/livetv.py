@@ -1,15 +1,19 @@
-"""Modern dark GTK3 Live TV browser with channel logos, disk cache, and monogram fallbacks."""
+"""Modern dark GTK3 Live TV browser with local DoH/token proxy, fast fixed-height list, and cached logos."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import http.server
 import json
 import math
 import os
 import re
+import socketserver
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -30,13 +34,34 @@ try:
 except Exception:
     _HAS_CAIRO = False
 
-from .doh import fetch_bytes, fetch_text
+from .doh import (
+    DEFAULT_UA,
+    fetch_bytes,
+    fetch_text,
+    is_host_recently_dead,
+    mark_host_dead,
+    open_via_doh,
+)
 from .player import PlayerBridge
 
-CACHE_EXPIRY_SEC = 6 * 3600
+# Shorter 30-minute playlist cache so signed JioTV/SonyLIV/FanCode tokens stay fresh.
+CACHE_EXPIRY_SEC = 30 * 60
 LOGO_W = 54
 LOGO_H = 36
 LOGO_CACHE_TTL_SEC = 7 * 24 * 3600
+MAX_LOGO_MEM_CACHE = 200
+JIO_COOKIE_TTL_SEC = 15 * 60
+
+JIO_USER_AGENT = "PlayTV/7.1.5 (Linux;Android 8.1.0) ExoPlayerLib/2.11.7"
+SONY_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+)
+
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_M3U8_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+_MPD_BASEURL_RE = re.compile(r"(<BaseURL[^>]*>)(https?://[^<]+)(</BaseURL>)", re.IGNORECASE)
+_MPD_ATTR_URL_RE = re.compile(r'(\b(?:media|initialization|sourceURL)=")(https?://[^"]+)(")', re.IGNORECASE)
 
 # Muted, aesthetic badge hues for channel monogram fallbacks
 _BADGE_COLORS: list[tuple[float, float, float]] = [
@@ -51,9 +76,76 @@ _BADGE_COLORS: list[tuple[float, float, float]] = [
 ]
 
 
+def _normalize_clearkey_hex(raw: str | None) -> str | None:
+    """Normalize a 32-char hex, UUID, or base64/base64url ClearKey value to 32-char hex."""
+    if not raw:
+        return None
+    cleaned = raw.strip().replace("-", "")
+    if _HEX32_RE.match(cleaned):
+        return cleaned.lower()
+    # Try base64url / base64 decoding (16 bytes -> 32 hex chars)
+    b64 = raw.strip().replace("-", "+").replace("_", "/")
+    pad = (-len(b64)) % 4
+    if pad:
+        b64 += "=" * pad
+    try:
+        decoded = base64.b64decode(b64, validate=False)
+        if len(decoded) == 16:
+            return decoded.hex()
+    except Exception:
+        pass
+    return None
+
+
+def _parse_license_key_value(val: str) -> tuple[str | None, str | None]:
+    """Parse #KODIPROP license_key in hex kid:key, base64url kid:key, or ClearKey JSON format."""
+    val = val.strip()
+    if not val or val.startswith(("http://", "https://")):
+        return None, None
+    if val.startswith("{"):
+        try:
+            obj = json.loads(val)
+            keys = obj.get("keys")
+            if isinstance(keys, list) and keys:
+                first = keys[0]
+                if isinstance(first, dict):
+                    kid = _normalize_clearkey_hex(str(first.get("kid") or ""))
+                    key = _normalize_clearkey_hex(str(first.get("k") or ""))
+                    if key:
+                        return kid, key
+        except Exception:
+            return None, None
+    if ":" in val:
+        # Handle comma-separated multi-key strings by taking the first valid pair
+        for pair in val.split(","):
+            if ":" not in pair:
+                continue
+            raw_kid, raw_key = pair.split(":", 1)
+            kid = _normalize_clearkey_hex(raw_kid)
+            key = _normalize_clearkey_hex(raw_key)
+            if key:
+                return kid or raw_kid.strip(), key
+    return None, None
+
+
+def _extract_hdnea_token(text: str) -> str | None:
+    if not text or "error code" in text.lower():
+        return None
+    if "__hdnea__=" in text:
+        tok = text.split("__hdnea__=", 1)[1].split("&", 1)[0].split(";", 1)[0].strip()
+        return tok or None
+    return None
+
+
+def _append_hdnea(url: str, token: str | None) -> str:
+    if not token or "__hdnea__" in url:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}__hdnea__={token}"
+
+
 def _channel_initials(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9\s]", " ", name or "TV")
-    # Strip common pipe/quality noise
     words = [
         w
         for w in cleaned.split()
@@ -66,9 +158,9 @@ def _channel_initials(name: str) -> str:
     return (words[0][0] + words[1][0]).upper()
 
 
-def _badge_color_for(name: str) -> tuple[float, float, float]:
+def _badge_color_idx(name: str) -> int:
     digest = hashlib.md5(name.encode("utf-8", errors="ignore")).digest()
-    return _BADGE_COLORS[digest[0] % len(_BADGE_COLORS)]
+    return digest[0] % len(_BADGE_COLORS)
 
 
 def _rounded_rect_path(ctx, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -80,14 +172,14 @@ def _rounded_rect_path(ctx, x: float, y: float, w: float, h: float, r: float) ->
     ctx.close_path()
 
 
-def _render_monogram_badge(name: str) -> GdkPixbuf.Pixbuf | None:
+def _render_monogram_badge(initials: str, color_idx: int) -> GdkPixbuf.Pixbuf | None:
     """Draws a crisp 54x36 rounded monogram pill badge for channels without a logo yet."""
     if not _HAS_CAIRO:
         return None
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, LOGO_W, LOGO_H)
     ctx = cairo.Context(surface)
 
-    r, g, b = _badge_color_for(name)
+    r, g, b = _BADGE_COLORS[color_idx % len(_BADGE_COLORS)]
     _rounded_rect_path(ctx, 1, 1, LOGO_W - 2, LOGO_H - 2, 7)
     ctx.set_source_rgba(r, g, b, 0.92)
     ctx.fill_preserve()
@@ -95,7 +187,6 @@ def _render_monogram_badge(name: str) -> GdkPixbuf.Pixbuf | None:
     ctx.set_line_width(1.0)
     ctx.stroke()
 
-    initials = _channel_initials(name)
     ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
     ctx.set_font_size(14)
     xb, yb, tw, th, _xa, _ya = ctx.text_extents(initials)
@@ -113,7 +204,6 @@ def _frame_logo_pixbuf(src: GdkPixbuf.Pixbuf) -> GdkPixbuf.Pixbuf:
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, LOGO_W, LOGO_H)
     ctx = cairo.Context(surface)
 
-    # Light-neutral translucent tile so both dark and white broadcaster logos remain legible
     _rounded_rect_path(ctx, 1, 1, LOGO_W - 2, LOGO_H - 2, 7)
     ctx.set_source_rgba(0.95, 0.96, 0.98, 0.92)
     ctx.fill_preserve()
@@ -121,7 +211,6 @@ def _frame_logo_pixbuf(src: GdkPixbuf.Pixbuf) -> GdkPixbuf.Pixbuf:
     ctx.set_line_width(1.0)
     ctx.stroke()
 
-    # Clip logo inside rounded rectangle with slight padding
     _rounded_rect_path(ctx, 3, 3, LOGO_W - 6, LOGO_H - 6, 5)
     ctx.clip()
 
@@ -172,7 +261,7 @@ def _parse_pipe_headers(raw_line: str) -> tuple[str, dict[str, str]]:
 
 
 def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = False) -> list[LiveChannel]:
-    """Parses standard M3U/M3U8, #EXTVLCOPT, #KODIPROP ClearKey, and pipe-header streams."""
+    """Parses standard M3U/M3U8, #EXTVLCOPT, #EXTHTTP, #KODIPROP ClearKey, and pipe-header streams."""
     channels: list[LiveChannel] = []
     cur_name = ""
     cur_logo: str | None = None
@@ -231,19 +320,30 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
             prop = line[len("#KODIPROP:") :].strip()
             if "license_key=" in prop:
                 val = prop.split("license_key=", 1)[1].strip()
-                if ":" in val and not val.startswith("http"):
-                    kid, key = val.split(":", 1)
-                    cur_key_id = kid.strip()
-                    cur_key = key.strip()
+                kid, key = _parse_license_key_value(val)
+                if key:
+                    cur_key_id = kid
+                    cur_key = key
         elif line.startswith("http://") or line.startswith("https://"):
             url, pipe_hdrs = _parse_pipe_headers(line)
+            if "[geo-blocked]" in cur_name.lower():
+                cur_name = ""
+                cur_logo = None
+                cur_cat = default_category
+                cur_id = ""
+                cur_headers = {}
+                cur_key_id = None
+                cur_key = None
+                cur_cookie = None
+                continue
             if url.startswith("https://cdns.jp-primehome.com:8000"):
                 url = url.replace("https://", "http://", 1)
             merged_hdrs = dict(cur_headers)
             merged_hdrs.update(pipe_hdrs)
             if cur_cookie and "Cookie" not in merged_hdrs:
                 merged_hdrs["Cookie"] = cur_cookie
-            if "sonyliv" in url.lower() and "Referer" not in merged_hdrs:
+            lower_u = url.lower()
+            if ("sonyliv" in lower_u or "slivcdn.com" in lower_u) and "Referer" not in merged_hdrs:
                 merged_hdrs["Referer"] = "https://www.sonyliv.com/"
                 merged_hdrs["Origin"] = "https://www.sonyliv.com"
 
@@ -255,7 +355,7 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
                     stream_url=url,
                     category=cur_cat or default_category,
                     logo=cur_logo,
-                    is_jiotv=is_jiotv,
+                    is_jiotv=is_jiotv or ("jio.com" in lower_u) or ("bpk-tv" in lower_u),
                     key_id=cur_key_id,
                     key=cur_key,
                     cookie=cur_cookie,
@@ -274,8 +374,244 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
     return channels
 
 
+@dataclass
+class _ProxySession:
+    upstream_url: str
+    headers: dict[str, str]
+    hdnea_token: str | None
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class LiveTvProxy:
+    """Local 127.0.0.1 DoH + header/token-injecting HTTP proxy for mpv/VLC Live TV playback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, _ProxySession] = OrderedDict()
+        self._counter = 0
+        self._server: _ThreadingHTTPServer | None = None
+        self._port = 0
+
+    def ensure_started(self) -> int:
+        with self._lock:
+            if self._server is not None:
+                return self._port
+            proxy_ref = self
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, _fmt: str, *_args) -> None:
+                    return
+
+                def do_HEAD(self) -> None:
+                    self._handle("HEAD")
+
+                def do_GET(self) -> None:
+                    self._handle("GET")
+
+                def _handle(self, method: str) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    parts = parsed.path.strip("/").split("/", 2)
+                    if len(parts) < 2 or parts[0] != "s":
+                        self.send_error(404)
+                        return
+                    sid = parts[1]
+                    sess = proxy_ref.get_session(sid)
+                    if sess is None:
+                        self.send_error(404)
+                        return
+
+                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                    if "u" in qs and qs["u"]:
+                        target_url = qs["u"][0]
+                    elif len(parts) == 3 and parts[2] not in ("manifest.m3u8", "manifest.mpd", "stream"):
+                        target_url = urllib.parse.urljoin(sess.upstream_url, parts[2])
+                        if parsed.query:
+                            target_url = f"{target_url}?{parsed.query}"
+                    else:
+                        target_url = sess.upstream_url
+
+                    target_url = _append_hdnea(target_url, sess.hdnea_token)
+
+                    req_hdrs = dict(sess.headers)
+                    rng = self.headers.get("Range")
+                    if rng:
+                        req_hdrs["Range"] = rng
+
+                    try:
+                        status, resp_hdrs, resp, close_fn, final_url = open_via_doh(
+                            target_url,
+                            headers=req_hdrs,
+                            timeout=14.0,
+                            max_redirects=5,
+                            method=method,
+                        )
+                    except Exception as exc:
+                        self.send_error(502, f"Upstream fetch failed: {exc}")
+                        return
+
+                    try:
+                        ctype = ""
+                        for k, v in resp_hdrs.items():
+                            if k.lower() == "content-type":
+                                ctype = v
+                                break
+                        lower_ct = ctype.lower()
+                        lower_final = final_url.lower()
+                        is_hls = (
+                            "mpegurl" in lower_ct
+                            or lower_final.split("?", 1)[0].endswith(".m3u8")
+                        )
+                        is_dash = (
+                            "dash+xml" in lower_ct
+                            or lower_final.split("?", 1)[0].endswith(".mpd")
+                        )
+
+                        if method == "GET" and status == 200 and (is_hls or is_dash):
+                            raw_body = resp.read()
+                            text = raw_body.decode("utf-8", errors="ignore")
+                            if is_hls:
+                                rewritten = proxy_ref.rewrite_m3u8(sid, final_url, text, sess.hdnea_token)
+                            else:
+                                rewritten = proxy_ref.rewrite_mpd(sid, final_url, text, sess.hdnea_token)
+                            out_bytes = rewritten.encode("utf-8")
+                            self.send_response(200)
+                            self.send_header(
+                                "Content-Type",
+                                ctype or ("application/vnd.apple.mpegurl" if is_hls else "application/dash+xml"),
+                            )
+                            self.send_header("Content-Length", str(len(out_bytes)))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(out_bytes)
+                            return
+
+                        self.send_response(status)
+                        for k, v in resp_hdrs.items():
+                            kl = k.lower()
+                            if kl in (
+                                "transfer-encoding",
+                                "connection",
+                                "keep-alive",
+                                "content-encoding",
+                            ):
+                                continue
+                            self.send_header(k, v)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        if method == "HEAD":
+                            return
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except Exception:
+                        pass
+                    finally:
+                        close_fn()
+
+            srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self._server = srv
+            self._port = int(srv.server_address[1])
+            threading.Thread(
+                target=srv.serve_forever,
+                kwargs={"poll_interval": 0.5},
+                daemon=True,
+                name="mb-livetv-proxy",
+            ).start()
+            return self._port
+
+    def register(
+        self,
+        upstream_url: str,
+        headers: dict[str, str],
+        hdnea_token: str | None,
+    ) -> str:
+        port = self.ensure_started()
+        with self._lock:
+            self._counter += 1
+            sid = str(self._counter)
+            self._sessions[sid] = _ProxySession(
+                upstream_url=upstream_url,
+                headers=dict(headers),
+                hdnea_token=hdnea_token,
+            )
+            while len(self._sessions) > 16:
+                self._sessions.popitem(last=False)
+
+        lower_path = urllib.parse.urlsplit(upstream_url).path.lower()
+        if lower_path.endswith(".mpd"):
+            suffix = "manifest.mpd"
+        elif lower_path.endswith(".m3u8"):
+            suffix = "manifest.m3u8"
+        else:
+            suffix = "stream"
+        return f"http://127.0.0.1:{port}/s/{sid}/{suffix}"
+
+    def get_session(self, sid: str) -> _ProxySession | None:
+        with self._lock:
+            return self._sessions.get(sid)
+
+    def _proxify_url(self, sid: str, base_url: str, ref: str, hdnea_token: str | None) -> str:
+        abs_url = _append_hdnea(urllib.parse.urljoin(base_url, ref), hdnea_token)
+        q = urllib.parse.urlencode({"u": abs_url})
+        return f"http://127.0.0.1:{self._port}/s/{sid}/seg?{q}"
+
+    def rewrite_m3u8(self, sid: str, base_url: str, text: str, hdnea_token: str | None) -> str:
+        out_lines: list[str] = []
+        for raw in text.splitlines():
+            s = raw.strip()
+            if not s:
+                out_lines.append(raw)
+            elif s.startswith("#"):
+                if 'URI="' in raw:
+                    out_lines.append(
+                        _M3U8_URI_ATTR_RE.sub(
+                            lambda m: f'URI="{self._proxify_url(sid, base_url, m.group(1), hdnea_token)}"',
+                            raw,
+                        )
+                    )
+                else:
+                    out_lines.append(raw)
+            else:
+                out_lines.append(self._proxify_url(sid, base_url, s, hdnea_token))
+        return "\n".join(out_lines) + "\n"
+
+    def rewrite_mpd(self, sid: str, base_url: str, text: str, hdnea_token: str | None) -> str:
+        # Ensure relative segment templates resolve against our proxy base URL when no BaseURL exists.
+        rewritten = _MPD_BASEURL_RE.sub(
+            lambda m: f"{m.group(1)}{self._proxify_url(sid, base_url, m.group(2), hdnea_token)}{m.group(3)}",
+            text,
+        )
+        rewritten = _MPD_ATTR_URL_RE.sub(
+            lambda m: f"{m.group(1)}{self._proxify_url(sid, base_url, m.group(2), hdnea_token)}{m.group(3)}",
+            rewritten,
+        )
+        return rewritten
+
+    def shutdown(self) -> None:
+        with self._lock:
+            srv = self._server
+            self._server = None
+            self._sessions.clear()
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+
+
 class LiveTvRepository:
-    """Fetches and caches all Live TV sources and logos with Cloudflare DoH."""
+    """Fetches and caches Live TV sources, dynamic JioTV tokens, and logos with Cloudflare DoH."""
 
     def __init__(self, cache_dir: Path, data_dir: Path) -> None:
         self.cache_dir = cache_dir / "livetv"
@@ -284,9 +620,126 @@ class LiveTvRepository:
         self.logo_dir.mkdir(parents=True, exist_ok=True)
         self.fav_path = data_dir / "livetv_favorites.json"
 
+        self._jio_cookie_lock = threading.Lock()
+        self._jio_cookie: str | None = None
+        self._jio_cookie_ts: float = 0.0
+
     def logo_cache_path(self, url: str) -> Path:
         digest = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()
         return self.logo_dir / f"{digest}.png"
+
+    def get_active_dynamic_jio_cookie(self, force: bool = False) -> str | None:
+        """Ports LiveTvScreen.kt getActiveDynamicJioCookie() with 15-min caching + zio.m3u fallback."""
+        now = time.monotonic()
+        with self._jio_cookie_lock:
+            if not force and self._jio_cookie and (now - self._jio_cookie_ts) < JIO_COOKIE_TTL_SEC:
+                return self._jio_cookie
+
+        token: str | None = None
+        ms = int(time.time() * 1000)
+        try:
+            raw = fetch_text(
+                f"https://allinonereborn2.online/jstrweb2/cookies.json?t={ms}",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=6.0,
+                prefer_doh=True,
+            )
+            items = json.loads(raw)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        tok = _extract_hdnea_token(str(item.get("cookie") or ""))
+                        if tok:
+                            token = tok
+                            break
+        except Exception:
+            pass
+
+        if not token:
+            try:
+                zio = fetch_text(
+                    f"https://raw.githubusercontent.com/sportlive18/sportlink-update/main/zio.m3u?t={int(time.time())}",
+                    timeout=8.0,
+                    prefer_doh=True,
+                )
+                tok = _extract_hdnea_token(zio)
+                if tok:
+                    token = tok
+            except Exception:
+                pass
+
+        with self._jio_cookie_lock:
+            if token:
+                self._jio_cookie = token
+                self._jio_cookie_ts = now
+            return self._jio_cookie
+
+    def prepare_playback(
+        self, ch: LiveChannel, proxy: LiveTvProxy
+    ) -> tuple[str, list[tuple[str, str]], tuple[str, str] | None]:
+        """Resolve fresh JioTV/SonyLIV tokens, proper User-Agent/Cookie headers, and local DoH proxy URL."""
+        url = ch.stream_url.strip()
+        lower_u = url.lower()
+        is_jio_cdn = ch.is_jiotv or ("jio.com" in lower_u) or ("bpk-tv" in lower_u)
+        is_sony = ("slivcdn.com" in lower_u) or ("sonyliv" in lower_u) or (ch.category.lower() in ("sony", "sonyliv"))
+
+        headers: dict[str, str] = dict(ch.headers)
+        has_ua = any(k.lower() == "user-agent" for k in headers)
+        if not has_ua:
+            if is_jio_cdn:
+                headers["User-Agent"] = JIO_USER_AGENT
+            elif is_sony:
+                headers["User-Agent"] = SONY_USER_AGENT
+            else:
+                headers["User-Agent"] = DEFAULT_UA
+
+        hdnea_token = _extract_hdnea_token(url) or _extract_hdnea_token(ch.cookie or "")
+        if not hdnea_token:
+            for k, v in headers.items():
+                if k.lower() == "cookie":
+                    hdnea_token = _extract_hdnea_token(v)
+                    if hdnea_token:
+                        break
+
+        if is_jio_cdn:
+            # Refresh live JioTV token if missing (or when URL lacks __hdnea__)
+            if not hdnea_token:
+                hdnea_token = self.get_active_dynamic_jio_cookie()
+            if hdnea_token:
+                url = _append_hdnea(url, hdnea_token)
+                headers["Cookie"] = f"__hdnea__={hdnea_token}"
+
+        if is_sony:
+            headers.setdefault("Referer", "https://www.sonyliv.com/")
+            headers.setdefault("Origin", "https://www.sonyliv.com")
+            if "hdnea=" in url and not any(k.lower() == "cookie" for k in headers):
+                s_tok = url.split("hdnea=", 1)[1].split("&", 1)[0].strip()
+                if s_tok:
+                    headers["Cookie"] = f"hdnea={s_tok}"
+
+        clearkey: tuple[str, str] | None = None
+        if ch.key:
+            norm_key = _normalize_clearkey_hex(ch.key)
+            if norm_key:
+                clearkey = (ch.key_id or "", norm_key)
+
+        # Route JioTV, SonyLIV, ClearKey, or header/token-bearing streams through the local DoH proxy
+        # so mpv bypasses ISP DNS blocks and appends __hdnea__ to every DASH/HLS segment.
+        needs_proxy = (
+            is_jio_cdn
+            or is_sony
+            or bool(hdnea_token)
+            or bool(clearkey)
+            or bool(headers.get("Cookie"))
+            or bool(headers.get("Referer"))
+            or ".workers.dev" in lower_u
+            or ".pages.dev" in lower_u
+        )
+        if needs_proxy:
+            proxied_url = proxy.register(url, headers, hdnea_token)
+            return proxied_url, [], clearkey
+
+        return url, list(headers.items()), clearkey
 
     def load_favorites(self) -> set[str]:
         try:
@@ -347,7 +800,7 @@ class LiveTvRepository:
 
     def _safe_m3u(self, url: str, cat: str, is_jiotv: bool = False) -> list[LiveChannel]:
         try:
-            txt = fetch_text(url, timeout=10.0)
+            txt = fetch_text(url, timeout=8.0, prefer_doh=True)
             if "#EXTM3U" in txt or "#EXTINF" in txt:
                 return parse_m3u(txt, default_category=cat, is_jiotv=is_jiotv)
         except Exception:
@@ -364,7 +817,13 @@ class LiveTvRepository:
     def _fetch_manish_worker(self) -> list[LiveChannel]:
         now = int(time.time() * 1000)
         try:
-            raw = json.loads(fetch_text(f"https://jiotv-api.manishjaiswal.workers.dev/?t={now}", timeout=10.0))
+            raw = json.loads(
+                fetch_text(
+                    f"https://jiotv-api.manishjaiswal.workers.dev/?t={now}",
+                    timeout=8.0,
+                    prefer_doh=True,
+                )
+            )
             items = raw if isinstance(raw, list) else raw.get("channels", []) if isinstance(raw, dict) else []
             out: list[LiveChannel] = []
             for it in items:
@@ -376,6 +835,13 @@ class LiveTvRepository:
                     continue
                 cookie = str(it.get("cookie") or "").strip() or None
                 hdrs = {"Cookie": cookie} if cookie else {}
+                raw_kid = str(it.get("keyId") or "").strip() or None
+                raw_key = str(it.get("key") or "").strip() or None
+                if raw_kid and ":" in raw_kid and not raw_key:
+                    kid, key = _parse_license_key_value(raw_kid)
+                else:
+                    kid = _normalize_clearkey_hex(raw_kid) or raw_kid
+                    key = _normalize_clearkey_hex(raw_key)
                 out.append(
                     LiveChannel(
                         id=str(it.get("id") or f"jio_{len(out)}"),
@@ -384,8 +850,8 @@ class LiveTvRepository:
                         category=str(it.get("category") or it.get("cat") or "JioTV"),
                         logo=str(it.get("logo") or "").strip() or None,
                         is_jiotv=True,
-                        key_id=str(it.get("keyId") or "").strip() or None,
-                        key=str(it.get("key") or "").strip() or None,
+                        key_id=kid,
+                        key=key,
                         cookie=cookie,
                         headers=hdrs,
                     )
@@ -408,7 +874,11 @@ class LiveTvRepository:
                 "JioTV",
                 is_jiotv=True,
             ),
-            lambda: self._safe_m3u(f"https://raw.githubusercontent.com/sportlive18/sportlink-update/main/zio.m3u?t={ts}", "JioTV", True),
+            lambda: self._safe_m3u(
+                f"https://raw.githubusercontent.com/sportlive18/sportlink-update/main/zio.m3u?t={ts}",
+                "JioTV",
+                True,
+            ),
             lambda: self._fetch_first_working_m3u(
                 [
                     "https://fancodeyash.mehengipadegi.workers.dev/",
@@ -417,12 +887,30 @@ class LiveTvRepository:
                 ],
                 "FanCode",
             ),
-            lambda: self._safe_m3u(f"https://raw.githubusercontent.com/sportlive18/Sonyliv-Playlist-Autoupdate/main/sony.m3u?t={ts}", "SonyLIV"),
-            lambda: self._safe_m3u(f"https://raw.githubusercontent.com/alexandermail371/cricfytv/refs/heads/main/sunxt.m3u?t={ts}", "SunXT"),
-            lambda: self._safe_m3u("https://raw.githubusercontent.com/srhady/willow-event/refs/heads/main/live_sports.m3u", "Sports"),
-            lambda: self._safe_m3u("https://raw.githubusercontent.com/srhady/willow-event/refs/heads/main/primevideo_sports.m3u", "Sports"),
-            lambda: self._safe_m3u("https://raw.githubusercontent.com/abusaeeidx/CricHd-playlists-Auto-Update-permanent/refs/heads/main/ALL.m3u", "Sports"),
-            lambda: self._safe_m3u("https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/dishtv.m3u", "DishTV"),
+            lambda: self._safe_m3u(
+                f"https://raw.githubusercontent.com/sportlive18/Sonyliv-Playlist-Autoupdate/main/sony.m3u?t={ts}",
+                "SonyLIV",
+            ),
+            lambda: self._safe_m3u(
+                f"https://raw.githubusercontent.com/alexandermail371/cricfytv/refs/heads/main/sunxt.m3u?t={ts}",
+                "SunXT",
+            ),
+            lambda: self._safe_m3u(
+                "https://raw.githubusercontent.com/srhady/willow-event/refs/heads/main/live_sports.m3u",
+                "Sports",
+            ),
+            lambda: self._safe_m3u(
+                "https://raw.githubusercontent.com/srhady/willow-event/refs/heads/main/primevideo_sports.m3u",
+                "Sports",
+            ),
+            lambda: self._safe_m3u(
+                "https://raw.githubusercontent.com/abusaeeidx/CricHd-playlists-Auto-Update-permanent/refs/heads/main/ALL.m3u",
+                "Sports",
+            ),
+            lambda: self._safe_m3u(
+                "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/dishtv.m3u",
+                "DishTV",
+            ),
             lambda: self._fetch_first_working_m3u(
                 [
                     "https://playlists-by-playztv.pages.dev/wavesno.m3u",
@@ -432,6 +920,7 @@ class LiveTvRepository:
             ),
             lambda: self._safe_m3u("https://playlists-by-playztv.pages.dev/dangalp.m3u", "Waves"),
             lambda: self._safe_m3u("https://raw.githubusercontent.com/himanshu-temp/m3u/main/lgtv.m3u", "LG TV"),
+            lambda: self._safe_m3u("https://iptv-org.github.io/iptv/languages/hin.m3u", "Hindi IPTV"),
             lambda: self._safe_m3u("https://iptv-org.github.io/iptv/countries/in.m3u", "India IPTV"),
         ]
         return self._run_parallel(tasks)
@@ -454,7 +943,7 @@ class LiveTvRepository:
 
 
 class LiveTvWindow(Gtk.Window):
-    """Modern dark GTK3 Live TV browser with cached channel logos and monogram fallbacks."""
+    """Fast dark GTK3 Live TV browser with fixed-height TreeView, local DoH proxy, and cached logos."""
 
     def __init__(
         self,
@@ -470,22 +959,25 @@ class LiveTvWindow(Gtk.Window):
         self.get_style_context().add_class("mb-livetv")
 
         self.repo = LiveTvRepository(cache_dir, data_dir)
+        self.proxy = LiveTvProxy()
         self.player = player
         self.show_toast = show_toast
 
         self._all_channels: list[LiveChannel] = []
+        self._search_index: list[tuple[str, str]] = []
         self._filtered: list[LiveChannel] = []
         self._favorites: set[str] = self.repo.load_favorites()
         self._selected_category = "All"
         self._current_region = "IN_ALL"
 
-        self._logo_cache: dict[str, GdkPixbuf.Pixbuf | None] = {}
-        self._badge_cache: dict[str, GdkPixbuf.Pixbuf | None] = {}
+        self._logo_cache: OrderedDict[str, GdkPixbuf.Pixbuf | None] = OrderedDict()
+        self._badge_cache: dict[tuple[str, int], GdkPixbuf.Pixbuf | None] = {}
         self._logo_pending: set[str] = set()
         self._url_to_rows: dict[str, list[int]] = {}
         self._logo_timer = 0
+        self._search_timer = 0
         self._closed = False
-        self._logo_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="mb-tv-logo")
+        self._logo_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mb-tv-logo")
 
         self._build_ui()
         self.connect("key-press-event", self._on_key_press)
@@ -516,7 +1008,7 @@ class LiveTvWindow(Gtk.Window):
         self.search_entry.set_placeholder_text("Search channels or categories…  (Ctrl+F)")
         self.search_entry.get_style_context().add_class("mb-entry")
         self.search_entry.set_hexpand(True)
-        self.search_entry.connect("search-changed", lambda *_: self._apply_filters())
+        self.search_entry.connect("search-changed", self._on_search_changed)
         header.pack_start(self.search_entry, True, True, 8)
 
         btn_custom = Gtk.Button(label="＋ Load M3U")
@@ -570,7 +1062,7 @@ class LiveTvWindow(Gtk.Window):
         sidebar.pack_start(cat_sc, True, True, 0)
         paned.pack1(sidebar, False, False)
 
-        # Channel List Area
+        # Channel List Area (fixed-height mode = O(1) layout for thousands of rows)
         content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         content_box.get_style_context().add_class("mb-tv-content")
 
@@ -583,7 +1075,7 @@ class LiveTvWindow(Gtk.Window):
         self.tree.set_headers_visible(True)
         self.tree.set_enable_search(False)
         self.tree.set_grid_lines(Gtk.TreeViewGridLines.HORIZONTAL)
-        self.tree.set_fixed_height_mode(False)
+        self.tree.set_fixed_height_mode(True)
         self.tree.connect("row-activated", self._on_channel_activated)
         self.tree.connect("button-press-event", self._on_tree_button_press)
 
@@ -592,7 +1084,7 @@ class LiveTvWindow(Gtk.Window):
         star_rend.set_property("xalign", 0.5)
         star_rend.set_property("yalign", 0.5)
         star_col = Gtk.TreeViewColumn("★", star_rend, markup=1)
-        star_col.set_min_width(42)
+        star_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         star_col.set_fixed_width(42)
         star_col.set_alignment(0.5)
         self._star_col = star_col
@@ -604,7 +1096,8 @@ class LiveTvWindow(Gtk.Window):
         logo_rend.set_property("xalign", 0.5)
         logo_rend.set_property("yalign", 0.5)
         logo_col = Gtk.TreeViewColumn("LOGO", logo_rend, pixbuf=2)
-        logo_col.set_min_width(LOGO_W + 16)
+        logo_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+        logo_col.set_fixed_width(LOGO_W + 18)
         logo_col.set_alignment(0.5)
         self.tree.append_column(logo_col)
 
@@ -614,9 +1107,11 @@ class LiveTvWindow(Gtk.Window):
         name_rend.set_property("ypad", 8)
         name_rend.set_property("xpad", 6)
         name_col = Gtk.TreeViewColumn("CHANNEL", name_rend, markup=3)
+        name_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         name_col.set_expand(True)
         name_col.set_resizable(True)
-        name_col.set_min_width(280)
+        name_col.set_fixed_width(460)
+        name_col.set_min_width(240)
         self.tree.append_column(name_col)
 
         # Category column
@@ -626,8 +1121,10 @@ class LiveTvWindow(Gtk.Window):
         cat_rend.set_property("xpad", 8)
         cat_rend.set_property("foreground", "#A0A8C5")
         cat_col = Gtk.TreeViewColumn("CATEGORY", cat_rend, text=4)
+        cat_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         cat_col.set_resizable(True)
-        cat_col.set_min_width(150)
+        cat_col.set_fixed_width(180)
+        cat_col.set_min_width(120)
         self.tree.append_column(cat_col)
 
         ch_sc.add(self.tree)
@@ -669,13 +1166,13 @@ class LiveTvWindow(Gtk.Window):
         footer.pack_start(btn_play, False, False, 0)
 
     def _badge_for(self, name: str) -> GdkPixbuf.Pixbuf | None:
-        key = _channel_initials(name) + "|" + str(hash(name) % 8)
+        key = (_channel_initials(name), _badge_color_idx(name))
         if key not in self._badge_cache:
-            self._badge_cache[key] = _render_monogram_badge(name)
+            self._badge_cache[key] = _render_monogram_badge(key[0], key[1])
         return self._badge_cache[key]
 
     def _load_region_async(self, code: str, force: bool = False) -> None:
-        self.status_lbl.set_text("Fetching India Live TV playlists (with Cloudflare DoH fallback)…")
+        self.status_lbl.set_text("Fetching India Live TV playlists (with Cloudflare DoH)…")
 
         def worker() -> None:
             channels = self.repo.load_region(code, force_refresh=force)
@@ -684,9 +1181,10 @@ class LiveTvWindow(Gtk.Window):
         threading.Thread(target=worker, daemon=True, name="mb-tv-load").start()
 
     def _on_channels_loaded(self, code: str, channels: list[LiveChannel]) -> bool:
-        if code != self._current_region and code != "CUSTOM":
+        if self._closed or (code != self._current_region and code != "CUSTOM"):
             return False
         self._all_channels = channels
+        self._search_index = [(c.name.lower(), c.category.lower()) for c in channels]
         self.count_badge.set_text(f"{len(channels):,}")
         self._selected_category = "All"
         self._rebuild_categories()
@@ -751,6 +1249,17 @@ class LiveTvWindow(Gtk.Window):
             self._selected_category = cat
             self._apply_filters()
 
+    def _on_search_changed(self, *_args) -> None:
+        if self._search_timer:
+            GLib.source_remove(self._search_timer)
+        self._search_timer = GLib.timeout_add(150, self._flush_search)
+
+    def _flush_search(self) -> bool:
+        self._search_timer = 0
+        if not self._closed:
+            self._apply_filters()
+        return False
+
     @staticmethod
     def _star_markup(is_fav: bool) -> str:
         if is_fav:
@@ -767,30 +1276,40 @@ class LiveTvWindow(Gtk.Window):
         cat = self._selected_category
         self._filtered = []
         self._url_to_rows = {}
+
+        # Detach model while repopulating so GTK doesn't fire thousands of per-row layout signals.
+        self.tree.set_model(None)
         self.store.clear()
 
-        for ch in self._all_channels:
-            if cat == "★ Favorites" and ch.stream_url not in self._favorites:
+        favs = self._favorites
+        logo_cache = self._logo_cache
+        append = self.store.append
+        star_yes = self._star_markup(True)
+        star_no = self._star_markup(False)
+
+        for i, ch in enumerate(self._all_channels):
+            if cat == "★ Favorites" and ch.stream_url not in favs:
                 continue
             elif cat not in ("All", "★ Favorites") and ch.category != cat:
                 continue
-            if q and q not in ch.name.lower() and q not in ch.category.lower():
-                continue
+            if q:
+                n_low, c_low = self._search_index[i]
+                if q not in n_low and q not in c_low:
+                    continue
 
             idx = len(self._filtered)
             self._filtered.append(ch)
-            is_fav = ch.stream_url in self._favorites
+            is_fav = ch.stream_url in favs
             logo_url = ch.logo or ""
-            pixbuf = self._logo_cache.get(logo_url) if logo_url else None
+            pixbuf = logo_cache.get(logo_url) if logo_url else None
             if pixbuf is None:
                 pixbuf = self._badge_for(ch.name)
             if logo_url:
                 self._url_to_rows.setdefault(logo_url, []).append(idx)
 
-            self.store.append(
-                [idx, self._star_markup(is_fav), pixbuf, self._name_markup(ch), ch.category, ch.stream_url]
-            )
+            append([idx, star_yes if is_fav else star_no, pixbuf, self._name_markup(ch), ch.category, ch.stream_url])
 
+        self.tree.set_model(self.store)
         self._schedule_logos()
         self.status_lbl.set_text(
             f"Showing {len(self._filtered):,} of {len(self._all_channels):,} channels"
@@ -798,22 +1317,25 @@ class LiveTvWindow(Gtk.Window):
 
     def _schedule_logos(self, *_args) -> None:
         if not self._logo_timer and not self._closed:
-            self._logo_timer = GLib.timeout_add(90, self._load_visible_logos)
+            self._logo_timer = GLib.timeout_add(120, self._load_visible_logos)
 
     def _load_visible_logos(self) -> bool:
         self._logo_timer = 0
+        if self._closed or self.tree.get_model() is None:
+            return False
         visible = self.tree.get_visible_range()
         if not visible:
             return False
         first, last = (p.get_indices()[0] for p in visible)
-        end = min(len(self._filtered), last + 8)
+        end = min(len(self._filtered), last + 6)
         for ch in self._filtered[max(0, first - 2) : end]:
             url = (ch.logo or "").strip()
             if not url.startswith(("http://", "https://")):
                 continue
             if url in self._logo_cache:
+                self._logo_cache.move_to_end(url)
                 self._apply_logo(url)
-            elif url not in self._logo_pending:
+            elif url not in self._logo_pending and not is_host_recently_dead(url):
                 self._logo_pending.add(url)
                 self._logo_pool.submit(self._fetch_logo, url)
         return False
@@ -822,15 +1344,13 @@ class LiveTvWindow(Gtk.Window):
         pixbuf: GdkPixbuf.Pixbuf | None = None
         cache_file = self.repo.logo_cache_path(url)
         try:
-            # 1. Fast disk cache lookup
             if cache_file.is_file() and (time.time() - cache_file.stat().st_mtime) < LOGO_CACHE_TTL_SEC:
                 pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_file))
             else:
-                # 2. Fetch via urllib + Cloudflare DoH fallback
                 data = fetch_bytes(
                     url,
-                    headers={"Accept": "image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8"},
-                    timeout=8.0,
+                    headers={"Accept": "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8"},
+                    timeout=4.0,
                 )
                 loader = GdkPixbuf.PixbufLoader()
                 loader.connect("size-prepared", self._fit_logo)
@@ -847,6 +1367,7 @@ class LiveTvWindow(Gtk.Window):
                     except Exception:
                         pass
         except Exception:
+            mark_host_dead(url, ttl=60.0)
             pixbuf = None
         GLib.idle_add(self._on_logo_ready, url, pixbuf)
 
@@ -862,6 +1383,9 @@ class LiveTvWindow(Gtk.Window):
         if not self._closed:
             self._logo_pending.discard(url)
             self._logo_cache[url] = pixbuf
+            self._logo_cache.move_to_end(url)
+            while len(self._logo_cache) > MAX_LOGO_MEM_CACHE:
+                self._logo_cache.popitem(last=False)
             if pixbuf is not None:
                 self._apply_logo(url)
         return False
@@ -890,7 +1414,6 @@ class LiveTvWindow(Gtk.Window):
         return None
 
     def _on_tree_button_press(self, tree: Gtk.TreeView, event: Gdk.EventButton) -> bool:
-        # Single-click on the ★ column toggles favorite immediately
         if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS:
             info = tree.get_path_at_pos(int(event.x), int(event.y))
             if info is not None:
@@ -907,15 +1430,35 @@ class LiveTvWindow(Gtk.Window):
         ch = self._selected_channel()
         if ch is None:
             return
-        hdrs = list(ch.headers.items())
-        clearkey = (ch.key_id or "", ch.key or "") if ch.key else None
-        self.status_lbl.set_text(f"Launching {ch.name} in {self.player.active_player_label()}…")
+        self.status_lbl.set_text(f"Preparing {ch.name} (DoH + token)…")
+
+        def worker() -> None:
+            try:
+                play_url, hdrs, clearkey = self.repo.prepare_playback(ch, self.proxy)
+                GLib.idle_add(self._launch_prepared_channel, ch.name, play_url, hdrs, clearkey)
+            except Exception as exc:
+                GLib.idle_add(self.status_lbl.set_text, f"Failed to prepare {ch.name}: {exc}")
+
+        threading.Thread(target=worker, daemon=True, name="mb-tv-play").start()
+
+    def _launch_prepared_channel(
+        self,
+        name: str,
+        play_url: str,
+        hdrs: list[tuple[str, str]],
+        clearkey: tuple[str, str] | None,
+    ) -> bool:
+        if self._closed:
+            return False
+        self.status_lbl.set_text(f"Launching {name} in {self.player.active_player_label()}…")
         self.player.open_video(
-            url=ch.stream_url,
+            url=play_url,
             headers=hdrs,
-            title=f"Live TV: {ch.name}",
+            title=f"Live TV: {name}",
             clearkey=clearkey,
+            is_live=True,
         )
+        return False
 
     def _toggle_favorite_at_path(self, path: Gtk.TreePath) -> None:
         itr = self.store.get_iter(path)
@@ -1032,7 +1575,7 @@ class LiveTvWindow(Gtk.Window):
                 if p.is_file():
                     txt = p.read_text(encoding="utf-8", errors="ignore")
                 else:
-                    txt = fetch_text(val, timeout=15.0)
+                    txt = fetch_text(val, timeout=15.0, prefer_doh=True)
                 chs = parse_m3u(txt, default_category="Custom M3U")
                 GLib.idle_add(self._on_channels_loaded, "CUSTOM", chs)
             except Exception as exc:
@@ -1044,4 +1587,9 @@ class LiveTvWindow(Gtk.Window):
         self._closed = True
         if self._logo_timer:
             GLib.source_remove(self._logo_timer)
+            self._logo_timer = 0
+        if self._search_timer:
+            GLib.source_remove(self._search_timer)
+            self._search_timer = 0
+        self.proxy.shutdown()
         self._logo_pool.shutdown(wait=False, cancel_futures=True)

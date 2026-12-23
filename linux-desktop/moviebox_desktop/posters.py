@@ -1,4 +1,4 @@
-"""Off-thread TSV parser, LRU pixbuf cache, and click-through Cairo poster overlay."""
+"""Off-thread TSV parser, pre-rounded Cairo surface LRU cache, and click-through poster overlay."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ class PosterSlot:
 
 
 class PosterManager:
-    """Ports PosterManager.kt to a lightweight click-through GTK3 Cairo overlay."""
+    """Optimized click-through GTK3 Cairo poster overlay with pre-rounded surface caching."""
 
     def __init__(self, posters_file: Path, terminal) -> None:
         self.posters_file = posters_file
@@ -39,6 +39,8 @@ class PosterManager:
         self.drawing_area.set_app_paintable(True)
         self.drawing_area.set_halign(Gtk.Align.FILL)
         self.drawing_area.set_valign(Gtk.Align.FILL)
+        self.drawing_area.set_no_show_all(True)
+        self.drawing_area.hide()
         self.drawing_area.connect("draw", self._on_draw)
         self.drawing_area.connect("realize", self._make_click_through)
         self.drawing_area.connect("size-allocate", self._make_click_through)
@@ -47,9 +49,11 @@ class PosterManager:
         self._render_gen = 0
         self._shutdown = False
         self._slots: list[PosterSlot] = []
-        self._pixbufs: dict[str, GdkPixbuf.Pixbuf] = {}
-        self._lru: OrderedDict[str, GdkPixbuf.Pixbuf] = OrderedDict()
+        self._surfaces: dict[str, tuple[cairo.ImageSurface, int, int]] = {}
+        self._lru: OrderedDict[str, tuple[cairo.ImageSurface, int, int]] = OrderedDict()
+        self._in_flight: set[str] = set()
         self._max_cache = 64
+        self._draw_timer_id: int = 0
 
         self._parse_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mb-poster-parse")
         self._decode_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mb-poster-dec")
@@ -69,11 +73,35 @@ class PosterManager:
     def _cache_key(self, path: str, req_w: int, req_h: int) -> str:
         return f"{path}@{self._quantize(req_w)}x{self._quantize(req_h)}"
 
+    def _schedule_draw(self) -> None:
+        """Coalesce bursty poster decode completions into ~30 FPS repaints."""
+        if self._shutdown or self._draw_timer_id:
+            return
+        self._draw_timer_id = GLib.timeout_add(33, self._flush_draw)
+
+    def _flush_draw(self) -> bool:
+        self._draw_timer_id = 0
+        if not self._shutdown and self.drawing_area.get_visible():
+            self.drawing_area.queue_draw()
+        return False
+
     def clear_all(self) -> None:
         with self._lock:
             self._render_gen += 1
             self._slots = []
-        GLib.idle_add(self.drawing_area.queue_draw)
+        GLib.idle_add(self._set_overlay_visible, False)
+
+    def _set_overlay_visible(self, visible: bool) -> bool:
+        if self._shutdown:
+            return False
+        if visible:
+            if not self.drawing_area.get_visible():
+                self.drawing_area.show()
+            self.drawing_area.queue_draw()
+        else:
+            if self.drawing_area.get_visible():
+                self.drawing_area.hide()
+        return False
 
     def update(self) -> None:
         if self._shutdown:
@@ -144,44 +172,31 @@ class PosterManager:
                 return False
             self._slots = slots
 
-        for slot in slots:
-            key = self._cache_key(slot.path, slot.width, slot.height)
-            with self._lock:
+        if not slots:
+            # Hide overlay completely when no posters are visible so GTK3 skips full-window compositing.
+            if self.drawing_area.get_visible():
+                self.drawing_area.hide()
+            return False
+
+        to_decode: list[tuple[PosterSlot, str]] = []
+        with self._lock:
+            for slot in slots:
+                key = self._cache_key(slot.path, slot.width, slot.height)
                 cached = self._lru.get(key)
                 if cached is not None:
                     self._lru.move_to_end(key)
-                    self._pixbufs[key] = cached
-                    continue
+                    self._surfaces[key] = cached
+                elif key not in self._in_flight:
+                    self._in_flight.add(key)
+                    to_decode.append((slot, key))
+
+        for slot, key in to_decode:
             self._decode_pool.submit(self._decode_worker, gen, slot, key)
 
+        if not self.drawing_area.get_visible():
+            self.drawing_area.show()
         self.drawing_area.queue_draw()
         return False
-
-    def _decode_worker(self, gen: int, slot: PosterSlot, key: str) -> None:
-        if self._shutdown:
-            return
-        try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                slot.path,
-                max(1, slot.width),
-                max(1, slot.height),
-                True,  # preserve_aspect_ratio
-            )
-        except Exception:
-            return
-
-        with self._lock:
-            if self._shutdown:
-                return
-            self._lru[key] = pb
-            self._lru.move_to_end(key)
-            while len(self._lru) > self._max_cache:
-                old_key, _ = self._lru.popitem(last=False)
-                self._pixbufs.pop(old_key, None)
-            self._pixbufs[key] = pb
-            stale = gen != self._render_gen
-        if not stale:
-            GLib.idle_add(self.drawing_area.queue_draw)
 
     @staticmethod
     def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -193,29 +208,67 @@ class PosterManager:
         cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
         cr.close_path()
 
+    @classmethod
+    def _prerender_rounded_surface(cls, pb: GdkPixbuf.Pixbuf) -> tuple[cairo.ImageSurface, int, int]:
+        """Bake rounded corners once off-thread so _on_draw is a single fast blit."""
+        pw, ph = pb.get_width(), pb.get_height()
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, pw, ph)
+        cr = cairo.Context(surf)
+        cls._rounded_rect(cr, 0.0, 0.0, float(pw), float(ph), 6.0)
+        cr.clip()
+        Gdk.cairo_set_source_pixbuf(cr, pb, 0.0, 0.0)
+        cr.paint()
+        surf.flush()
+        return surf, pw, ph
+
+    def _decode_worker(self, gen: int, slot: PosterSlot, key: str) -> None:
+        try:
+            if self._shutdown:
+                return
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                slot.path,
+                max(1, slot.width),
+                max(1, slot.height),
+                True,  # preserve_aspect_ratio
+            )
+            entry = self._prerender_rounded_surface(pb)
+        except Exception:
+            with self._lock:
+                self._in_flight.discard(key)
+            return
+
+        with self._lock:
+            self._in_flight.discard(key)
+            if self._shutdown:
+                return
+            self._lru[key] = entry
+            self._lru.move_to_end(key)
+            while len(self._lru) > self._max_cache:
+                old_key, _ = self._lru.popitem(last=False)
+                self._surfaces.pop(old_key, None)
+            self._surfaces[key] = entry
+            stale = gen != self._render_gen
+        if not stale:
+            GLib.idle_add(self._schedule_draw)
+
     def _on_draw(self, _widget, cr: cairo.Context) -> bool:
         with self._lock:
             slots = list(self._slots)
-            pixbufs = dict(self._pixbufs)
+            surfaces = dict(self._surfaces)
 
         if not slots:
             return False
 
         for slot in slots:
             key = self._cache_key(slot.path, slot.width, slot.height)
-            pb = pixbufs.get(key)
-            if pb is None:
+            entry = surfaces.get(key)
+            if entry is None:
                 continue
-            pw, ph = pb.get_width(), pb.get_height()
-            draw_x = slot.left + (slot.width - pw) / 2.0
-            draw_y = slot.top + (slot.height - ph) / 2.0
-
-            cr.save()
-            self._rounded_rect(cr, draw_x, draw_y, pw, ph, 6.0)
-            cr.clip()
-            Gdk.cairo_set_source_pixbuf(cr, pb, draw_x, draw_y)
+            surf, pw, ph = entry
+            draw_x = int(slot.left + (slot.width - pw) / 2.0)
+            draw_y = int(slot.top + (slot.height - ph) / 2.0)
+            cr.set_source_surface(surf, draw_x, draw_y)
             cr.paint()
-            cr.restore()
         return False
 
     def shutdown(self) -> None:
@@ -223,6 +276,13 @@ class PosterManager:
             self._shutdown = True
             self._slots = []
             self._lru.clear()
-            self._pixbufs.clear()
+            self._surfaces.clear()
+            self._in_flight.clear()
+        if self._draw_timer_id:
+            try:
+                GLib.source_remove(self._draw_timer_id)
+            except Exception:
+                pass
+            self._draw_timer_id = 0
         self._parse_pool.shutdown(wait=False, cancel_futures=True)
         self._decode_pool.shutdown(wait=False, cancel_futures=True)

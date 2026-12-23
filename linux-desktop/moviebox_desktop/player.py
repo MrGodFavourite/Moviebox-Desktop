@@ -186,6 +186,7 @@ class PlayerBridge:
         state_path: str | None = None,
         title: str | None = None,
         clearkey: tuple[str, str] | None = None,
+        is_live: bool = False,
     ) -> bool:
         hdrs = headers or []
         pid = self.active_player_id()
@@ -198,6 +199,7 @@ class PlayerBridge:
                 state_path=state_path,
                 title=title,
                 clearkey=clearkey,
+                is_live=is_live,
             )
             return False
         self._launch(
@@ -209,6 +211,7 @@ class PlayerBridge:
             state_path=state_path,
             title=title,
             clearkey=clearkey,
+            is_live=is_live,
         )
         return False
 
@@ -222,6 +225,7 @@ class PlayerBridge:
         title: str | None,
         ipc_socket: str | None,
         clearkey: tuple[str, str] | None,
+        is_live: bool = False,
     ) -> list[str]:
         if player_id == "custom":
             raw = (self.prefs.get("custom_player_cmd") or "mpv").strip()
@@ -241,7 +245,21 @@ class PlayerBridge:
             if ipc_socket:
                 cmd.append(f"--input-ipc-server={ipc_socket}")
 
-            extra_headers: list[str] = []
+            if is_live:
+                # Bypass ytdl_hook-try_ytdl_first and tiny probesize in user mpv.conf so
+                # DASH (.mpd), HLS, and extensionless IPTV streams open reliably.
+                cmd.extend(
+                    [
+                        "--ytdl=no",
+                        "--demuxer-lavf-probesize=1048576",
+                        "--demuxer-lavf-analyzeduration=2",
+                        "--network-timeout=15",
+                        "--cache=yes",
+                        "--demuxer-max-bytes=32MiB",
+                        "--force-seekable=no",
+                    ]
+                )
+
             for k, v in headers:
                 kl = k.lower()
                 if kl == "user-agent":
@@ -249,14 +267,16 @@ class PlayerBridge:
                 elif kl == "referer":
                     cmd.append(f"--referrer={v}")
                 else:
-                    extra_headers.append(f"{k}: {v}")
-            if extra_headers:
-                cmd.append("--http-header-fields=" + ",".join(extra_headers))
+                    # Use -add per header so Cookie values containing commas never get split.
+                    cmd.append(f"--http-header-fields-add={k}: {v}")
             if clearkey and clearkey[1]:
-                # Hex decryption key for single-key CENC/DASH streams when supported by ffmpeg
                 clean_key = clearkey[1].strip().replace("-", "")
                 if len(clean_key) == 32:
-                    cmd.append(f"--demuxer-lavf-o=decryption_key={clean_key}")
+                    lower_url = url.lower()
+                    if ".mpd" in lower_url or "dash" in lower_url or "/manifest" in lower_url:
+                        cmd.append(f"--demuxer-lavf-o=cenc_decryption_key={clean_key}")
+                    else:
+                        cmd.append(f"--demuxer-lavf-o=decryption_key={clean_key}")
             cmd.append(url)
             return cmd
 
@@ -312,6 +332,7 @@ class PlayerBridge:
         state_path: str | None = None,
         title: str | None = None,
         clearkey: tuple[str, str] | None = None,
+        is_live: bool = False,
     ) -> None:
         ipc_socket: str | None = None
         if player_id == "mpv" and state_path:
@@ -329,6 +350,7 @@ class PlayerBridge:
             title=title,
             ipc_socket=ipc_socket,
             clearkey=clearkey,
+            is_live=is_live,
         )
 
         try:
@@ -428,6 +450,7 @@ class PlayerBridge:
         state_path: str | None = None,
         title: str | None = None,
         clearkey: tuple[str, str] | None = None,
+        is_live: bool = False,
     ) -> None:
         installed = self.detect_installed_players()
         dlg = Gtk.Dialog(
@@ -539,6 +562,7 @@ class PlayerBridge:
                 state_path=state_path,
                 title=title,
                 clearkey=clearkey,
+                is_live=is_live,
             )
 
     def shutdown(self) -> None:
