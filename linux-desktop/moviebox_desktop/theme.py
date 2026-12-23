@@ -188,6 +188,31 @@ class ThemePalette:
         .mb-card:hover {{
             border-color: {p.accent};
         }}
+        .mb-heading {{
+            color: {p.text};
+            font-weight: bold;
+            font-size: 15px;
+        }}
+        .mb-livetv treeview.view, .mb-livetv list, .mb-livetv row {{
+            background-color: {p.mantle};
+            color: {p.text};
+        }}
+        .mb-livetv treeview.view:selected, .mb-livetv row:selected,
+        .mb-livetv row:selected label {{
+            background-color: {p.accent};
+            color: {p.base};
+        }}
+        .mb-livetv treeview.view header button {{
+            background-image: none;
+            background-color: {p.surface};
+            color: {p.text};
+        }}
+        .mb-livetv label {{
+            color: {p.text};
+        }}
+        .mb-livetv .mb-btn-accent label {{
+            color: {p.base};
+        }}
         .mb-muted {{
             color: {p.subtext};
             font-size: 12px;

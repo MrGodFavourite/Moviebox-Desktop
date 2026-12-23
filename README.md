@@ -130,8 +130,7 @@ tar -xzf moviebox-desktop-amd64.tar.gz && cd Moviebox-Desktop-*-amd64
 
 ### Native Live TV Window (<kbd>Ctrl</kbd>+<kbd>T</kbd>)
 - **India (All-in-One):** JioTV (multi-worker & ManishWorker API fallbacks), FanCode, SonyLIV, SunXT, Live Sports / CricHD, DishTV, Waves, Dangal, LG TV, and India IPTV.
-- **Global Free TV:** Local Now, Vizio TV, Fire TV, TDT Global, and DhanyTV.
-- **World Countries & Custom M3U:** Dynamic `iptv-org` country picker plus local `.m3u` file or remote URL loading.
+- **India only & Custom M3U:** Indian sources plus local `.m3u` file or remote URL loading.
 - **Fast & Resilient:** Built-in **Cloudflare DNS-over-HTTPS (`1.1.1.1`)** fallback, 6-hour disk cache, category sidebar, instant search, persistent favorites, and 1-click playback in `mpv` / VLC.
 
 ### Movies, Series, Addons & Fast Downloads

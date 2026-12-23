@@ -211,32 +211,6 @@ class LiveTvRepository:
         except Exception:
             pass
 
-    def fetch_countries(self) -> list[tuple[str, str]]:
-        """Returns list of (code, label) with India & Global pinned at top."""
-        pinned = [
-            ("IN_ALL", "🇮🇳 India (All-in-One: JioTV, FanCode, SonyLIV, Sports, DishTV)"),
-            ("GLOBAL", "🌍 Global Free TV (Fire TV, Local Now, Vizio, TDT, DhanyTV)"),
-        ]
-        try:
-            raw = json.loads(fetch_text("https://iptv-org.github.io/api/countries.json", timeout=10.0))
-            others: list[tuple[str, str]] = []
-            for c in raw:
-                code = str(c.get("code") or "").strip().upper()
-                name = str(c.get("name") or "").strip()
-                flag = str(c.get("flag") or "").strip()
-                if code and name:
-                    others.append((code, f"{flag} {name}".strip()))
-            others.sort(key=lambda x: x[1])
-            return pinned + others
-        except Exception:
-            return pinned + [
-                ("IN", "🇮🇳 India (iptv-org)"),
-                ("US", "🇺🇸 United States"),
-                ("GB", "🇬🇧 United Kingdom"),
-                ("CA", "🇨🇦 Canada"),
-                ("AU", "🇦🇺 Australia"),
-            ]
-
     def load_region(self, code: str, force_refresh: bool = False) -> list[LiveChannel]:
         if not force_refresh:
             cached = self.load_cached(code)
@@ -245,10 +219,8 @@ class LiveTvRepository:
 
         if code == "IN_ALL":
             channels = self._fetch_india_all()
-        elif code == "GLOBAL":
-            channels = self._fetch_global_all()
         else:
-            channels = self._fetch_iptv_org_country(code)
+            channels = []
 
         if channels:
             self.save_cached(code, channels)
@@ -345,25 +317,6 @@ class LiveTvRepository:
         ]
         return self._run_parallel(tasks)
 
-    def _fetch_global_all(self) -> list[LiveChannel]:
-        tasks: list[Callable[[], list[LiveChannel]]] = [
-            lambda: self._safe_m3u("https://www.apsattv.com/localnow.m3u", "Local Now"),
-            lambda: self._safe_m3u("https://www.apsattv.com/vizio.m3u", "Vizio TV"),
-            lambda: self._safe_m3u("https://www.apsattv.com/firetv.m3u", "Fire TV"),
-            lambda: self._safe_m3u("https://www.tdtchannels.com/lists/tv.m3u", "TDT Global"),
-            lambda: self._fetch_first_working_m3u(
-                [
-                    "https://tv-api.isplay.my.id/api/v1/playlist.m3u",
-                    "https://raw.githubusercontent.com/dhasap/dhanytv/main/dhanytv.m3u",
-                ],
-                "Global IPTV",
-            ),
-        ]
-        return self._run_parallel(tasks)
-
-    def _fetch_iptv_org_country(self, code: str) -> list[LiveChannel]:
-        return self._safe_m3u(f"https://iptv-org.github.io/iptv/countries/{code.lower()}.m3u", code.upper())
-
     @staticmethod
     def _run_parallel(tasks: list[Callable[[], list[LiveChannel]]]) -> list[LiveChannel]:
         merged: list[LiveChannel] = []
@@ -401,18 +354,25 @@ class LiveTvWindow(Gtk.Window):
         self.player = player
         self.show_toast = show_toast
 
-        self._countries: list[tuple[str, str]] = []
         self._all_channels: list[LiveChannel] = []
         self._filtered: list[LiveChannel] = []
         self._favorites: set[str] = self.repo.load_favorites()
         self._selected_category = "All"
         self._current_region = "IN_ALL"
-        self._logo_cache: dict[str, GdkPixbuf.Pixbuf] = {}
+        self._logo_cache: dict[str, GdkPixbuf.Pixbuf | None] = {}
+        self._logo_pending: set[str] = set()
+        self._logo_timer = 0
+        self._closed = False
+        theme = Gtk.IconTheme.get_default()
+        try:
+            self._placeholder = theme.load_icon("video-display", 32, Gtk.IconLookupFlags.FORCE_SIZE)
+        except GLib.Error:
+            self._placeholder = None
         self._logo_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mb-tv-logo")
 
         self._build_ui()
         self.connect("destroy", self._on_destroy)
-        self._load_countries_async()
+        self._load_region_async("IN_ALL")
 
     def _build_ui(self) -> None:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -423,12 +383,9 @@ class LiveTvWindow(Gtk.Window):
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         root.pack_start(top, False, False, 0)
 
-        self.region_combo = Gtk.ComboBoxText()
-        self.region_combo.append("IN_ALL", "🇮🇳 India (All-in-One)")
-        self.region_combo.append("GLOBAL", "🌍 Global Free TV")
-        self.region_combo.set_active_id("IN_ALL")
-        self.region_combo.connect("changed", self._on_region_changed)
-        top.pack_start(self.region_combo, False, False, 0)
+        title = Gtk.Label(label="🇮🇳 India Live TV")
+        title.get_style_context().add_class("mb-heading")
+        top.pack_start(title, False, False, 4)
 
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.set_placeholder_text("Search channels...")
@@ -467,8 +424,8 @@ class LiveTvWindow(Gtk.Window):
         # Channels TreeView (fast & ultra-low RAM even with 2,000+ channels!)
         ch_sc = Gtk.ScrolledWindow()
         ch_sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        # Columns: index, star, name, category, url
-        self.store = Gtk.ListStore(int, str, str, str, str)
+        # Columns: index, star, name, category, url, logo
+        self.store = Gtk.ListStore(int, str, str, str, str, GdkPixbuf.Pixbuf)
         self.tree = Gtk.TreeView(model=self.store)
         self.tree.set_headers_visible(True)
         self.tree.set_enable_search(False)
@@ -484,7 +441,15 @@ class LiveTvWindow(Gtk.Window):
             col.set_min_width(width)
             self.tree.append_column(col)
 
+        logo_cell = Gtk.CellRendererPixbuf()
+        logo_cell.set_fixed_size(56, 40)
+        logo_col = Gtk.TreeViewColumn("Logo", logo_cell, pixbuf=5)
+        self.tree.insert_column(logo_col, 1)
+
         ch_sc.add(self.tree)
+        adj = ch_sc.get_vadjustment()
+        adj.connect("value-changed", self._schedule_logos)
+        adj.connect("changed", self._schedule_logos)
         paned.pack2(ch_sc, True, False)
 
         # Bottom action / status bar
@@ -506,32 +471,8 @@ class LiveTvWindow(Gtk.Window):
         btn_play.connect("clicked", lambda *_: self._play_selected())
         bottom.pack_start(btn_play, False, False, 0)
 
-    def _load_countries_async(self) -> None:
-        def worker() -> None:
-            countries = self.repo.fetch_countries()
-            GLib.idle_add(self._populate_countries, countries)
-
-        threading.Thread(target=worker, daemon=True, name="mb-tv-countries").start()
-        self._load_region_async("IN_ALL", force=False)
-
-    def _populate_countries(self, countries: list[tuple[str, str]]) -> bool:
-        self._countries = countries
-        self.region_combo.handler_block_by_func(self._on_region_changed)
-        self.region_combo.remove_all()
-        for code, label in countries:
-            self.region_combo.append(code, label)
-        self.region_combo.set_active_id(self._current_region)
-        self.region_combo.handler_unblock_by_func(self._on_region_changed)
-        return False
-
-    def _on_region_changed(self, combo: Gtk.ComboBoxText) -> None:
-        code = combo.get_active_id()
-        if code and code != self._current_region:
-            self._current_region = code
-            self._load_region_async(code, force=False)
-
     def _load_region_async(self, code: str, force: bool = False) -> None:
-        self.status_lbl.set_text(f"Loading channels for {code} (using Cloudflare DoH fallback)...")
+        self.status_lbl.set_text(f"Loading channels for India (using Cloudflare DoH fallback)...")
 
         def worker() -> None:
             channels = self.repo.load_region(code, force_refresh=force)
@@ -599,9 +540,67 @@ class LiveTvWindow(Gtk.Window):
             idx = len(self._filtered)
             self._filtered.append(ch)
             star = "★" if ch.stream_url in self._favorites else ""
-            self.store.append([idx, star, ch.name, ch.category, ch.stream_url])
+            logo = self._logo_cache.get(ch.logo or "") or self._placeholder
+            self.store.append([idx, star, ch.name, ch.category, ch.stream_url, logo])
 
+        self._schedule_logos()
         self.status_lbl.set_text(f"Showing {len(self._filtered)} of {len(self._all_channels)} channels.")
+
+    def _schedule_logos(self, *_args) -> None:
+        # Debounced: only rows on screen are downloaded, never all 2,000+.
+        if not self._logo_timer and not self._closed:
+            self._logo_timer = GLib.timeout_add(150, self._load_visible_logos)
+
+    def _load_visible_logos(self) -> bool:
+        self._logo_timer = 0
+        visible = self.tree.get_visible_range()
+        if not visible:
+            return False
+        first, last = (p.get_indices()[0] for p in visible)
+        for ch in self._filtered[first : last + 3]:
+            url = ch.logo or ""
+            if not url.startswith(("http://", "https://")):
+                continue
+            if url in self._logo_cache:
+                self._apply_logo(url)
+            elif url not in self._logo_pending:
+                self._logo_pending.add(url)
+                self._logo_pool.submit(self._fetch_logo, url)
+        return False
+
+    def _fetch_logo(self, url: str) -> None:
+        pixbuf = None
+        try:
+            loader = GdkPixbuf.PixbufLoader()
+            loader.connect("size-prepared", self._fit_logo)
+            try:
+                loader.write(fetch_bytes(url, timeout=8.0))
+            finally:
+                loader.close()
+            pixbuf = loader.get_pixbuf()
+        except Exception:
+            pass
+        GLib.idle_add(self._on_logo_ready, url, pixbuf)
+
+    @staticmethod
+    def _fit_logo(loader: GdkPixbuf.PixbufLoader, width: int, height: int) -> None:
+        scale = min(52 / max(width, 1), 36 / max(height, 1))
+        loader.set_size(max(1, int(width * scale)), max(1, int(height * scale)))
+
+    def _on_logo_ready(self, url: str, pixbuf: GdkPixbuf.Pixbuf | None) -> bool:
+        if not self._closed:
+            self._logo_pending.discard(url)
+            self._logo_cache[url] = pixbuf
+            self._apply_logo(url)
+        return False
+
+    def _apply_logo(self, url: str) -> None:
+        pixbuf = self._logo_cache.get(url)
+        if pixbuf is None:
+            return
+        for row in self.store:
+            if self._filtered[row[0]].logo == url and row[5] is not pixbuf:
+                row[5] = pixbuf
 
     def _selected_channel(self) -> LiveChannel | None:
         sel = self.tree.get_selection()
@@ -699,4 +698,7 @@ class LiveTvWindow(Gtk.Window):
         threading.Thread(target=worker, daemon=True, name="mb-tv-custom").start()
 
     def _on_destroy(self, *_args) -> None:
+        self._closed = True
+        if self._logo_timer:
+            GLib.source_remove(self._logo_timer)
         self._logo_pool.shutdown(wait=False, cancel_futures=True)
