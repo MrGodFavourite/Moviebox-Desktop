@@ -865,19 +865,9 @@ class LiveTvRepository:
         if clearkey is None and is_jio_cdn:
             clearkey = self._lookup_fallback_clearkey(ch.id)
 
-        # Route JioTV, SonyLIV, ClearKey, or header/token-bearing streams through the local DoH proxy
-        # so mpv bypasses ISP DNS blocks and appends __hdnea__ to every DASH/HLS segment.
-        needs_proxy = (
-            is_jio_cdn
-            or is_sony
-            or bool(hdnea_token)
-            or bool(clearkey)
-            or bool(headers.get("Cookie"))
-            or bool(headers.get("Referer"))
-            or ".workers.dev" in lower_u
-            or ".pages.dev" in lower_u
-        )
-        if needs_proxy:
+        # Route all HTTP(S) Live TV streams through the local DoH proxy so mpv always
+        # bypasses ISP DNS blocks, follows redirects, and injects headers/__hdnea__ on segments.
+        if url.startswith(("http://", "https://")):
             proxied_url = proxy.register(url, headers, hdnea_token)
             return proxied_url, [], clearkey
 

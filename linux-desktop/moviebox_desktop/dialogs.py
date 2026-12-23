@@ -467,6 +467,7 @@ def export_diagnostics_async(
             append_tail("Self-test", log_dir / "moviebox_selftest.txt", 32 * 1024)
             append_tail("App log", log_dir / "moviebox-tui_rCURRENT.log", 128 * 1024)
             append_tail("Proxy log", log_dir / "proxy.log", 64 * 1024)
+            append_tail("Player log", log_dir / "player-mpv.log", 32 * 1024)
 
             out_file.write_text("".join(parts), encoding="utf-8")
             msg = f"Saved diagnostics to:\n{out_file}"

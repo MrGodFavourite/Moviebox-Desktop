@@ -564,6 +564,9 @@ fn mpv_command(
     if is_dash {
         command.arg(format!("{prefix}ytdl=yes"));
         command.arg(format!("{prefix}force-seekable=yes"));
+        if !iina {
+            command.arg(format!("{prefix}ytdl-raw-options-append=ignore-config="));
+        }
     } else {
         command.arg(format!("{prefix}ytdl=no"));
     }

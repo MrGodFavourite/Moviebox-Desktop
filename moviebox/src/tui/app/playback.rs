@@ -397,7 +397,12 @@ impl App {
             let has_extra_headers = headers.iter().any(|(name, _)| {
                 !name.eq_ignore_ascii_case("referer") && !name.eq_ignore_ascii_case("user-agent")
             });
+            let link_host_needs_doh = url::Url::parse(&link)
+                .ok()
+                .and_then(|u| u.host_str().map(crate::net::should_prefer_doh))
+                .unwrap_or(false);
             let eager_proxy = is_dash
+                || link_host_needs_doh
                 || (matches!(
                     kind,
                     crate::tui::state::PlayerKind::Vlc

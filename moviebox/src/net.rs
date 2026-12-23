@@ -174,7 +174,7 @@ const DOH_PREFERRED_SUFFIXES: &[&str] = &[
     "strem.fun",
 ];
 
-fn should_prefer_doh(host: &str) -> bool {
+pub(crate) fn should_prefer_doh(host: &str) -> bool {
     if name_allows_non_public(host) || host.parse::<IpAddr>().is_ok() {
         return false;
     }

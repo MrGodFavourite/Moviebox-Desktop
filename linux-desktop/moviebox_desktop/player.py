@@ -359,19 +359,42 @@ class PlayerBridge:
             is_live=is_live,
         )
 
+        log_path = self.data_dir / "logs" / "player-mpv.log"
+        log_fh = None
         try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = open(log_path, "wb")
+            log_fh.write(f"CMD: {' '.join(cmd)}\n".encode("utf-8", errors="replace"))
+            log_fh.flush()
             proc = subprocess.Popen(
                 cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
                 start_new_session=True,
             )
         except FileNotFoundError:
+            if log_fh is not None:
+                log_fh.close()
             self.show_toast(f"Player '{cmd[0]}' not found. Install it or pick another player.")
             return
         except Exception as exc:
+            if log_fh is not None:
+                log_fh.close()
             self.show_toast(f"Could not launch player: {exc}")
             return
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=self._watch_quick_exit,
+            args=(proc, log_path, title or "stream"),
+            daemon=True,
+            name="mb-player-exit",
+        ).start()
 
         if ipc_socket and state_path:
             threading.Thread(
@@ -442,6 +465,30 @@ class PlayerBridge:
         if last_pos >= 0:
             done = last_dur > 0 and last_pos >= last_dur * 0.9
             self._sync_progress(state_path, int(last_pos), int(last_dur), done)
+
+    def _watch_quick_exit(self, proc: subprocess.Popen, log_path: Path, label: str) -> None:
+        try:
+            rc = proc.wait(timeout=8.0)
+        except subprocess.TimeoutExpired:
+            return
+        except Exception:
+            return
+        if rc == 0 or self._shutdown:
+            return
+        reason = f"exit code {rc}"
+        try:
+            lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip() and not ln.startswith("CMD:")]
+            for ln in reversed(lines):
+                low = ln.lower()
+                if any(k in low for k in ("error", "failed", "403", "404", "410", "timed out", "denied", "invalid", "unable")):
+                    reason = ln[:120]
+                    break
+            else:
+                if lines:
+                    reason = lines[-1][:120]
+        except Exception:
+            pass
+        GLib.idle_add(self.show_toast, f"Player failed ({label}): {reason}", 5500)
 
     def _sync_progress(self, state_path: str, pos_sec: int, dur_sec: int, completed: bool) -> None:
         try:
