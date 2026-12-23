@@ -172,7 +172,8 @@ class MovieBoxDesktopApp(Gtk.Window):
         btn_menu.connect("clicked", lambda *_: self.dialogs.show_menu())
         self.topbar.pack_start(btn_menu, False, False, 0)
 
-        btn_tv = Gtk.Button(label="📺 Live TV")
+        btn_tv = Gtk.Button(label="📺  Live TV")
+        btn_tv.get_style_context().add_class("mb-btn-accent")
         btn_tv.connect("clicked", lambda *_: self.open_livetv())
         self.topbar.pack_start(btn_tv, False, False, 0)
 
@@ -188,16 +189,19 @@ class MovieBoxDesktopApp(Gtk.Window):
         self.topbar.pack_start(spacer, True, True, 0)
 
         btn_smaller = Gtk.Button(label="A-")
+        btn_smaller.get_style_context().add_class("mb-btn-icon")
         btn_smaller.set_tooltip_text("Smaller text (Ctrl+-)")
         btn_smaller.connect("clicked", lambda *_: self.adjust_font_size(-1))
         self.topbar.pack_start(btn_smaller, False, False, 0)
 
         btn_bigger = Gtk.Button(label="A+")
+        btn_bigger.get_style_context().add_class("mb-btn-icon")
         btn_bigger.set_tooltip_text("Bigger text (Ctrl++)")
         btn_bigger.connect("clicked", lambda *_: self.adjust_font_size(1))
         self.topbar.pack_start(btn_bigger, False, False, 0)
 
         btn_fs = Gtk.Button(label="⛶")
+        btn_fs.get_style_context().add_class("mb-btn-icon")
         btn_fs.set_tooltip_text("Toggle fullscreen (F11)")
         btn_fs.connect("clicked", lambda *_: self.toggle_fullscreen())
         self.topbar.pack_start(btn_fs, False, False, 0)
