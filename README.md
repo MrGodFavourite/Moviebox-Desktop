@@ -4,7 +4,7 @@
 
 # Moviebox-Desktop
 
-**A lightweight native Linux Mint XFCE desktop app for movies, series, and Live TV — powered by a fast Rust core, crisp native posters, and instant playback in `mpv`, VLC, or any video player.**
+**A lightweight native Linux desktop app for movies, series, and Live TV — powered by a fast Rust core, crisp native posters, and instant playback in `mpv`, VLC, or any video player.**
 
 <p>
   <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest">
@@ -16,7 +16,7 @@
   <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/actions/workflows/build-linux.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MrGodFavourite/Moviebox-Desktop/build-linux.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=Build&labelColor=18181b" alt="Build Status" />
   </a>
-  <img src="https://img.shields.io/badge/Linux%20Mint-XFCE%20%2F%20Ubuntu%2024.04-87cf3e?style=for-the-badge&logo=linuxmint&logoColor=white&labelColor=18181b" alt="Linux Mint XFCE" />
+  <img src="https://img.shields.io/badge/Linux-Mint%20%7C%20Ubuntu%20%7C%20Arch%20%7C%20Fedora-87cf3e?style=for-the-badge&logo=linux&logoColor=white&labelColor=18181b" alt="Supported Linux Distros" />
   <a href="LICENSE">
     <img src="https://img.shields.io/github/license/MrGodFavourite/Moviebox-Desktop?style=for-the-badge&color=10b981&labelColor=18181b" alt="MIT License" />
   </a>
@@ -36,6 +36,7 @@
 
 <p>
   <a href="#download--install">Download</a> ·
+  <a href="#supported-distributions">Distros</a> ·
   <a href="#features">Features</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -54,28 +55,70 @@
 
 | Package | Direct Download | Best For |
 | :--- | :--- | :--- |
-| **Debian / Linux Mint `.deb`** | [**Download `moviebox-desktop-amd64.deb`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.deb) | Linux Mint 22.x XFCE, Ubuntu 24.04+, Debian (auto-installs desktop icon & menu entry) |
-| **Portable `.tar.gz`** | [**Download `moviebox-desktop-amd64.tar.gz`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz) | User-local install in `~/.local` via `install-local.sh` |
+| **Debian / Linux Mint `.deb`** | [**Download `moviebox-desktop-amd64.deb`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.deb) | Linux Mint 22.x (XFCE/Cinnamon/MATE), Ubuntu 24.04+, Debian 13+ |
+| **Portable `.tar.gz`** | [**Download `moviebox-desktop-amd64.tar.gz`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz) | Arch, EndeavourOS, Manjaro, Fedora 40+, openSUSE Tumbleweed, or user-local `~/.local` install |
 | **All Releases** | [**Browse GitHub Releases**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest) | Versioned builds, changelogs, and older packages |
 
-### Quick Install on Linux Mint XFCE
+### Quick Install on Linux Mint / Ubuntu 24.04+
 
 ```bash
 wget https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.deb
 sudo apt install ./moviebox-desktop-amd64.deb
 ```
 
-Launch **MovieBox Desktop** from your XFCE Applications menu (*Multimedia → MovieBox Desktop*) or run `moviebox-desktop` in a terminal.
+Launch **MovieBox Desktop** from your Applications menu (*Multimedia → MovieBox Desktop*) or run `moviebox-desktop` in a terminal.
 
 > [!NOTE]
-> Built with baseline **`x86-64` (no AVX / AVX2)** flags so it runs smoothly on older dual-core CPUs (such as Intel Pentium G2010) and low-RAM laptops (4 GB RAM) without `SIGILL` crashes.
+> Prebuilt releases are compiled with baseline **`x86-64` (no AVX / AVX2)** flags so they run smoothly on older dual-core CPUs (such as Intel Pentium G2010) and low-RAM laptops (4 GB RAM) without `SIGILL` crashes.
+
+---
+
+## Supported Distributions
+
+Prebuilt releases target **`x86_64` with `glibc >= 2.39`** (built on Ubuntu 24.04) and use standard **GTK3 + VTE 2.91 + Python 3**, so they work across most modern 64-bit Linux desktops (XFCE, Cinnamon, MATE, GNOME, KDE, etc.):
+
+| Family | Supported Distros | Install Method |
+| :--- | :--- | :--- |
+| **Ubuntu / Mint / Debian** | Linux Mint 22.x (XFCE, Cinnamon, MATE), Ubuntu 24.04+ (Ubuntu, Xubuntu, Lubuntu, Kubuntu, MATE, Budgie), Pop!\_OS 24.04+, elementary OS 8+, KDE neon (24.04), Zorin OS 18+, Debian 13 (Trixie) / Sid, LMDE 7+ | Direct `.deb` install via `sudo apt install ./moviebox-desktop-amd64.deb` |
+| **Arch-based** | Arch Linux, EndeavourOS, Manjaro, CachyOS | Install `gtk3 vte3 python-gobject mpv`, extract `.tar.gz`, and run `./install-local.sh` |
+| **Fedora / openSUSE** | Fedora 40+, Nobara, openSUSE Tumbleweed | Install GTK3 + VTE + PyGObject + `mpv`, extract `.tar.gz`, and run `./install-local.sh` |
+| **Older / ARM64 / musl** | Linux Mint 21.x, Ubuntu 22.04, Debian 12 Bookworm (`glibc < 2.39`), Alpine Linux (musl), Raspberry Pi / ARM64 | Build locally from source (see [Build from Source](#build-from-source)) |
+
+<details>
+<summary><strong>Install commands for Arch, Fedora &amp; openSUSE (using the portable <code>.tar.gz</code>)</strong></summary>
+
+**Arch / EndeavourOS / Manjaro:**
+```bash
+sudo pacman -S --needed gtk3 vte3 python-gobject mpv
+wget https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz
+tar -xzf moviebox-desktop-amd64.tar.gz && cd Moviebox-Desktop-*-amd64
+./install-local.sh
+```
+
+**Fedora 40+ / Nobara:**
+```bash
+sudo dnf install gtk3 vte291 python3-gobject mpv
+wget https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz
+tar -xzf moviebox-desktop-amd64.tar.gz && cd Moviebox-Desktop-*-amd64
+./install-local.sh
+```
+
+**openSUSE Tumbleweed:**
+```bash
+sudo zypper install gtk3 typelib-1_0-Vte-2_91 python3-gobject mpv
+wget https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz
+tar -xzf moviebox-desktop-amd64.tar.gz && cd Moviebox-Desktop-*-amd64
+./install-local.sh
+```
+
+</details>
 
 ---
 
 ## Features
 
 ### Lightweight Native GTK3 GUI (~30 MB RAM)
-- **Zero Electron / Zero Chromium:** Built on native GTK3 + VTE 2.91 + Cairo for instant startup and minimal memory usage on XFCE.
+- **Zero Electron / Zero Chromium:** Built on native GTK3 + VTE 2.91 + Cairo for instant startup and minimal memory usage on XFCE and other lightweight desktops.
 - **Crisp Native Poster Overlay:** Click-through Cairo + GdkPixbuf rounded-corner posters (`MOVIEBOX_NATIVE_POSTERS=1`) replace blocky terminal art while keeping full mouse click and scroll support.
 - **Live Synced Themes:** Pure-black **OLED (`#000000`)**, **Catppuccin Mocha**, **Nord**, **Dracula**, **Gruvbox**, and **Tokyo Night** synced live between the Rust engine and GTK3 window.
 - **Clean Desktop UX:** Hideable top toolbar (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd>), fullscreen mode (<kbd>F11</kbd>), live text zoom (<kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd>), and non-intrusive in-app toasts.
@@ -115,7 +158,7 @@ Launch **MovieBox Desktop** from your XFCE Applications menu (*Multimedia → Mo
 ## Build from Source
 
 <details>
-<summary><strong>Click to expand local build instructions (Linux Mint / Ubuntu 24.04)</strong></summary>
+<summary><strong>Click to expand local build instructions (also for older distros / ARM64)</strong></summary>
 
 ```bash
 git clone https://github.com/MrGodFavourite/Moviebox-Desktop.git
@@ -123,6 +166,14 @@ cd Moviebox-Desktop
 ./build-linux.sh
 ./build-deb.sh
 sudo apt install ./dist/moviebox-desktop_*_amd64.deb
+```
+
+On non-Debian or ARM64 systems, build the Rust binary directly and run `./install-local.sh`:
+
+```bash
+cd moviebox && cargo build --release --locked
+mkdir -p ../linux-desktop/bin && cp target/release/moviebox-tui ../linux-desktop/bin/
+cd .. && ./install-local.sh
 ```
 
 </details>
