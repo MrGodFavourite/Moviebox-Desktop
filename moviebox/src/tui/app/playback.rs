@@ -587,11 +587,16 @@ impl App {
                     crate::player::configure_detached_process(&mut cmd);
                     cmd.spawn()
                 };
+            let player_headers: &[(String, String)] = if sidecar_child.is_some() {
+                &[]
+            } else {
+                &headers
+            };
             let command = crate::tui::player::command(
                 kind,
                 &effective_link,
                 effective_subtitle.as_deref(),
-                &headers,
+                player_headers,
                 window,
                 resume_seconds,
                 tracker_ref,

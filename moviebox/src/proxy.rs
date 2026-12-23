@@ -732,20 +732,49 @@ async fn handle_connection(
             }
         }
 
-        let mut req = match method {
-            "HEAD" => client.head(&target_url),
-            _ => client.get(&target_url),
+        let build_req = |override_ua: Option<&str>,
+                         drop_origin: bool,
+                         override_referer: Option<&str>| {
+            let mut req = match method {
+                "HEAD" => client.head(&target_url),
+                _ => client.get(&target_url),
+            };
+            let mut has_ua = false;
+            let mut has_ref = false;
+            for (name, val) in auth_headers {
+                if !should_forward_header(forward_all_headers, name) {
+                    continue;
+                }
+                if drop_origin && name.eq_ignore_ascii_case("origin") {
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("user-agent") {
+                    has_ua = true;
+                    req = req.header(name.as_str(), override_ua.unwrap_or(val.as_str()));
+                } else if name.eq_ignore_ascii_case("referer") {
+                    has_ref = true;
+                    req = req.header(name.as_str(), override_referer.unwrap_or(val.as_str()));
+                } else {
+                    req = req.header(name.as_str(), val.as_str());
+                }
+            }
+            if !has_ua {
+                if let Some(ua) = override_ua {
+                    req = req.header("User-Agent", ua);
+                }
+            }
+            if !has_ref {
+                if let Some(referer) = override_referer {
+                    req = req.header("Referer", referer);
+                }
+            }
+            if let Some(range) = range_header.as_deref() {
+                req = req.header("Range", range);
+            }
+            req
         };
 
-        for (name, val) in auth_headers {
-            if should_forward_header(forward_all_headers, name) {
-                req = req.header(name.as_str(), val.as_str());
-            }
-        }
-        if let Some(range) = range_header {
-            req = req.header("Range", range);
-        }
-        let upstream_res = match req.send().await {
+        let mut upstream_res = match build_req(None, false, None).send().await {
             Ok(res) => res,
             Err(e) => {
                 proxy_log(&format!("502 {method} {target_url}: {e:?}"));
@@ -760,7 +789,40 @@ async fn handle_connection(
             }
         };
 
-        let status = upstream_res.status();
+        // Some MovieBox CDNs (e.g. bcdnxw.hakunaymatata.com) return HTTP 427/403 when
+        // browser Referer/Origin headers are paired with a mobile app User-Agent.
+        let mut status = upstream_res.status();
+        if matches!(status.as_u16(), 403 | 427) && target_url.contains("hakunaymatata.com") {
+            const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+            let retries: &[(Option<&str>, bool, Option<&str>)] = &[
+                (Some(BROWSER_UA), false, None),
+                (Some(BROWSER_UA), true, None),
+                (Some(BROWSER_UA), true, Some("https://sportslive.wine/")),
+            ];
+            for &(ua, drop_origin, ref_override) in retries {
+                proxy_log(&format!(
+                    "retrying {} {} after HTTP {} (drop_origin={drop_origin})",
+                    method,
+                    target_url.split('?').next().unwrap_or(&target_url),
+                    status.as_u16()
+                ));
+                if let Ok(res) = build_req(ua, drop_origin, ref_override).send().await {
+                    status = res.status();
+                    upstream_res = res;
+                    if status.is_success() || status.is_redirection() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !status.is_success() && !status.is_redirection() {
+            proxy_log(&format!(
+                "upstream HTTP {} for {} {}",
+                status.as_u16(),
+                method,
+                target_url.split('?').next().unwrap_or(&target_url)
+            ));
+        }
 
         let content_length = upstream_res
             .headers()
