@@ -16,6 +16,7 @@ import gzip
 import http.client
 import json
 import random
+import re
 import socket
 import ssl
 import struct
@@ -98,6 +99,7 @@ _DOH_LOCK = threading.Lock()
 _DOH_TTL_SEC = 600.0
 _DEAD_HOST_TTL_SEC = 120.0
 _SSL_CTX = ssl.create_default_context()
+_HDNEA_IN_STR_RE = re.compile(r"__hdnea__=([^&;\s\"']+)")
 
 _ACTIVE_PROVIDER_ID: str = DOH_CLOUDFLARE
 _CUSTOM_DOH_URL: str = ""
@@ -110,6 +112,38 @@ DEFAULT_UA = (
 
 class _NxDomainError(Exception):
     """Raised when an authoritative DoH server explicitly returns NXDOMAIN (RCODE 3)."""
+
+
+def _merge_headers_ci(base: dict[str, str], extra: dict[str, str] | None, skip_lower: set[str] | None = None) -> dict[str, str]:
+    """Merge HTTP headers case-insensitively so User-Agent/Cookie never duplicate."""
+    out: dict[str, str] = {}
+    key_map: dict[str, str] = {}
+    skip = skip_lower or set()
+    for k, v in base.items():
+        kl = k.strip().lower()
+        if not kl or kl in skip:
+            continue
+        out[k] = v
+        key_map[kl] = k
+    if extra:
+        for k, v in extra.items():
+            kl = k.strip().lower()
+            if not kl or kl in skip:
+                continue
+            prev = key_map.get(kl)
+            if prev is not None and prev != k:
+                out.pop(prev, None)
+            out[k] = v
+            key_map[kl] = k
+    return out
+
+
+def _set_header_ci(hdrs: dict[str, str], name: str, value: str) -> None:
+    target = name.lower()
+    for k in list(hdrs.keys()):
+        if k.lower() == target:
+            hdrs.pop(k, None)
+    hdrs[name] = value
 
 
 def get_doh_provider(provider_id: str | None) -> DohProviderOption:
@@ -195,7 +229,6 @@ def _open_tls_conn(ip: str, port: int, server_hostname: str, timeout: float) -> 
 def _build_dns_query_a(hostname: str) -> bytes:
     """Build a minimal RFC 1035 DNS wire-format query for an IPv4 A record."""
     tx_id = random.randint(0, 65535)
-    # Standard query, recursion desired (RD=1), QDCOUNT=1
     header = struct.pack("!HHHHHH", tx_id, 0x0100, 1, 0, 0, 0)
     labels = b"".join(
         bytes([len(part)]) + part.encode("ascii", errors="ignore")
@@ -413,14 +446,12 @@ def resolve_doh(hostname: str, timeout: float = 3.0) -> list[str]:
             try:
                 ips = _query_doh_endpoint(target_url, bootstrap, host_key, timeout)
                 if not ips:
-                    # Single retry matching AppDohDns.lookup()
                     ips = _query_doh_endpoint(target_url, bootstrap, host_key, timeout)
             except _NxDomainError:
                 return []
             except Exception:
                 ips = []
 
-        # Secondary DoH fallback to Google if Cloudflare failed, or System DNS fallback
         if not ips and provider.id == DOH_CLOUDFLARE:
             try:
                 g = _PROVIDERS_BY_ID[DOH_GOOGLE]
@@ -469,7 +500,6 @@ def benchmark_providers(custom_url_input: str = "") -> dict[str, int | None]:
                 url = opt.url
                 boot = opt.bootstrap_ips
 
-            # Warm up TLS connection, then time actual DNS query
             _query_doh_endpoint(url, boot, "example.com", timeout=4.0)
             start = time.monotonic()
             res = _query_doh_endpoint(url, boot, test_host, timeout=4.0)
@@ -499,17 +529,15 @@ def open_via_doh(
 
     Returns (status, response_headers_dict, http_response, close_fn, final_url).
     """
-    req_headers = {
-        "User-Agent": DEFAULT_UA,
-        "Accept": "*/*",
-        "Accept-Encoding": "identity",
-    }
-    if headers:
-        for k, v in headers.items():
-            # Preserve caller headers while avoiding accidental gzip on proxied manifests
-            if k.lower() == "accept-encoding":
-                continue
-            req_headers[k] = v
+    req_headers = _merge_headers_ci(
+        {
+            "User-Agent": DEFAULT_UA,
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+        },
+        headers,
+        skip_lower={"accept-encoding", "host"},
+    )
 
     current_url = url
     for _ in range(max_redirects + 1):
@@ -553,12 +581,27 @@ def open_via_doh(
 
         if resp.status in (301, 302, 303, 307, 308):
             loc = resp.getheader("Location")
+            set_cookies = resp.headers.get_all("Set-Cookie") if hasattr(resp.headers, "get_all") else []
             try:
                 conn.close()
             except Exception:
                 pass
             if loc:
-                current_url = urllib.parse.urljoin(current_url, loc)
+                next_url = urllib.parse.urljoin(current_url, loc)
+                # Sync __hdnea__ token from redirect Set-Cookie or Location query so CDN won't 403
+                new_tok: str | None = None
+                for sc in set_cookies or []:
+                    m_sc = _HDNEA_IN_STR_RE.search(sc)
+                    if m_sc:
+                        new_tok = m_sc.group(1)
+                        break
+                if not new_tok:
+                    m_loc = _HDNEA_IN_STR_RE.search(next_url)
+                    if m_loc:
+                        new_tok = m_loc.group(1)
+                if new_tok:
+                    _set_header_ci(req_headers, "Cookie", f"__hdnea__={new_tok}")
+                current_url = next_url
                 continue
             raise OSError(f"Redirect without Location for {current_url}")
 
@@ -590,9 +633,10 @@ def fetch_bytes(
     prefer_doh: bool = False,
 ) -> bytes:
     """Fetch URL bytes with DoH support (can prefer DoH directly or fall back to DoH)."""
-    req_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*", "Accept-Encoding": "identity"}
-    if headers:
-        req_headers.update(headers)
+    req_headers = _merge_headers_ci(
+        {"User-Agent": DEFAULT_UA, "Accept": "*/*", "Accept-Encoding": "identity"},
+        headers,
+    )
 
     provider_id, _ = get_doh_config()
     use_doh_first = prefer_doh and provider_id != DOH_OFF

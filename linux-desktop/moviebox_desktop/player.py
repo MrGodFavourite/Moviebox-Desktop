@@ -187,6 +187,7 @@ class PlayerBridge:
         title: str | None = None,
         clearkey: tuple[str, str] | None = None,
         is_live: bool = False,
+        on_quick_fail: Callable[[str], bool] | None = None,
     ) -> bool:
         hdrs = headers or []
         pid = self.active_player_id()
@@ -200,6 +201,7 @@ class PlayerBridge:
                 title=title,
                 clearkey=clearkey,
                 is_live=is_live,
+                on_quick_fail=on_quick_fail,
             )
             return False
         self._launch(
@@ -212,6 +214,7 @@ class PlayerBridge:
             title=title,
             clearkey=clearkey,
             is_live=is_live,
+            on_quick_fail=on_quick_fail,
         )
         return False
 
@@ -248,14 +251,14 @@ class PlayerBridge:
             # Override tiny user mpv.conf probe limits so HLS/DASH/proxied streams open reliably.
             cmd.extend(
                 [
-                    "--demuxer-lavf-probesize=1048576",
-                    "--demuxer-lavf-analyzeduration=2",
+                    "--demuxer-lavf-probesize=2097152",
+                    "--demuxer-lavf-analyzeduration=3",
                 ]
             )
 
             if is_live:
-                # Bypass ytdl_hook-try_ytdl_first, allow proxied/extensionless segments on FFmpeg 6+,
-                # and prioritize Hindi/English audio tracks like MovieBox-Tv.
+                # Bypass ytdl_hook, allow proxied/extensionless segments on FFmpeg 6+,
+                # prioritize Hindi/English audio tracks, and match ExoPlayer's 25s timeout & 30-60s buffer.
                 cmd.extend(
                     [
                         "--ytdl=no",
@@ -263,9 +266,9 @@ class PlayerBridge:
                         "--alang=hi,hin,en,eng",
                         "--network-timeout=25",
                         "--cache=yes",
-                        "--cache-secs=30",
-                        "--demuxer-readahead-secs=20",
-                        "--demuxer-max-bytes=64MiB",
+                        "--cache-secs=45",
+                        "--demuxer-readahead-secs=30",
+                        "--demuxer-max-bytes=96MiB",
                         "--force-seekable=no",
                         "--stream-lavf-o-add=reconnect=1",
                         "--stream-lavf-o-add=reconnect_streamed=1",
@@ -286,7 +289,7 @@ class PlayerBridge:
             if clearkey and clearkey[1]:
                 clean_key = clearkey[1].strip().replace("-", "").lower()
                 if len(clean_key) == 32:
-                    # Use -add so we never clobber allowed_extensions=ALL; cenc_decryption_key handles DASH/CENC.
+                    # Fallback only when proxy-side fMP4 CENC decryption is unavailable.
                     cmd.append(f"--demuxer-lavf-o-add=cenc_decryption_key={clean_key}")
             cmd.append(url)
             return cmd
@@ -344,6 +347,7 @@ class PlayerBridge:
         title: str | None = None,
         clearkey: tuple[str, str] | None = None,
         is_live: bool = False,
+        on_quick_fail: Callable[[str], bool] | None = None,
     ) -> None:
         ipc_socket: str | None = None
         if player_id == "mpv" and state_path:
@@ -396,7 +400,7 @@ class PlayerBridge:
 
         threading.Thread(
             target=self._watch_quick_exit,
-            args=(proc, log_path, title or "stream"),
+            args=(proc, log_path, title or "stream", on_quick_fail, 18.0 if is_live else 8.0),
             daemon=True,
             name="mb-player-exit",
         ).start()
@@ -471,9 +475,16 @@ class PlayerBridge:
             done = last_dur > 0 and last_pos >= last_dur * 0.9
             self._sync_progress(state_path, int(last_pos), int(last_dur), done)
 
-    def _watch_quick_exit(self, proc: subprocess.Popen, log_path: Path, label: str) -> None:
+    def _watch_quick_exit(
+        self,
+        proc: subprocess.Popen,
+        log_path: Path,
+        label: str,
+        on_quick_fail: Callable[[str], bool] | None = None,
+        wait_timeout: float = 8.0,
+    ) -> None:
         try:
-            rc = proc.wait(timeout=8.0)
+            rc = proc.wait(timeout=wait_timeout)
         except subprocess.TimeoutExpired:
             return
         except Exception:
@@ -482,17 +493,47 @@ class PlayerBridge:
             return
         reason = f"exit code {rc}"
         try:
-            lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip() and not ln.startswith("CMD:")]
+            lines = [
+                ln.strip()
+                for ln in log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.strip() and not ln.startswith("CMD:")
+            ]
             for ln in reversed(lines):
                 low = ln.lower()
-                if any(k in low for k in ("error", "failed", "403", "404", "410", "timed out", "denied", "invalid", "unable")):
-                    reason = ln[:120]
+                if low.startswith("exiting"):
+                    continue
+                if any(
+                    k in low
+                    for k in (
+                        "error",
+                        "failed",
+                        "403",
+                        "404",
+                        "410",
+                        "427",
+                        "timed out",
+                        "denied",
+                        "invalid",
+                        "unable",
+                    )
+                ):
+                    reason = ln[:140]
                     break
             else:
                 if lines:
-                    reason = lines[-1][:120]
+                    reason = lines[-1][:140]
         except Exception:
             pass
+
+        if "427" in reason:
+            reason = f"{reason} (If Cloudflare WARP is active, run: warp-cli disconnect)"
+
+        if on_quick_fail is not None:
+            try:
+                if on_quick_fail(reason):
+                    return
+            except Exception:
+                pass
         GLib.idle_add(self.show_toast, f"Player failed ({label}): {reason}", 5500)
 
     def _sync_progress(self, state_path: str, pos_sec: int, dur_sec: int, completed: bool) -> None:
@@ -531,6 +572,7 @@ class PlayerBridge:
         title: str | None = None,
         clearkey: tuple[str, str] | None = None,
         is_live: bool = False,
+        on_quick_fail: Callable[[str], bool] | None = None,
     ) -> None:
         installed = self.detect_installed_players()
         dlg = Gtk.Dialog(
@@ -605,7 +647,6 @@ class PlayerBridge:
 
         dlg.show_all()
 
-        # Pre-select current
         if current in row_ids:
             idx = row_ids.index(current)
             row = listbox.get_row_at_index(idx)
@@ -643,6 +684,7 @@ class PlayerBridge:
                 title=title,
                 clearkey=clearkey,
                 is_live=is_live,
+                on_quick_fail=on_quick_fail,
             )
 
     def shutdown(self) -> None:
