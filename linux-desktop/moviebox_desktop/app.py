@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 import gi
@@ -18,6 +19,8 @@ from gi.repository import Gdk, GLib, Gtk, Pango, Vte
 from . import __version__
 from .backup import BackupManager
 from .dialogs import DialogManager, export_diagnostics_async, run_self_test_async
+from .doh import DOH_CLOUDFLARE, configure_doh
+from .geo import auto_detect_livetv_region
 from .livetv import LiveTvWindow
 from .player import PlayerBridge
 from .posters import PosterManager
@@ -94,6 +97,10 @@ class MovieBoxDesktopApp(Gtk.Window):
 
         self.posters_file = self.runtime_dir / "posters.tsv"
         self.prefs = Prefs(self.config_dir)
+        configure_doh(
+            str(self.prefs.get("doh_provider") or DOH_CLOUDFLARE),
+            str(self.prefs.get("doh_custom_url") or ""),
+        )
         self.palette = ThemePalette()
         self.backup = BackupManager(self.config_dir, self.data_dir, self.prefs)
         if not (self.config_dir / "config.json").is_file():
@@ -161,6 +168,13 @@ class MovieBoxDesktopApp(Gtk.Window):
 
         self.start_session()
         GLib.timeout_add(3000, self._auto_check_updates)
+        if not self.prefs.get("livetv_user_manually_set", False):
+            threading.Thread(
+                target=auto_detect_livetv_region,
+                args=(self.prefs,),
+                daemon=True,
+                name="mb-geo-detect",
+            ).start()
 
     def _build_ui(self) -> None:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -458,6 +472,8 @@ class MovieBoxDesktopApp(Gtk.Window):
             data_dir=self.data_dir,
             player=self.player,
             show_toast=self.show_toast,
+            prefs=self.prefs,
+            on_open_doh_settings=self.dialogs.show_doh_dialog,
         )
         win.connect("destroy", lambda *_: setattr(self, "_livetv_win", None))
         self._livetv_win = win

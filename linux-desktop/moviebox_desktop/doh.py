@@ -1,17 +1,95 @@
-"""Cloudflare/Google DNS-over-HTTPS (1.1.1.1 / 8.8.8.8) HTTP helper with singleflight cache, keep-alive & system DNS fallback."""
+"""Configurable DNS-over-HTTPS (DoH) resolver & HTTP helper.
+
+Ports AppDohDns.kt to Linux desktop Python with:
+- Provider presets: Off (System DNS), Cloudflare (1.1.1.1), Google (8.8.8.8),
+  AdGuard DNS, Quad9 (9.9.9.9), and Custom DoH URL
+- Bootstrap IP connections with TLS SNI so DoH bypasses ISP DNS poisoning
+- RFC 8484 wire-format (application/dns-message) + JSON (application/dns-json) fallback
+- Singleflight resolution cache, connection eviction on switch, retry + System DNS fallback
+- Concurrent latency benchmarking across System DNS and all DoH providers
+"""
 
 from __future__ import annotations
 
+import base64
 import gzip
 import http.client
 import json
+import random
 import socket
 import ssl
+import struct
 import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from typing import Callable
+
+DOH_OFF = "off"
+DOH_CLOUDFLARE = "cloudflare"
+DOH_GOOGLE = "google"
+DOH_ADGUARD = "adguard"
+DOH_QUAD9 = "quad9"
+DOH_CUSTOM = "custom"
+
+
+@dataclass(frozen=True)
+class DohProviderOption:
+    id: str
+    display_name: str
+    subtitle: str
+    url: str
+    bootstrap_ips: tuple[str, ...] = ()
+
+
+DOH_PROVIDERS: tuple[DohProviderOption, ...] = (
+    DohProviderOption(
+        id=DOH_OFF,
+        display_name="Off (System DNS)",
+        subtitle="Use device/ISP default DNS",
+        url="",
+        bootstrap_ips=(),
+    ),
+    DohProviderOption(
+        id=DOH_CLOUDFLARE,
+        display_name="Cloudflare (1.1.1.1)",
+        subtitle="Fast & privacy-focused",
+        url="https://1.1.1.1/dns-query",
+        bootstrap_ips=("1.1.1.1", "1.0.0.1"),
+    ),
+    DohProviderOption(
+        id=DOH_GOOGLE,
+        display_name="Google (8.8.8.8)",
+        subtitle="Reliable global public DNS",
+        url="https://dns.google/dns-query",
+        bootstrap_ips=("8.8.8.8", "8.8.4.4"),
+    ),
+    DohProviderOption(
+        id=DOH_ADGUARD,
+        display_name="AdGuard DNS",
+        subtitle="Encrypted DNS with ad blocking",
+        url="https://dns.adguard-dns.com/dns-query",
+        bootstrap_ips=("94.140.14.14", "94.140.15.15"),
+    ),
+    DohProviderOption(
+        id=DOH_QUAD9,
+        display_name="Quad9 (9.9.9.9)",
+        subtitle="Security & malware blocking",
+        url="https://dns.quad9.net/dns-query",
+        bootstrap_ips=("9.9.9.9", "149.112.112.112"),
+    ),
+    DohProviderOption(
+        id=DOH_CUSTOM,
+        display_name="Custom DoH",
+        subtitle="Enter your own DNS-over-HTTPS URL",
+        url="",
+        bootstrap_ips=(),
+    ),
+)
+
+_PROVIDERS_BY_ID: dict[str, DohProviderOption] = {p.id: p for p in DOH_PROVIDERS}
 
 _DOH_CACHE: dict[str, tuple[float, list[str]]] = {}
 _DOH_INFLIGHT: dict[str, threading.Event] = {}
@@ -21,10 +99,56 @@ _DOH_TTL_SEC = 600.0
 _DEAD_HOST_TTL_SEC = 120.0
 _SSL_CTX = ssl.create_default_context()
 
+_ACTIVE_PROVIDER_ID: str = DOH_CLOUDFLARE
+_CUSTOM_DOH_URL: str = ""
+
 DEFAULT_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+class _NxDomainError(Exception):
+    """Raised when an authoritative DoH server explicitly returns NXDOMAIN (RCODE 3)."""
+
+
+def get_doh_provider(provider_id: str | None) -> DohProviderOption:
+    if provider_id and provider_id in _PROVIDERS_BY_ID:
+        return _PROVIDERS_BY_ID[provider_id]
+    return _PROVIDERS_BY_ID[DOH_OFF]
+
+
+def get_doh_config() -> tuple[str, str]:
+    with _DOH_LOCK:
+        return _ACTIVE_PROVIDER_ID, _CUSTOM_DOH_URL
+
+
+def configure_doh(provider_id: str | None, custom_url: str = "") -> None:
+    """Update active DoH provider and evict cached DNS entries if settings changed."""
+    global _ACTIVE_PROVIDER_ID, _CUSTOM_DOH_URL
+    next_id = provider_id if provider_id in _PROVIDERS_BY_ID else DOH_CLOUDFLARE
+    next_custom = (custom_url or "").strip()
+    with _DOH_LOCK:
+        changed = (next_id != _ACTIVE_PROVIDER_ID) or (next_custom != _CUSTOM_DOH_URL)
+        _ACTIVE_PROVIDER_ID = next_id
+        _CUSTOM_DOH_URL = next_custom
+        if changed:
+            _DOH_CACHE.clear()
+            _DEAD_HOST_CACHE.clear()
+
+
+def is_ip_or_local_host(host: str) -> bool:
+    """Matches AppDohDns.isIpOrLocalHost(): skip DoH for IPs, localhost, and single-label hosts."""
+    trimmed = (host or "").strip().lower()
+    if not trimmed:
+        return True
+    if trimmed == "localhost" or trimmed.endswith(".local") or "." not in trimmed:
+        return True
+    if ":" in trimmed:
+        return True
+    if all(ch.isdigit() or ch == "." for ch in trimmed):
+        return True
+    return False
 
 
 def is_host_recently_dead(url: str) -> bool:
@@ -68,58 +192,192 @@ def _open_tls_conn(ip: str, port: int, server_hostname: str, timeout: float) -> 
     return conn
 
 
-def _query_doh_server(
-    server_ip: str,
-    path_prefix: str,
-    host_header: str,
-    hostname: str,
-    timeout: float,
-) -> list[str]:
+def _build_dns_query_a(hostname: str) -> bytes:
+    """Build a minimal RFC 1035 DNS wire-format query for an IPv4 A record."""
+    tx_id = random.randint(0, 65535)
+    # Standard query, recursion desired (RD=1), QDCOUNT=1
+    header = struct.pack("!HHHHHH", tx_id, 0x0100, 1, 0, 0, 0)
+    labels = b"".join(
+        bytes([len(part)]) + part.encode("ascii", errors="ignore")
+        for part in hostname.strip(".").split(".")
+        if part
+    )
+    question = labels + b"\x00" + struct.pack("!HH", 1, 1)  # QTYPE=A (1), QCLASS=IN (1)
+    return header + question
+
+
+def _skip_dns_name(msg: bytes, offset: int) -> int:
+    n = len(msg)
+    while offset < n:
+        length = msg[offset]
+        if length == 0:
+            return offset + 1
+        if (length & 0xC0) == 0xC0:
+            return offset + 2
+        offset += 1 + length
+    return n
+
+
+def _parse_dns_response_a(msg: bytes) -> list[str]:
+    """Parse IPv4 A records from an RFC 1035 DNS wire-format response."""
+    if len(msg) < 12:
+        return []
+    _tx, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", msg[:12])
+    rcode = flags & 0x000F
+    if rcode == 3:
+        raise _NxDomainError("NXDOMAIN")
+    if rcode != 0:
+        return []
+
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_dns_name(msg, offset)
+        offset += 4
+        if offset > len(msg):
+            return []
+
     ips: list[str] = []
-    conn: http.client.HTTPSConnection | None = None
-    try:
-        conn = _open_tls_conn(server_ip, 443, host_header, timeout)
-        q = urllib.parse.urlencode({"name": hostname, "type": "A"})
-        conn.request(
-            "GET",
-            f"{path_prefix}?{q}",
-            headers={
-                "Accept": "application/dns-json",
-                "Accept-Encoding": "identity",
-                "Host": host_header,
-                "Connection": "close",
-            },
-        )
-        resp = conn.getresponse()
-        if resp.status == 200:
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            for ans in payload.get("Answer", []):
-                if ans.get("type") == 1 and ans.get("data"):
-                    ip = str(ans["data"]).strip()
-                    if ip and ip not in ips:
-                        ips.append(ip)
-    except Exception:
-        pass
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    for _ in range(ancount):
+        if offset >= len(msg):
+            break
+        offset = _skip_dns_name(msg, offset)
+        if offset + 10 > len(msg):
+            break
+        rtype, _rclass, _ttl, rdlength = struct.unpack("!HHIH", msg[offset : offset + 10])
+        offset += 10
+        if offset + rdlength > len(msg):
+            break
+        if rtype == 1 and rdlength == 4:
+            ip = socket.inet_ntoa(msg[offset : offset + 4])
+            if ip not in ips:
+                ips.append(ip)
+        offset += rdlength
     return ips
 
 
+def _query_doh_endpoint(
+    doh_url: str,
+    bootstrap_ips: tuple[str, ...],
+    hostname: str,
+    timeout: float,
+) -> list[str]:
+    """Query a DoH endpoint using RFC 8484 wire format, with dns-json fallback."""
+    parsed = urllib.parse.urlsplit(doh_url)
+    host_header = parsed.hostname or ""
+    if not host_header:
+        return []
+    port = parsed.port or 443
+    path = parsed.path or "/dns-query"
+
+    targets: list[str] = list(bootstrap_ips)
+    if not targets:
+        try:
+            infos = socket.getaddrinfo(host_header, port, socket.AF_INET, socket.SOCK_STREAM)
+            targets = list(dict.fromkeys(info[4][0] for info in infos))
+        except Exception:
+            targets = [host_header]
+
+    wire_query = _build_dns_query_a(hostname)
+    dns_b64 = base64.urlsafe_b64encode(wire_query).decode("ascii").rstrip("=")
+    wire_sep = "&" if parsed.query else "?"
+    wire_path = f"{path}?{parsed.query}{wire_sep}dns={dns_b64}" if parsed.query else f"{path}?dns={dns_b64}"
+
+    for ip in targets[:2]:
+        conn: http.client.HTTPSConnection | None = None
+        try:
+            conn = _open_tls_conn(ip, port, host_header, timeout)
+            conn.request(
+                "GET",
+                wire_path,
+                headers={
+                    "Accept": "application/dns-message",
+                    "Accept-Encoding": "identity",
+                    "Host": parsed.netloc or host_header,
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200 and body:
+                ips = _parse_dns_response_a(body)
+                if ips:
+                    return ips
+        except _NxDomainError:
+            raise
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        # Fallback: JSON DoH (application/dns-json) for endpoints that prefer JSON
+        conn = None
+        try:
+            conn = _open_tls_conn(ip, port, host_header, timeout)
+            q = urllib.parse.urlencode({"name": hostname, "type": "A"})
+            json_path = f"{path}?{parsed.query}&{q}" if parsed.query else f"{path}?{q}"
+            conn.request(
+                "GET",
+                json_path,
+                headers={
+                    "Accept": "application/dns-json",
+                    "Accept-Encoding": "identity",
+                    "Host": parsed.netloc or host_header,
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if payload.get("Status") == 3:
+                    raise _NxDomainError("NXDOMAIN")
+                ips: list[str] = []
+                for ans in payload.get("Answer", []):
+                    if ans.get("type") == 1 and ans.get("data"):
+                        addr = str(ans["data"]).strip()
+                        if addr and addr not in ips:
+                            ips.append(addr)
+                if ips:
+                    return ips
+        except _NxDomainError:
+            raise
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return []
+
+
+def _system_resolve(hostname: str) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM)
+        return list(dict.fromkeys(info[4][0] for info in infos))
+    except Exception:
+        return []
+
+
 def resolve_doh(hostname: str, timeout: float = 3.0) -> list[str]:
-    """Resolve IPv4 addresses via Cloudflare (1.1.1.1) / Google (8.8.8.8) DoH with singleflight & system DNS fallback."""
+    """Resolve IPv4 addresses via active DoH provider with singleflight cache & System DNS fallback."""
     if not hostname:
         return []
     host_key = hostname.strip().lower()
-    # Already an IP literal?
-    try:
-        socket.inet_aton(host_key)
-        return [host_key]
-    except OSError:
-        pass
+    if is_ip_or_local_host(host_key):
+        try:
+            socket.inet_aton(host_key)
+            return [host_key]
+        except OSError:
+            return _system_resolve(host_key)
+
+    provider_id, custom_url = get_doh_config()
+    if provider_id == DOH_OFF:
+        return _system_resolve(host_key)
 
     now = time.monotonic()
     wait_ev: threading.Event | None = None
@@ -139,24 +397,41 @@ def resolve_doh(hostname: str, timeout: float = 3.0) -> list[str]:
             cached = _DOH_CACHE.get(host_key)
             if cached and cached[0] > time.monotonic():
                 return list(cached[1])
-        # Fall through to system DNS if in-flight failed
-        try:
-            infos = socket.getaddrinfo(host_key, None, socket.AF_INET, socket.SOCK_STREAM)
-            return list(dict.fromkeys(info[4][0] for info in infos))
-        except Exception:
-            return []
+        return _system_resolve(host_key)
 
     try:
-        ips = _query_doh_server("1.1.1.1", "/dns-query", "cloudflare-dns.com", host_key, timeout)
-        if not ips:
-            ips = _query_doh_server("8.8.8.8", "/resolve", "dns.google", host_key, timeout)
+        provider = get_doh_provider(provider_id)
+        if provider.id == DOH_CUSTOM:
+            target_url = custom_url if custom_url.lower().startswith("https://") else ""
+            bootstrap = ()
+        else:
+            target_url = provider.url
+            bootstrap = provider.bootstrap_ips
 
-        if not ips:
+        ips: list[str] = []
+        if target_url:
             try:
-                infos = socket.getaddrinfo(host_key, None, socket.AF_INET, socket.SOCK_STREAM)
-                ips = list(dict.fromkeys(info[4][0] for info in infos))
+                ips = _query_doh_endpoint(target_url, bootstrap, host_key, timeout)
+                if not ips:
+                    # Single retry matching AppDohDns.lookup()
+                    ips = _query_doh_endpoint(target_url, bootstrap, host_key, timeout)
+            except _NxDomainError:
+                return []
             except Exception:
                 ips = []
+
+        # Secondary DoH fallback to Google if Cloudflare failed, or System DNS fallback
+        if not ips and provider.id == DOH_CLOUDFLARE:
+            try:
+                g = _PROVIDERS_BY_ID[DOH_GOOGLE]
+                ips = _query_doh_endpoint(g.url, g.bootstrap_ips, host_key, timeout)
+            except _NxDomainError:
+                return []
+            except Exception:
+                ips = []
+
+        if not ips:
+            ips = _system_resolve(host_key)
 
         if ips:
             with _DOH_LOCK:
@@ -171,6 +446,48 @@ def resolve_doh(hostname: str, timeout: float = 3.0) -> list[str]:
             own_ev.set()
 
 
+def benchmark_providers(custom_url_input: str = "") -> dict[str, int | None]:
+    """Benchmarks System DNS and all DoH providers concurrently (ports AppDohDns.benchmarkProviders)."""
+    test_host = "image.tmdb.org"
+    trimmed_custom = (custom_url_input or "").strip()
+
+    def bench_one(opt: DohProviderOption) -> tuple[str, int | None]:
+        try:
+            if opt.id == DOH_OFF:
+                start = time.monotonic()
+                res = _system_resolve(test_host)
+                if not res:
+                    return opt.id, None
+                return opt.id, max(1, int((time.monotonic() - start) * 1000))
+
+            if opt.id == DOH_CUSTOM:
+                if not trimmed_custom.lower().startswith("https://"):
+                    return opt.id, None
+                url = trimmed_custom
+                boot: tuple[str, ...] = ()
+            else:
+                url = opt.url
+                boot = opt.bootstrap_ips
+
+            # Warm up TLS connection, then time actual DNS query
+            _query_doh_endpoint(url, boot, "example.com", timeout=4.0)
+            start = time.monotonic()
+            res = _query_doh_endpoint(url, boot, test_host, timeout=4.0)
+            if not res:
+                return opt.id, None
+            return opt.id, max(1, int((time.monotonic() - start) * 1000))
+        except Exception:
+            return opt.id, None
+
+    results: dict[str, int | None] = {}
+    with ThreadPoolExecutor(max_workers=len(DOH_PROVIDERS), thread_name_prefix="mb-doh-bench") as pool:
+        futs = [pool.submit(bench_one, opt) for opt in DOH_PROVIDERS]
+        for fut in as_completed(futs):
+            pid, ms = fut.result()
+            results[pid] = ms
+    return results
+
+
 def open_via_doh(
     url: str,
     headers: dict[str, str] | None = None,
@@ -178,7 +495,7 @@ def open_via_doh(
     max_redirects: int = 5,
     method: str = "GET",
 ) -> tuple[int, dict[str, str], http.client.HTTPResponse, Callable[[], None], str]:
-    """Open a streaming HTTP(S) response using DoH resolution (follows redirects).
+    """Open a streaming HTTP(S) response using active DoH resolution (follows redirects).
 
     Returns (status, response_headers_dict, http_response, close_fn, final_url).
     """
@@ -277,7 +594,10 @@ def fetch_bytes(
     if headers:
         req_headers.update(headers)
 
-    if prefer_doh:
+    provider_id, _ = get_doh_config()
+    use_doh_first = prefer_doh and provider_id != DOH_OFF
+
+    if use_doh_first:
         status, resp_hdrs, resp, close_fn, _final = open_via_doh(
             url, headers=req_headers, timeout=timeout, max_redirects=max_redirects
         )
@@ -294,6 +614,8 @@ def fetch_bytes(
             resp_hdrs = dict(resp.headers.items())
             return _maybe_decompress(resp.read(), resp_hdrs)
     except Exception:
+        if provider_id == DOH_OFF:
+            raise
         status, resp_hdrs, resp, close_fn, _final = open_via_doh(
             url, headers=req_headers, timeout=timeout, max_redirects=max_redirects
         )

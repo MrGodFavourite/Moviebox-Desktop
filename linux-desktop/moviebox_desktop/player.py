@@ -261,11 +261,16 @@ class PlayerBridge:
                         "--ytdl=no",
                         "--demuxer-lavf-o-add=allowed_extensions=ALL",
                         "--alang=hi,hin,en,eng",
-                        "--network-timeout=15",
+                        "--network-timeout=25",
                         "--cache=yes",
-                        "--demuxer-max-bytes=32MiB",
+                        "--cache-secs=30",
+                        "--demuxer-readahead-secs=20",
+                        "--demuxer-max-bytes=64MiB",
                         "--force-seekable=no",
-                        "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+                        "--stream-lavf-o-add=reconnect=1",
+                        "--stream-lavf-o-add=reconnect_streamed=1",
+                        "--stream-lavf-o-add=reconnect_on_network_error=1",
+                        "--stream-lavf-o-add=reconnect_delay_max=5",
                     ]
                 )
 

@@ -1,4 +1,4 @@
-"""Quick menu, type dialog, USB/download folder picker, self-test, and diagnostics exporter."""
+"""Quick menu, type dialog, DoH DNS settings/benchmark, USB/download folder picker, self-test, and diagnostics."""
 
 from __future__ import annotations
 
@@ -18,6 +18,15 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
+from .doh import (
+    DOH_CLOUDFLARE,
+    DOH_CUSTOM,
+    DOH_PROVIDERS,
+    benchmark_providers,
+    configure_doh,
+    get_doh_config,
+    get_doh_provider,
+)
 from .prefs import Prefs
 
 
@@ -82,7 +91,7 @@ def _detect_removable_drives() -> list[tuple[str, Path]]:
 
 
 class DialogManager:
-    """Ports DialogManager.kt completely to lightweight GTK3 dialogs."""
+    """Ports DialogManager.kt + AppDohDns settings completely to lightweight GTK3 dialogs."""
 
     def __init__(
         self,
@@ -120,6 +129,150 @@ class DialogManager:
         self.on_toggle_fullscreen = on_toggle_fullscreen
         self.on_exit_app = on_exit_app
         self._menu_dlg: Gtk.Dialog | None = None
+
+    def show_doh_dialog(self) -> None:
+        """Configure DNS-over-HTTPS provider and benchmark latency (ports AppDohDns.kt)."""
+        dlg = Gtk.Dialog(
+            title="DNS-over-HTTPS (DoH) Settings",
+            transient_for=self.window,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.get_style_context().add_class("mb-dialog")
+        dlg.set_default_size(500, 440)
+
+        box = dlg.get_content_area()
+        box.set_spacing(10)
+        box.set_border_width(14)
+
+        cur_id = str(self.prefs.get("doh_provider") or DOH_CLOUDFLARE)
+        cur_custom = str(self.prefs.get("doh_custom_url") or "")
+
+        hint = Gtk.Label(
+            label="Encrypted DNS helps bypass ISP blocks for Live TV playlists, logos, and streams."
+        )
+        hint.set_xalign(0.0)
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("mb-muted")
+        box.pack_start(hint, False, False, 0)
+
+        radios: dict[str, Gtk.RadioButton] = {}
+        latency_labels: dict[str, Gtk.Label] = {}
+        first_radio: Gtk.RadioButton | None = None
+
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for opt in DOH_PROVIDERS:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            rb = Gtk.RadioButton.new_from_widget(first_radio)
+            if first_radio is None:
+                first_radio = rb
+            rb.set_active(opt.id == cur_id)
+            radios[opt.id] = rb
+
+            text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            name_lbl = Gtk.Label()
+            name_lbl.set_markup(f"<b>{GLib.markup_escape_text(opt.display_name)}</b>")
+            name_lbl.set_xalign(0.0)
+            sub_lbl = Gtk.Label(label=opt.subtitle)
+            sub_lbl.set_xalign(0.0)
+            sub_lbl.get_style_context().add_class("mb-muted")
+            text_col.pack_start(name_lbl, False, False, 0)
+            text_col.pack_start(sub_lbl, False, False, 0)
+
+            rb.add(text_col)
+            row.pack_start(rb, True, True, 0)
+
+            lat_lbl = Gtk.Label(label="")
+            lat_lbl.get_style_context().add_class("mb-cat-count")
+            lat_lbl.set_valign(Gtk.Align.CENTER)
+            latency_labels[opt.id] = lat_lbl
+            row.pack_end(lat_lbl, False, False, 4)
+
+            list_box.pack_start(row, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_min_content_height(230)
+        sc.add(list_box)
+        box.pack_start(sc, True, True, 0)
+
+        custom_entry = Gtk.Entry()
+        custom_entry.set_placeholder_text("Custom DoH URL, e.g. https://dns.nextdns.io/...")
+        custom_entry.set_text(cur_custom)
+        custom_entry.get_style_context().add_class("mb-entry")
+        box.pack_start(custom_entry, False, False, 0)
+
+        bench_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bench_btn = Gtk.Button(label="⚡ Benchmark DNS")
+        bench_btn.get_style_context().add_class("mb-btn")
+        bench_status = Gtk.Label(label="")
+        bench_status.set_xalign(0.0)
+        bench_status.get_style_context().add_class("mb-muted")
+        bench_row.pack_start(bench_btn, False, False, 0)
+        bench_row.pack_start(bench_status, True, True, 0)
+        box.pack_start(bench_row, False, False, 0)
+
+        def run_benchmark(_btn) -> None:
+            bench_btn.set_sensitive(False)
+            bench_status.set_text("Testing System DNS & DoH providers…")
+            for lbl in latency_labels.values():
+                lbl.set_text("…")
+            custom_val = custom_entry.get_text().strip()
+
+            def worker() -> None:
+                res = benchmark_providers(custom_val)
+                GLib.idle_add(apply_results, res)
+
+            def apply_results(res: dict[str, int | None]) -> bool:
+                if not dlg.get_visible():
+                    return False
+                best_id: str | None = None
+                best_ms = 10**9
+                for pid, ms in res.items():
+                    lbl = latency_labels.get(pid)
+                    if lbl is None:
+                        continue
+                    if ms is None:
+                        lbl.set_text("—")
+                    else:
+                        lbl.set_text(f"{ms} ms")
+                        if ms < best_ms:
+                            best_ms = ms
+                            best_id = pid
+                if best_id is not None:
+                    bench_status.set_text(f"Fastest: {get_doh_provider(best_id).display_name} ({best_ms} ms)")
+                else:
+                    bench_status.set_text("Benchmark finished.")
+                bench_btn.set_sensitive(True)
+                return False
+
+            threading.Thread(target=worker, daemon=True, name="mb-doh-bench-ui").start()
+
+        bench_btn.connect("clicked", run_benchmark)
+
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Save", Gtk.ResponseType.OK)
+        dlg.show_all()
+
+        resp = dlg.run()
+        selected_id = cur_id
+        for pid, rb in radios.items():
+            if rb.get_active():
+                selected_id = pid
+                break
+        custom_url = custom_entry.get_text().strip()
+        dlg.destroy()
+
+        if resp != Gtk.ResponseType.OK:
+            return
+
+        if selected_id == DOH_CUSTOM and not custom_url.lower().startswith("https://"):
+            self.show_toast("Custom DoH URL must start with https://")
+            return
+
+        self.prefs.set("doh_provider", selected_id)
+        self.prefs.set("doh_custom_url", custom_url)
+        configure_doh(selected_id, custom_url)
+        self.show_toast(f"DNS updated: {get_doh_provider(selected_id).display_name}")
 
     def show_type_dialog(self) -> None:
         dlg = Gtk.Dialog(
@@ -338,6 +491,7 @@ class DialogManager:
         add_action("Help  (/help)", lambda: self.send("/help\r"))
         add_action("Type Text / Command", self.show_type_dialog)
         add_action("Default Video Player  (Ctrl+P)", self.on_pick_player)
+        add_action("DNS-over-HTTPS (DoH) Settings", self.show_doh_dialog)
         add_action("Download Folder / USB Drive", self.pick_download_folder)
         add_action("Text Bigger  (Ctrl++)", lambda: self.on_adjust_text_size(1))
         add_action("Text Smaller  (Ctrl+-)", lambda: self.on_adjust_text_size(-1))
@@ -447,11 +601,17 @@ def export_diagnostics_async(
             stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
             out_file = dl / f"moviebox-diagnostics-{stamp}.txt"
 
+            doh_id, doh_custom = get_doh_config()
+            doh_label = get_doh_provider(doh_id).display_name
+            if doh_id == DOH_CUSTOM and doh_custom:
+                doh_label = f"{doh_label} ({doh_custom})"
+
             parts: list[str] = [
                 f"MovieBox Linux Desktop Diagnostics ({stamp})\n",
                 f"System: {platform.system()} {platform.release()} ({platform.machine()})\n",
                 f"Desktop: {os.environ.get('XDG_CURRENT_DESKTOP', 'unknown')}\n",
-                f"Player: {player_label}\n\n",
+                f"Player: {player_label}\n",
+                f"DNS (DoH): {doh_label}\n\n",
             ]
 
             def append_tail(title: str, path: Path, max_bytes: int) -> None:
