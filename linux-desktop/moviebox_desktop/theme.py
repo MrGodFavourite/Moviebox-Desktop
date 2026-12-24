@@ -131,6 +131,7 @@ class ThemePalette:
 
     def __init__(self) -> None:
         self.current: PaletteColors = THEMES["mocha"]
+        self._applied_css_name: str | None = None
         settings = Gtk.Settings.get_default()
         if settings is not None:
             try:
@@ -166,6 +167,14 @@ class ThemePalette:
     def apply(self, theme_name: str, terminal=None) -> PaletteColors:
         p = self.resolve(theme_name)
         self.current = p
+        if self._applied_css_name == p.name:
+            if terminal is not None:
+                terminal.set_color_background(_rgba(p.base))
+                terminal.set_color_foreground(_rgba(p.text))
+                terminal.set_color_cursor(_rgba(p.accent))
+                terminal.set_color_highlight(_rgba(p.surface_alt))
+                terminal.set_color_highlight_foreground(_rgba(p.text))
+            return p
 
         css = f"""
         /* ===== Base Surfaces & Light-Theme Override ===== */
@@ -547,6 +556,7 @@ class ThemePalette:
         }}
         """
         self._css_provider.load_from_data(css.encode("utf-8"))
+        self._applied_css_name = p.name
 
         if terminal is not None:
             terminal.set_color_background(_rgba(p.base))

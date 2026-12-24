@@ -636,9 +636,7 @@ pub fn find_cached_image_path(id: &str) -> Option<PathBuf> {
     let map = IMAGE_PATH_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = map.lock() {
         if let Some(p) = guard.get(id) {
-            if p.exists() {
-                return Some(p.clone());
-            }
+            return Some(p.clone());
         }
     }
     let fallback = get_namespaced_image_path("posters", id);

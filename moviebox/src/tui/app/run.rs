@@ -23,8 +23,10 @@ impl App {
     {
         let should_probe = self.state.image_supported;
         if self.state.image_picker.is_none() && should_probe {
-            self.probe_terminal().await;
-            Self::drain_probe_replies().await;
+            let queried_stdio = self.probe_terminal().await;
+            if queried_stdio {
+                Self::drain_probe_replies().await;
+            }
         }
 
         let mut events = EventHandler::new(Duration::from_millis(100));
@@ -191,25 +193,25 @@ impl App {
         }
     }
 
-    pub(super) async fn probe_terminal(&mut self) {
+    pub(super) async fn probe_terminal(&mut self) -> bool {
         use ratatui_image::picker::{Capability, ProtocolType};
 
         match Self::forced_protocol() {
             Some(ForcedProtocol::None) => {
                 self.state.image_supported = false;
                 self.state.image_picker = None;
-                return;
+                return false;
             }
             Some(ForcedProtocol::Type(ProtocolType::Halfblocks)) => {
                 let picker = Self::create_picker_with_font_size(None, ProtocolType::Halfblocks);
                 self.accept_picker(picker);
-                return;
+                return false;
             }
             Some(ForcedProtocol::Type(protocol)) => {
                 let picker =
                     Self::create_picker_with_font_size(Self::cell_size_override(), protocol);
                 self.accept_picker(picker);
-                return;
+                return false;
             }
             None => {}
         }
@@ -271,9 +273,10 @@ impl App {
         {
             self.state.image_supported = false;
             self.state.image_picker = None;
-            return;
+            return true;
         }
         self.accept_picker(picker);
+        true
     }
 
     /// Halfblock (unicode colour block) posters work in any truecolor terminal,

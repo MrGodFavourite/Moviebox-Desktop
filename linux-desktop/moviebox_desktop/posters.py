@@ -52,14 +52,20 @@ class PosterManager:
         self._slots: list[PosterSlot] = []
         self._lru: OrderedDict[str, tuple[cairo.ImageSurface, int, int]] = OrderedDict()
         self._in_flight: set[str] = set()
-        self._max_cache = 64
+        self._max_cache = 40
         self._draw_timer_id: int = 0
         self._update_timer_id: int = 0
+        self._last_click_through_size: tuple[int, int] = (-1, -1)
 
         self._decode_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mb-poster-dec")
 
-    def _make_click_through(self, widget, *_args) -> None:
+    def _make_click_through(self, widget, *args) -> None:
         # Empty input region ensures all mouse clicks/scrolls pass straight to VTE.
+        if args and hasattr(args[0], "width"):
+            size = (args[0].width, args[0].height)
+            if size == self._last_click_through_size:
+                return
+            self._last_click_through_size = size
         try:
             widget.input_shape_combine_region(cairo.Region())
         except Exception:
@@ -107,10 +113,10 @@ class PosterManager:
         return False
 
     def update(self) -> None:
-        """Coalesce rapid poster updates (scrolling/resizing) to 16ms frames."""
+        """Coalesce rapid poster updates (scrolling/resizing) to ~30 FPS frames."""
         if self._shutdown or self._update_timer_id:
             return
-        self._update_timer_id = GLib.timeout_add(16, self._do_update)
+        self._update_timer_id = GLib.timeout_add(33, self._do_update)
 
     def _do_update(self) -> bool:
         self._update_timer_id = 0
@@ -122,10 +128,12 @@ class PosterManager:
             return False
         char_w = self.terminal.get_char_width()
         char_h = self.terminal.get_char_height()
+        slots = self._parse_slots(tw, th, char_w, char_h)
+        if slots == self._slots:
+            return False
         with self._lock:
             self._render_gen += 1
             gen = self._render_gen
-        slots = self._parse_slots(tw, th, char_w, char_h)
         self._apply_slots(slots, gen)
         return False
 
@@ -224,19 +232,19 @@ class PosterManager:
         return surf, pw, ph
 
     def _decode_worker(self, gen: int, slot: PosterSlot, key: str) -> None:
-        """Decode & scale image file off-thread; hand Pixbuf to main thread for GDK/Cairo surface bake."""
+        """Decode & scale image file off-thread without holding locks; hand Pixbuf to main thread."""
+        with self._lock:
+            if self._shutdown or gen != self._render_gen:
+                GLib.idle_add(self._finish_decode_on_main, gen, key, None)
+                return
         pb: GdkPixbuf.Pixbuf | None = None
         try:
-            with self._lock:
-                if self._shutdown or gen != self._render_gen:
-                    pb = None
-                else:
-                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                        slot.path,
-                        max(1, slot.width),
-                        max(1, slot.height),
-                        True,
-                    )
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                slot.path,
+                max(1, slot.width),
+                max(1, slot.height),
+                True,
+            )
         except Exception:
             pb = None
         GLib.idle_add(self._finish_decode_on_main, gen, key, pb)
@@ -263,7 +271,15 @@ class PosterManager:
         if not self._slots:
             return False
 
+        clip_x1, clip_y1, clip_x2, clip_y2 = cr.clip_extents()
         for slot in self._slots:
+            if (
+                slot.left + slot.width < clip_x1
+                or slot.left > clip_x2
+                or slot.top + slot.height < clip_y1
+                or slot.top > clip_y2
+            ):
+                continue
             key = self._cache_key(slot.path, slot.width, slot.height)
             entry = self._lru.get(key)
             if entry is None:

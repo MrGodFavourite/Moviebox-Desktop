@@ -20,9 +20,13 @@ from . import __version__
 from .backup import BackupManager
 from .dialogs import DialogManager, export_diagnostics_async, run_self_test_async
 from .doh import DOH_CLOUDFLARE, configure_doh
+from typing import TYPE_CHECKING
+
 from .geo import auto_detect_livetv_region
-from .livetv import LiveTvWindow
 from .player import PlayerBridge
+
+if TYPE_CHECKING:
+    from .livetv import LiveTvWindow
 from .posters import PosterManager
 from .prefs import Prefs
 from .theme import ThemePalette
@@ -232,6 +236,10 @@ class MovieBoxDesktopApp(Gtk.Window):
         self.terminal.set_mouse_autohide(False)
         self.terminal.set_audible_bell(False)
         self.terminal.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
+        if hasattr(self.terminal, "set_rewrap_on_resize"):
+            self.terminal.set_rewrap_on_resize(False)
+        if hasattr(self.terminal, "set_enable_sixel"):
+            self.terminal.set_enable_sixel(False)
         self._apply_font()
         self.terminal.connect("window-title-changed", self._on_terminal_title_changed)
         self.terminal.connect("child-exited", self._on_child_exited)
@@ -413,7 +421,7 @@ class MovieBoxDesktopApp(Gtk.Window):
         self._last_term_size = size
         if self._resize_timer_id is not None:
             GLib.source_remove(self._resize_timer_id)
-        self._resize_timer_id = GLib.timeout_add(60, self._flush_terminal_resize)
+        self._resize_timer_id = GLib.timeout_add(120, self._flush_terminal_resize)
 
     def _flush_terminal_resize(self) -> bool:
         self._resize_timer_id = None
@@ -466,6 +474,8 @@ class MovieBoxDesktopApp(Gtk.Window):
         if self._livetv_win is not None:
             self._livetv_win.present()
             return
+        from .livetv import LiveTvWindow
+
         win = LiveTvWindow(
             parent=self,
             cache_dir=self.cache_dir,

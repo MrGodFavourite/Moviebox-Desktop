@@ -334,10 +334,14 @@ def _frame_logo_pixbuf(src: GdkPixbuf.Pixbuf) -> GdkPixbuf.Pixbuf:
     sw, sh = src.get_width(), src.get_height()
     if sw > 0 and sh > 0:
         max_w, max_h = LOGO_W - 10, LOGO_H - 8
-        scale = min(max_w / sw, max_h / sh)
-        nw = max(1, int(round(sw * scale)))
-        nh = max(1, int(round(sh * scale)))
-        scaled = src.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+        if sw <= max_w and sh <= max_h:
+            scaled = src
+            nw, nh = sw, sh
+        else:
+            scale = min(max_w / sw, max_h / sh)
+            nw = max(1, int(round(sw * scale)))
+            nh = max(1, int(round(sh * scale)))
+            scaled = src.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
         if scaled is not None:
             dx = (LOGO_W - nw) // 2
             dy = (LOGO_H - nh) // 2
@@ -2445,6 +2449,7 @@ class LiveTvWindow(Gtk.Window):
 
         self._all_channels: list[LiveChannel] = []
         self._search_index: list[tuple[str, str]] = []
+        self._kids_flags: list[bool] = []
         self._filtered: list[LiveChannel] = []
         self._favorites: set[str] = self.repo.load_favorites()
         self._selected_category = "All"
@@ -2452,12 +2457,17 @@ class LiveTvWindow(Gtk.Window):
         self._logo_cache: OrderedDict[str, GdkPixbuf.Pixbuf | None] = OrderedDict()
         self._badge_cache: dict[tuple[str, int], GdkPixbuf.Pixbuf | None] = {}
         self._logo_pending: set[str] = set()
+        self._applied_logo_urls: set[str] = set()
         self._url_to_rows: dict[str, list[int]] = {}
         self._logo_timer = 0
         self._search_timer = 0
+        self._populate_idle_id = 0
+        self._filter_gen = 0
+        self._rebuilding_categories = False
         self._closed = False
         self._play_seq = 0
-        self._logo_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mb-tv-logo")
+        logo_workers = max(2, min(3, os.cpu_count() or 2))
+        self._logo_pool = ThreadPoolExecutor(max_workers=logo_workers, thread_name_prefix="mb-tv-logo")
 
         self._build_ui()
         self.connect("key-press-event", self._on_key_press)
@@ -2590,8 +2600,8 @@ class LiveTvWindow(Gtk.Window):
         ch_sc = Gtk.ScrolledWindow()
         ch_sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
 
-        # Columns: 0=idx, 1=star, 2=logo_pixbuf, 3=name_markup, 4=category, 5=url
-        self.store = Gtk.ListStore(int, str, GdkPixbuf.Pixbuf, str, str, str)
+        # Columns: 0=idx, 1=star_text, 2=logo_pixbuf, 3=name_text, 4=category, 5=url, 6=star_fg
+        self.store = Gtk.ListStore(int, str, GdkPixbuf.Pixbuf, str, str, str, str)
         self.tree = Gtk.TreeView(model=self.store)
         self.tree.set_headers_visible(True)
         self.tree.set_enable_search(False)
@@ -2603,7 +2613,8 @@ class LiveTvWindow(Gtk.Window):
         star_rend = Gtk.CellRendererText()
         star_rend.set_property("xalign", 0.5)
         star_rend.set_property("yalign", 0.5)
-        star_col = Gtk.TreeViewColumn("★", star_rend, markup=1)
+        star_rend.set_property("scale", 1.15)
+        star_col = Gtk.TreeViewColumn("★", star_rend, text=1, foreground=6)
         star_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         star_col.set_fixed_width(42)
         star_col.set_alignment(0.5)
@@ -2622,9 +2633,10 @@ class LiveTvWindow(Gtk.Window):
 
         name_rend = Gtk.CellRendererText()
         name_rend.set_property("ellipsize", Pango.EllipsizeMode.END)
+        name_rend.set_property("weight", Pango.Weight.SEMIBOLD)
         name_rend.set_property("ypad", 8)
         name_rend.set_property("xpad", 6)
-        name_col = Gtk.TreeViewColumn("CHANNEL", name_rend, markup=3)
+        name_col = Gtk.TreeViewColumn("CHANNEL", name_rend, text=3)
         name_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         name_col.set_expand(True)
         name_col.set_resizable(True)
@@ -2689,11 +2701,14 @@ class LiveTvWindow(Gtk.Window):
         self._current_region_name = name
         self._current_region_flag = flag or "🌐"
         if self.prefs is not None:
-            self.prefs.set("livetv_country_code", code)
-            self.prefs.set("livetv_country_name", name)
-            self.prefs.set("livetv_country_flag", self._current_region_flag)
+            updates = {
+                "livetv_country_code": code,
+                "livetv_country_name": name,
+                "livetv_country_flag": self._current_region_flag,
+            }
             if manual:
-                self.prefs.set("livetv_user_manually_set", True)
+                updates["livetv_user_manually_set"] = True
+            self.prefs.set_many(updates)
         self._title_lbl.set_text(f"{self._current_region_flag}  {self._current_region_name}")
         self._btn_country.set_label(self._region_pill_label())
         self.search_entry.set_text("")
@@ -2830,6 +2845,7 @@ class LiveTvWindow(Gtk.Window):
             return False
         self._all_channels = channels
         self._search_index = [(c.name.lower(), c.category.lower()) for c in channels]
+        self._kids_flags = [_is_kids_channel(c.name, c.category) for c in channels]
         self.count_badge.set_text(f"{len(channels):,}")
         self._selected_category = "All"
         self._rebuild_categories()
@@ -2846,14 +2862,21 @@ class LiveTvWindow(Gtk.Window):
         return False
 
     def _rebuild_categories(self) -> None:
+        self._rebuilding_categories = True
+        try:
+            self._rebuild_categories_inner()
+        finally:
+            self._rebuilding_categories = False
+
+    def _rebuild_categories_inner(self) -> None:
         for child in self.cat_list.get_children():
             self.cat_list.remove(child)
 
         counts: dict[str, int] = {}
         kids_count = 0
-        for ch in self._all_channels:
+        for i, ch in enumerate(self._all_channels):
             counts[ch.category] = counts.get(ch.category, 0) + 1
-            if _is_kids_channel(ch.name, ch.category):
+            if self._kids_flags[i]:
                 kids_count += 1
         if kids_count > 0:
             counts["Kids"] = kids_count
@@ -2898,7 +2921,7 @@ class LiveTvWindow(Gtk.Window):
             self.cat_list.select_row(target_row)
 
     def _on_category_selected(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
-        if row is None:
+        if self._rebuilding_categories or row is None:
             return
         cat = getattr(row, "_cat_name", "All")
         if cat != self._selected_category or not self._filtered:
@@ -2917,61 +2940,91 @@ class LiveTvWindow(Gtk.Window):
         return False
 
     @staticmethod
-    def _star_markup(is_fav: bool) -> str:
-        if is_fav:
-            return '<span foreground="#F9E2AF" size="large">★</span>'
-        return '<span foreground="#585B70" size="large">☆</span>'
+    def _star_cell(is_fav: bool) -> tuple[str, str]:
+        return ("★", "#F9E2AF") if is_fav else ("☆", "#585B70")
 
-    @staticmethod
-    def _name_markup(ch: LiveChannel) -> str:
-        safe_name = GLib.markup_escape_text(ch.name)
-        return f'<span weight="semibold">{safe_name}</span>'
+    def _cancel_pending_populate(self) -> None:
+        if self._populate_idle_id:
+            GLib.source_remove(self._populate_idle_id)
+            self._populate_idle_id = 0
+
+    def _append_channel_rows(self, start: int, end: int) -> None:
+        favs = self._favorites
+        logo_cache = self._logo_cache
+        append = self.store.append
+        filtered = self._filtered
+        for idx in range(start, end):
+            ch = filtered[idx]
+            is_fav = ch.stream_url in favs
+            star_txt, star_fg = self._star_cell(is_fav)
+            logo_url = ch.logo or ""
+            pixbuf = logo_cache.get(logo_url) if logo_url else None
+            if pixbuf is not None:
+                self._applied_logo_urls.add(logo_url)
+            else:
+                pixbuf = self._badge_for(ch.name)
+            if logo_url:
+                self._url_to_rows.setdefault(logo_url, []).append(idx)
+            append([idx, star_txt, pixbuf, ch.name, ch.category, ch.stream_url, star_fg])
 
     def _apply_filters(self) -> None:
+        self._cancel_pending_populate()
+        self._filter_gen += 1
+        gen = self._filter_gen
+
         q = self.search_entry.get_text().strip().lower()
         cat = self._selected_category
         self._filtered = []
         self._url_to_rows = {}
-
-        self.tree.set_model(None)
-        self.store.clear()
+        self._applied_logo_urls.clear()
 
         favs = self._favorites
-        logo_cache = self._logo_cache
-        append = self.store.append
-        star_yes = self._star_markup(True)
-        star_no = self._star_markup(False)
+        kids_flags = self._kids_flags
+        search_idx = self._search_index
 
         for i, ch in enumerate(self._all_channels):
             if cat == "★ Favorites" and ch.stream_url not in favs:
                 continue
             elif cat == "Kids":
-                if not _is_kids_channel(ch.name, ch.category):
+                if not kids_flags[i]:
                     continue
             elif cat not in ("All", "★ Favorites") and ch.category != cat:
                 continue
             if q:
-                n_low, c_low = self._search_index[i]
+                n_low, c_low = search_idx[i]
                 if q not in n_low and q not in c_low:
                     continue
-
-            idx = len(self._filtered)
             self._filtered.append(ch)
-            is_fav = ch.stream_url in favs
-            logo_url = ch.logo or ""
-            pixbuf = logo_cache.get(logo_url) if logo_url else None
-            if pixbuf is None:
-                pixbuf = self._badge_for(ch.name)
-            if logo_url:
-                self._url_to_rows.setdefault(logo_url, []).append(idx)
 
-            append([idx, star_yes if is_fav else star_no, pixbuf, self._name_markup(ch), ch.category, ch.stream_url])
+        total = len(self._filtered)
+        self.tree.set_model(None)
+        self.store.clear()
 
+        initial_batch = min(total, 150) if total > 300 else total
+        self._append_channel_rows(0, initial_batch)
         self.tree.set_model(self.store)
         self._schedule_logos()
         self.status_lbl.set_text(
-            f"Showing {len(self._filtered):,} of {len(self._all_channels):,} channels"
+            f"Showing {total:,} of {len(self._all_channels):,} channels"
         )
+
+        if initial_batch < total:
+            cursor = [initial_batch]
+
+            def _pump_batch() -> bool:
+                if self._closed or gen != self._filter_gen:
+                    self._populate_idle_id = 0
+                    return False
+                start = cursor[0]
+                end = min(total, start + 350)
+                self._append_channel_rows(start, end)
+                cursor[0] = end
+                if end >= total:
+                    self._populate_idle_id = 0
+                    return False
+                return True
+
+            self._populate_idle_id = GLib.idle_add(_pump_batch)
 
     def _schedule_logos(self, *_args) -> None:
         if not self._logo_timer and not self._closed:
@@ -2992,18 +3045,20 @@ class LiveTvWindow(Gtk.Window):
                 continue
             if url in self._logo_cache:
                 self._logo_cache.move_to_end(url)
-                self._apply_logo(url)
+                if url not in self._applied_logo_urls:
+                    self._apply_logo(url)
             elif url not in self._logo_pending and not is_host_recently_dead(url):
                 self._logo_pending.add(url)
                 self._logo_pool.submit(self._fetch_logo, url)
         return False
 
     def _fetch_logo(self, url: str) -> None:
-        """Fetch raw logo bytes off-thread with domain-specific Referer; decode on GTK main thread."""
+        """Fetch and decode logo pixbuf off-thread so disk I/O and decompression never block GTK."""
         cache_file = self.repo.logo_cache_path(url)
         try:
             if cache_file.is_file() and (time.time() - cache_file.stat().st_mtime) < LOGO_CACHE_TTL_SEC:
-                GLib.idle_add(self._on_logo_bytes_ready, url, None, cache_file)
+                pb = GdkPixbuf.Pixbuf.new_from_file(str(cache_file))
+                GLib.idle_add(self._on_logo_ready, url, pb)
                 return
             data = fetch_bytes(
                 url,
@@ -3013,34 +3068,47 @@ class LiveTvWindow(Gtk.Window):
                 },
                 timeout=4.0,
             )
-            GLib.idle_add(self._on_logo_bytes_ready, url, data, cache_file)
+            loader = GdkPixbuf.PixbufLoader()
+            loader.connect("size-prepared", self._fit_logo)
+            try:
+                loader.write(data)
+            finally:
+                loader.close()
+            raw_pb = loader.get_pixbuf()
+            if raw_pb is not None:
+                sw, sh = raw_pb.get_width(), raw_pb.get_height()
+                max_w, max_h = LOGO_W - 10, LOGO_H - 8
+                if sw > max_w or sh > max_h:
+                    scale = min(max_w / sw, max_h / sh)
+                    nw = max(1, int(round(sw * scale)))
+                    nh = max(1, int(round(sh * scale)))
+                    scaled = raw_pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+                    if scaled is not None:
+                        raw_pb = scaled
+            GLib.idle_add(self._on_logo_decoded_ready, url, raw_pb, cache_file)
         except Exception:
             mark_host_dead(url, ttl=60.0)
             GLib.idle_add(self._on_logo_ready, url, None)
 
-    def _on_logo_bytes_ready(self, url: str, data: bytes | None, cache_file: Path) -> bool:
+    @staticmethod
+    def _save_logo_cache_bg(pixbuf: GdkPixbuf.Pixbuf, cache_file: Path) -> None:
+        try:
+            pixbuf.savev(str(cache_file), "png", [], [])
+        except Exception:
+            pass
+
+    def _on_logo_decoded_ready(
+        self, url: str, raw_pb: GdkPixbuf.Pixbuf | None, cache_file: Path
+    ) -> bool:
         if self._closed:
             return False
         pixbuf: GdkPixbuf.Pixbuf | None = None
-        try:
-            if data is None:
-                pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_file))
-            else:
-                loader = GdkPixbuf.PixbufLoader()
-                loader.connect("size-prepared", self._fit_logo)
-                try:
-                    loader.write(data)
-                finally:
-                    loader.close()
-                raw_pb = loader.get_pixbuf()
-                if raw_pb is not None:
-                    pixbuf = _frame_logo_pixbuf(raw_pb)
-                    try:
-                        pixbuf.savev(str(cache_file), "png", [], [])
-                    except Exception:
-                        pass
-        except Exception:
-            pixbuf = None
+        if raw_pb is not None:
+            try:
+                pixbuf = _frame_logo_pixbuf(raw_pb)
+                self._logo_pool.submit(self._save_logo_cache_bg, pixbuf, cache_file)
+            except Exception:
+                pixbuf = raw_pb
         return self._on_logo_ready(url, pixbuf)
 
     @staticmethod
@@ -3069,11 +3137,17 @@ class LiveTvWindow(Gtk.Window):
         rows = self._url_to_rows.get(url)
         if not rows:
             return
+        all_applied = True
+        store_len = len(self.store)
         for row_idx in rows:
-            if row_idx < len(self.store):
+            if row_idx < store_len:
                 itr = self.store.get_iter(Gtk.TreePath.new_from_indices([row_idx]))
                 if itr is not None:
                     self.store.set_value(itr, 2, pixbuf)
+            else:
+                all_applied = False
+        if all_applied:
+            self._applied_logo_urls.add(url)
 
     def _selected_channel(self) -> LiveChannel | None:
         sel = self.tree.get_selection()
@@ -3200,7 +3274,9 @@ class LiveTvWindow(Gtk.Window):
         if self._selected_category == "★ Favorites" and not is_fav:
             self._apply_filters()
         else:
-            self.store.set_value(itr, 1, self._star_markup(is_fav))
+            star_txt, star_fg = self._star_cell(is_fav)
+            self.store.set_value(itr, 1, star_txt)
+            self.store.set_value(itr, 6, star_fg)
         self._rebuild_fav_count()
 
     def _rebuild_fav_count(self) -> None:
@@ -3306,6 +3382,7 @@ class LiveTvWindow(Gtk.Window):
 
     def _on_destroy(self, *_args) -> None:
         self._closed = True
+        self._cancel_pending_populate()
         if self._logo_timer:
             GLib.source_remove(self._logo_timer)
             self._logo_timer = 0

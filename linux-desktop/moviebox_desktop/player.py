@@ -68,19 +68,29 @@ class PlayerBridge:
         self.open_script = files_dir / "open-player.sh"
         self._monitor: Gio.FileMonitor | None = None
         self._shutdown = False
+        self._which_cache: dict[str, bool] = {}
 
-    def detect_installed_players(self) -> list[PlayerOption]:
-        found = [p for p in KNOWN_PLAYERS if shutil.which(p.binary)]
+    def _has_binary(self, binary: str) -> bool:
+        cached = self._which_cache.get(binary)
+        if cached is not None:
+            return cached
+        found = shutil.which(binary) is not None
+        self._which_cache[binary] = found
         return found
+
+    def detect_installed_players(self, refresh: bool = False) -> list[PlayerOption]:
+        if refresh:
+            self._which_cache.clear()
+        return [p for p in KNOWN_PLAYERS if self._has_binary(p.binary)]
 
     def active_player_id(self) -> str:
         saved = self.prefs.get("player_id")
         if saved in ("ask", "custom"):
             return saved
         if isinstance(saved, str) and saved:
-            if shutil.which(saved):
+            if self._has_binary(saved):
                 return saved
-        if shutil.which("mpv"):
+        if self._has_binary("mpv"):
             return "mpv"
         installed = self.detect_installed_players()
         return installed[0].id if installed else "mpv"
@@ -262,13 +272,15 @@ class PlayerBridge:
                 cmd.extend(
                     [
                         "--ytdl=no",
+                        "--hwdec=auto-safe",
+                        "--framedrop=vo",
                         "--demuxer-lavf-o-add=allowed_extensions=ALL",
                         "--alang=hi,hin,en,eng",
                         "--network-timeout=25",
                         "--cache=yes",
-                        "--cache-secs=45",
-                        "--demuxer-readahead-secs=30",
-                        "--demuxer-max-bytes=96MiB",
+                        "--cache-secs=30",
+                        "--demuxer-readahead-secs=20",
+                        "--demuxer-max-bytes=48MiB",
                         "--force-seekable=no",
                         "--stream-lavf-o-add=reconnect=1",
                         "--stream-lavf-o-add=reconnect_streamed=1",
@@ -463,7 +475,7 @@ class PlayerBridge:
                     last_pos = pos
                 if dur is not None and dur > 0:
                     last_dur = dur
-            time.sleep(2.5)
+            time.sleep(4.0)
 
         try:
             if os.path.exists(ipc_socket):
@@ -574,7 +586,7 @@ class PlayerBridge:
         is_live: bool = False,
         on_quick_fail: Callable[[str], bool] | None = None,
     ) -> None:
-        installed = self.detect_installed_players()
+        installed = self.detect_installed_players(refresh=True)
         dlg = Gtk.Dialog(
             title="Play with" if url else "Choose Default Video Player",
             transient_for=self.window,

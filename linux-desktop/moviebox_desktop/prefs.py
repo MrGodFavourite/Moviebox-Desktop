@@ -39,8 +39,19 @@ class Prefs:
         return self._data.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
+        if key in self._data and self._data[key] == value:
+            return
         self._data[key] = value
         self.save()
+
+    def set_many(self, updates: dict[str, Any]) -> None:
+        changed = False
+        for key, value in updates.items():
+            if key not in self._data or self._data[key] != value:
+                self._data[key] = value
+                changed = True
+        if changed:
+            self.save()
 
     def remove(self, key: str) -> None:
         if key in self._data:
