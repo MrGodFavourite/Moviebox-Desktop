@@ -127,7 +127,16 @@ jobs:
               exit 1
             }
             $cargoToml = [regex]::Replace($cargoToml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$new`"", 1)
-            Set-Content -Path "moviebox/Cargo.toml" -Value $cargoToml -NoNewline
+            Set-Content -Path "moviebox/Cargo.toml" -Value $cargoToml -NoNewline -Encoding utf8NoBOM
+
+            $cargoLock = Get-Content -Raw "moviebox/Cargo.lock"
+            $cargoLock = [regex]::Replace(
+              $cargoLock,
+              '(?m)(^name = "moviebox-tui"\r?\nversion = )"[^"]+"',
+              "`${1}`"$new`"",
+              1
+            )
+            Set-Content -Path "moviebox/Cargo.lock" -Value $cargoLock -NoNewline -Encoding utf8NoBOM
             $cur = $new
           }
           "version=$cur" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
