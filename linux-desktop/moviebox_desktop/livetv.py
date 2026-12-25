@@ -1724,43 +1724,8 @@ class LiveTvRepository:
             return self._jio_cookie
 
     def fetch_zio_channels(self, force: bool = False) -> tuple[dict[str, LiveChannel], dict[str, LiveChannel]]:
-        """Ports LiveTvScreen.kt fetchZioChannels() with 10-minute memory cache."""
-        now = time.monotonic()
-        with self._zio_lock:
-            if (
-                not force
-                and self._zio_by_id is not None
-                and self._zio_by_name is not None
-                and (now - self._zio_ts) < WORKER_CACHE_TTL_SEC
-            ):
-                return self._zio_by_id, self._zio_by_name
-
-        by_id: dict[str, LiveChannel] = {}
-        by_name: dict[str, LiveChannel] = {}
-        try:
-            ms = int(time.time() * 1000)
-            txt = fetch_text(
-                f"https://raw.githubusercontent.com/sportlive18/sportlink-update/main/zio.m3u?t={ms}",
-                headers={"Cache-Control": "no-cache"},
-                timeout=8.0,
-                prefer_doh=True,
-            )
-            parsed = parse_jio_m3u(txt, default_category="General", is_jiotv=True)
-            for ch in parsed:
-                if ch.id:
-                    by_id[ch.id] = ch
-                nn = _norm_name(ch.name)
-                if nn:
-                    by_name[nn] = ch
-            with self._zio_lock:
-                self._zio_by_id = by_id
-                self._zio_by_name = by_name
-                self._zio_ts = now
-        except Exception:
-            pass
-
-        with self._zio_lock:
-            return self._zio_by_id or {}, self._zio_by_name or {}
+        """Disabled: upstream sportlink-update/main/zio.m3u returns HTTP 404."""
+        return {}, {}
 
     def fetch_manish_channels(
         self, force: bool = False
@@ -2447,10 +2412,8 @@ class LiveTvRepository:
     @staticmethod
     def _jiotv_playlist_urls(ts: int) -> list[str]:
         return [
-            "https://tghub.lindahicks827.workers.dev/",
             "https://master.ranasufyan5205007.workers.dev/jiotvplus.m3u?token=jiotvplus",
             "https://master.ranasufyan5205007.workers.dev/jiotv.m3u?token=jiotv",
-            f"https://still-haze-50d5.lindahicks827.workers.dev/playlist.m3u?t={ts}",
         ]
 
     def _fetch_jiotv_primary(self, ts: int) -> list[LiveChannel]:
@@ -2493,20 +2456,8 @@ class LiveTvRepository:
         return []
 
     def _fetch_sony_liv(self, ts: int) -> list[LiveChannel]:
-        txt = self._safe_fetch_text(
-            f"https://raw.githubusercontent.com/sportlive18/Sonyliv-Playlist-Autoupdate/main/sony.m3u?t={ts}",
-            timeout=8.0,
-        )
-        if not ("#EXTM3U" in txt or "#EXTINF" in txt):
-            return []
-        out: list[LiveChannel] = []
-        for ch in parse_m3u(txt, default_category="Sony LIV", is_jiotv=False):
-            ch.category = "Sony LIV"
-            ch.is_jiotv = False
-            if not ch.logo:
-                ch.logo = get_sony_channel_logo(ch.name)
-            out.append(ch)
-        return out
+        """Disabled: upstream Sonyliv-Playlist-Autoupdate tokens expired (HTTP 403)."""
+        return []
 
     def _fetch_cricket_live(self) -> list[LiveChannel]:
         urls = [
@@ -2556,7 +2507,6 @@ class LiveTvRepository:
         """Exact port of LiveTvScreen.kt IN_GEO merged sections."""
         ts = int(time.time() * 1000)
         ordered_tasks: list[tuple[str, Callable[[], list[LiveChannel]]]] = [
-            ("sony", lambda: self._fetch_sony_liv(ts)),
             ("fancode", lambda: self._fetch_fancode_live(ts)),
             ("cricket", self._fetch_cricket_live),
             (
@@ -2607,8 +2557,8 @@ class LiveTvRepository:
         """Exact port of LiveTvScreen.kt AF (AnyFilm TV global + FAST TV categories)."""
         def fetch_primary() -> list[LiveChannel]:
             for u in (
-                "https://tv-api.isplay.my.id/api/v1/playlist.m3u",
                 "https://raw.githubusercontent.com/dhasap/dhanytv/main/dhanytv.m3u",
+                "https://tv-api.isplay.my.id/api/v1/playlist.m3u",
             ):
                 txt = self._safe_fetch_text(u, timeout=10.0, extra_headers={"User-Agent": "Mozilla/5.0"})
                 if "#EXTM3U" in txt or "#EXTINF" in txt:
