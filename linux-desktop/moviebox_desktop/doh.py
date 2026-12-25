@@ -99,6 +99,7 @@ _DOH_LOCK = threading.Lock()
 _DOH_TTL_SEC = 600.0
 _DEAD_HOST_TTL_SEC = 120.0
 _SSL_CTX = ssl.create_default_context()
+_SSL_UNVERIFIED_CTX = ssl._create_unverified_context()
 _HDNEA_IN_STR_RE = re.compile(r"__hdnea__=([^&;\s\"']+)")
 
 _ACTIVE_PROVIDER_ID: str = DOH_CLOUDFLARE
@@ -144,6 +145,35 @@ def _set_header_ci(hdrs: dict[str, str], name: str, value: str) -> None:
         if k.lower() == target:
             hdrs.pop(k, None)
     hdrs[name] = value
+
+
+def _get_header_ci(hdrs: dict[str, str], name: str) -> str:
+    target = name.lower()
+    for k, v in hdrs.items():
+        if k.lower() == target:
+            return v
+    return ""
+
+
+def merge_cookie_headers(existing_cookie: str, set_cookies: list[str]) -> str:
+    """Merge Set-Cookie name=value pairs into an existing Cookie header string."""
+    jar: dict[str, str] = {}
+    if existing_cookie:
+        for part in existing_cookie.split(";"):
+            p = part.strip()
+            if "=" in p:
+                k, v = p.split("=", 1)
+                k = k.strip()
+                if k:
+                    jar[k] = v.strip()
+    for sc in set_cookies:
+        first = sc.split(";", 1)[0].strip()
+        if "=" in first:
+            k, v = first.split("=", 1)
+            k = k.strip()
+            if k:
+                jar[k] = v.strip()
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
 
 
 def get_doh_provider(provider_id: str | None) -> DohProviderOption:
@@ -210,18 +240,25 @@ def mark_host_dead(url: str, ttl: float = _DEAD_HOST_TTL_SEC) -> None:
         _DEAD_HOST_CACHE[host] = time.monotonic() + ttl
 
 
-def _open_tls_conn(ip: str, port: int, server_hostname: str, timeout: float) -> http.client.HTTPSConnection:
+def _open_tls_conn(
+    ip: str,
+    port: int,
+    server_hostname: str,
+    timeout: float,
+    verify_ssl: bool = True,
+) -> http.client.HTTPSConnection:
     """Open an HTTPSConnection to an explicit IP while presenting the proper TLS SNI hostname."""
+    ctx = _SSL_CTX if verify_ssl else _SSL_UNVERIFIED_CTX
     raw_sock = socket.create_connection((ip, port), timeout=timeout)
     try:
-        tls_sock = _SSL_CTX.wrap_socket(raw_sock, server_hostname=server_hostname)
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
     except Exception:
         try:
             raw_sock.close()
         except Exception:
             pass
         raise
-    conn = http.client.HTTPSConnection(server_hostname, port, timeout=timeout, context=_SSL_CTX)
+    conn = http.client.HTTPSConnection(server_hostname, port, timeout=timeout, context=ctx)
     conn.sock = tls_sock
     return conn
 
@@ -524,6 +561,7 @@ def open_via_doh(
     timeout: float = 12.0,
     max_redirects: int = 5,
     method: str = "GET",
+    verify_ssl: bool = True,
 ) -> tuple[int, dict[str, str], http.client.HTTPResponse, Callable[[], None], str]:
     """Open a streaming HTTP(S) response using active DoH resolution (follows redirects).
 
@@ -550,9 +588,12 @@ def open_via_doh(
             raise OSError(f"DoH could not resolve {host}")
 
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        path = parsed.path or "/"
+        safe_path = urllib.parse.quote(parsed.path or "/", safe="/:@!$&'()*+,;=-._~%")
         if parsed.query:
-            path = f"{path}?{parsed.query}"
+            safe_query = parsed.query.replace(" ", "%20")
+            path = f"{safe_path}?{safe_query}"
+        else:
+            path = safe_path
 
         hdrs = dict(req_headers)
         hdrs["Host"] = parsed.netloc
@@ -562,7 +603,7 @@ def open_via_doh(
         for ip in ips[:2]:
             try:
                 if parsed.scheme == "https":
-                    conn = _open_tls_conn(ip, port, host, timeout)
+                    conn = _open_tls_conn(ip, port, host, timeout, verify_ssl=verify_ssl)
                 else:
                     conn = http.client.HTTPConnection(ip, port, timeout=timeout)
                 conn.request(method, path, headers=hdrs)
@@ -587,25 +628,34 @@ def open_via_doh(
             except Exception:
                 pass
             if loc:
-                next_url = urllib.parse.urljoin(current_url, loc)
-                # Sync __hdnea__ token from redirect Set-Cookie or Location query so CDN won't 403
-                new_tok: str | None = None
-                for sc in set_cookies or []:
-                    m_sc = _HDNEA_IN_STR_RE.search(sc)
-                    if m_sc:
-                        new_tok = m_sc.group(1)
-                        break
-                if not new_tok:
-                    m_loc = _HDNEA_IN_STR_RE.search(next_url)
-                    if m_loc:
-                        new_tok = m_loc.group(1)
-                if new_tok:
-                    _set_header_ci(req_headers, "Cookie", f"__hdnea__={new_tok}")
+                next_url = urllib.parse.urljoin(current_url, loc.strip())
+                # Preserve all redirect Set-Cookie headers (Akamai hdnea, CloudFront, session cookies)
+                if set_cookies:
+                    merged_cookie = merge_cookie_headers(_get_header_ci(req_headers, "Cookie"), list(set_cookies))
+                    if merged_cookie:
+                        _set_header_ci(req_headers, "Cookie", merged_cookie)
+                # Also sync __hdnea__ token from Location query if present
+                m_loc = _HDNEA_IN_STR_RE.search(next_url)
+                if m_loc:
+                    merged_cookie = merge_cookie_headers(
+                        _get_header_ci(req_headers, "Cookie"),
+                        [f"__hdnea__={m_loc.group(1)}"],
+                    )
+                    if merged_cookie:
+                        _set_header_ci(req_headers, "Cookie", merged_cookie)
                 current_url = next_url
                 continue
             raise OSError(f"Redirect without Location for {current_url}")
 
-        resp_headers = {k: v for k, v in resp.getheaders()}
+        resp_headers: dict[str, str] = {}
+        set_cookie_vals: list[str] = []
+        for k, v in resp.getheaders():
+            if k.lower() == "set-cookie":
+                set_cookie_vals.append(v)
+            else:
+                resp_headers[k] = v
+        if set_cookie_vals:
+            resp_headers["Set-Cookie"] = "\n".join(set_cookie_vals)
         return resp.status, resp_headers, resp, conn.close, current_url
 
     raise OSError(f"Too many redirects for {url}")

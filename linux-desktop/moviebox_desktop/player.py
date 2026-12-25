@@ -262,7 +262,7 @@ class PlayerBridge:
             cmd.extend(
                 [
                     "--demuxer-lavf-probesize=2097152",
-                    "--demuxer-lavf-analyzeduration=3",
+                    f"--demuxer-lavf-analyzeduration={'5' if is_live else '3'}",
                 ]
             )
 

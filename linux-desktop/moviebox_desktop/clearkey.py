@@ -867,7 +867,17 @@ class Fmp4CencDecryptor:
                 traf_specs.append((b"traf", kept_children, False))
                 continue
 
-            iv_size = tinfo.iv_size if tinfo is not None else 8
+            if tinfo is not None:
+                iv_size = tinfo.iv_size
+            elif senc_payload is not None and len(senc_payload) >= 8:
+                s_flags = (senc_payload[1] << 16) | (senc_payload[2] << 8) | senc_payload[3]
+                s_cnt = struct.unpack_from(">I", senc_payload, 4)[0]
+                if not (s_flags & 0x000002) and s_cnt > 0 and (len(senc_payload) - 8) == s_cnt * 16:
+                    iv_size = 16
+                else:
+                    iv_size = 8
+            else:
+                iv_size = 8
             scheme = tinfo.scheme if tinfo is not None else b"cenc"
             default_kid = tinfo.kid_hex if tinfo is not None else ""
             default_cblk = tinfo.crypt_blocks if tinfo is not None else 0

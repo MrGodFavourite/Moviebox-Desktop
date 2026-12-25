@@ -13,6 +13,7 @@ import math
 import os
 import re
 import socketserver
+import ssl
 import threading
 import time
 import urllib.parse
@@ -52,6 +53,7 @@ from .doh import (
     get_doh_provider,
     is_host_recently_dead,
     mark_host_dead,
+    merge_cookie_headers,
     open_via_doh,
 )
 from .geo import DEFAULT_LIVETV_REGION, auto_detect_livetv_region
@@ -99,7 +101,7 @@ _DEAD_EVENT_WORDS = (
 _M3U8_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
 _MPD_BASEURL_RE = re.compile(r"(<BaseURL[^>]*>)([^<]+)(</BaseURL>)", re.IGNORECASE)
 _MPD_OPEN_TAG_RE = re.compile(r"(<MPD\b[^>]*>)", re.IGNORECASE)
-_MPD_ATTR_URL_RE = re.compile(r'(\b(?:media|initialization|sourceURL)=")(https?://[^"]+)(")', re.IGNORECASE)
+_MPD_ATTR_URL_RE = re.compile(r'(\b(?:media|initialization|sourceURL)=["\'])(https?://[^"\']+)(["\'])', re.IGNORECASE)
 _MPD_LOCATION_RE = re.compile(r"(<Location[^>]*>)([^<]+)(</Location>)", re.IGNORECASE)
 _MPD_CP_BLOCK_RE = re.compile(r"<ContentProtection\b[^>]*>.*?</ContentProtection>", re.IGNORECASE | re.DOTALL)
 _MPD_CP_SELF_RE = re.compile(r"<ContentProtection\b[^>]*/\s*>", re.IGNORECASE)
@@ -373,24 +375,75 @@ class LiveChannel:
     is_direct_worker: bool = False
     headers: dict[str, str] = field(default_factory=dict)
     keys_map: dict[str, str] = field(default_factory=dict)
+    license_url: str | None = None
 
 
 _LIVE_CHANNEL_FIELDS = {f.name for f in fields(LiveChannel)}
+
+
+def _parse_kv_headers(raw_hdr: str) -> dict[str, str]:
+    hdrs: dict[str, str] = {}
+    for chunk in raw_hdr.split("|"):
+        for pair in chunk.split("&"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                k = urllib.parse.unquote(k).strip()
+                v = urllib.parse.unquote(v).strip()
+                if k and v:
+                    hdrs[k] = v
+    return hdrs
 
 
 def _parse_pipe_headers(raw_line: str) -> tuple[str, dict[str, str]]:
     if "|" not in raw_line:
         return raw_line.strip(), {}
     url, raw_hdr = raw_line.split("|", 1)
-    hdrs: dict[str, str] = {}
-    for pair in raw_hdr.split("&"):
-        if "=" in pair:
-            k, v = pair.split("=", 1)
-            k = urllib.parse.unquote(k).strip()
-            v = urllib.parse.unquote(v).strip()
-            if k and v:
-                hdrs[k] = v
-    return url.strip(), hdrs
+    return url.strip(), _parse_kv_headers(raw_hdr)
+
+
+def _apply_extvlcopt(line: str, cur_headers: dict[str, str]) -> None:
+    opt = line[len("#EXTVLCOPT:") :].strip()
+    if "=" not in opt:
+        return
+    k, v = opt.split("=", 1)
+    kl = k.strip().lower()
+    v = v.strip()
+    if not v:
+        return
+    if kl == "http-user-agent":
+        cur_headers["User-Agent"] = v
+    elif kl in ("http-referrer", "http-referer"):
+        cur_headers["Referer"] = v
+    elif kl == "http-origin":
+        cur_headers["Origin"] = v
+    elif kl == "http-cookie":
+        cur_headers["Cookie"] = v
+
+
+def _apply_kodiprop(
+    line: str,
+    cur_keys: dict[str, str],
+    cur_headers: dict[str, str],
+) -> tuple[str | None, str | None]:
+    """Parse #KODIPROP directives for ClearKey keys/URLs and stream/manifest headers.
+    Returns (license_url_or_None, cookie_or_None)."""
+    prop = line[len("#KODIPROP:") :].strip()
+    lic_url: str | None = None
+    cookie_val: str | None = None
+    if "license_key=" in prop:
+        val = prop.split("license_key=", 1)[1].strip()
+        if val.startswith(("http://", "https://")):
+            lic_url = val.split("|", 1)[0].strip()
+        else:
+            cur_keys.update(parse_clearkey_map(val))
+    elif "stream_headers=" in prop or "manifest_headers=" in prop:
+        raw_hdr = prop.split("=", 1)[1].strip()
+        parsed_h = _parse_kv_headers(raw_hdr)
+        for hk, hv in parsed_h.items():
+            cur_headers[hk] = hv
+            if hk.lower() == "cookie":
+                cookie_val = hv
+    return lic_url, cookie_val
 
 
 def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = False) -> list[LiveChannel]:
@@ -403,15 +456,19 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
     cur_headers: dict[str, str] = {}
     cur_keys: dict[str, str] = {}
     cur_cookie: str | None = None
+    cur_license_url: str | None = None
 
     for raw in content.splitlines():
         line = raw.strip()
         if not line:
             continue
         if line.startswith("#EXTINF:"):
-            cur_headers = {}
-            cur_keys = {}
-            cur_cookie = None
+            # Only reset if a previous #EXTINF had no stream URL; preserve pre-EXTINF #KODIPROP/#EXTVLCOPT
+            if cur_name:
+                cur_headers = {}
+                cur_keys = {}
+                cur_cookie = None
+                cur_license_url = None
 
             m_logo = re.search(r'tvg-logo="([^"]*)"', line, re.IGNORECASE)
             cur_logo = m_logo.group(1).strip() if m_logo and m_logo.group(1).strip() else None
@@ -427,16 +484,9 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
             comma = line.rfind(",")
             cur_name = line[comma + 1 :].strip() if comma != -1 else "Channel"
         elif line.startswith("#EXTVLCOPT:"):
-            opt = line[len("#EXTVLCOPT:") :].strip()
-            if "=" in opt:
-                k, v = opt.split("=", 1)
-                kl = k.strip().lower()
-                if kl == "http-user-agent":
-                    cur_headers["User-Agent"] = v.strip()
-                elif kl in ("http-referrer", "http-referer"):
-                    cur_headers["Referer"] = v.strip()
-                elif kl == "http-origin":
-                    cur_headers["Origin"] = v.strip()
+            _apply_extvlcopt(line, cur_headers)
+            if "Cookie" in cur_headers and not cur_cookie:
+                cur_cookie = cur_headers["Cookie"]
         elif line.startswith("#EXTHTTP:"):
             try:
                 obj = json.loads(line[len("#EXTHTTP:") :].strip())
@@ -449,10 +499,11 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
             except Exception:
                 pass
         elif line.startswith("#KODIPROP:"):
-            prop = line[len("#KODIPROP:") :].strip()
-            if "license_key=" in prop:
-                val = prop.split("license_key=", 1)[1].strip()
-                cur_keys.update(parse_clearkey_map(val))
+            lic_u, c_val = _apply_kodiprop(line, cur_keys, cur_headers)
+            if lic_u:
+                cur_license_url = lic_u
+            if c_val and not cur_cookie:
+                cur_cookie = c_val
         elif "__hdnea__=" in line and not line.startswith(("http://", "https://")):
             tok = _extract_hdnea_token(line)
             if tok and not cur_cookie:
@@ -496,6 +547,7 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
                     is_direct_worker=is_jiotv,
                     headers=merged_hdrs,
                     keys_map=dict(cur_keys),
+                    license_url=cur_license_url,
                 )
             )
             cur_name = ""
@@ -505,6 +557,7 @@ def parse_m3u(content: str, default_category: str = "General", is_jiotv: bool = 
             cur_headers = {}
             cur_keys = {}
             cur_cookie = None
+            cur_license_url = None
 
     return channels
 
@@ -519,12 +572,18 @@ def parse_jio_m3u(content: str, default_category: str = "General", is_jiotv: boo
     cur_keys: dict[str, str] = {}
     cur_cookie: str | None = None
     cur_headers: dict[str, str] = {}
+    cur_license_url: str | None = None
 
     for raw in content.splitlines():
         line = raw.strip()
         if not line:
             continue
         if line.startswith("#EXTINF:"):
+            if cur_name:
+                cur_keys = {}
+                cur_cookie = None
+                cur_headers = {}
+                cur_license_url = None
             m_id = re.search(r'tvg-id="([^"]*)"', line, re.IGNORECASE)
             cur_id = m_id.group(1).strip() if m_id else ""
 
@@ -538,11 +597,16 @@ def parse_jio_m3u(content: str, default_category: str = "General", is_jiotv: boo
 
             comma = line.rfind(",")
             cur_name = line[comma + 1 :].strip() if comma != -1 else "Live Channel"
+        elif line.startswith("#EXTVLCOPT:"):
+            _apply_extvlcopt(line, cur_headers)
+            if "Cookie" in cur_headers and not cur_cookie:
+                cur_cookie = _extract_hdnea_token(cur_headers["Cookie"]) or cur_headers["Cookie"]
         elif line.startswith("#KODIPROP:"):
-            prop = line[len("#KODIPROP:") :].strip()
-            if "license_key=" in prop:
-                val = prop.split("license_key=", 1)[1].strip()
-                cur_keys.update(parse_clearkey_map(val))
+            lic_u, c_val = _apply_kodiprop(line, cur_keys, cur_headers)
+            if lic_u:
+                cur_license_url = lic_u
+            if c_val and not cur_cookie:
+                cur_cookie = _extract_hdnea_token(c_val) or c_val
         elif line.startswith("#EXTHTTP:"):
             try:
                 obj = json.loads(line[len("#EXTHTTP:") :].strip())
@@ -564,6 +628,10 @@ def parse_jio_m3u(content: str, default_category: str = "General", is_jiotv: boo
                 clean_url = _rewrite_special_stream_url(clean_url)
                 merged_hdrs = dict(cur_headers)
                 merged_hdrs.update(pipe_hdrs)
+                if cur_cookie and not any(k.lower() == "cookie" for k in merged_hdrs):
+                    merged_hdrs["Cookie"] = (
+                        cur_cookie if "=" in cur_cookie else f"__hdnea__={cur_cookie}"
+                    )
                 clean_group = "Kids" if (is_jiotv and _is_kids_channel(cur_name, cur_group)) else cur_group
                 ch_id = cur_id or f"jio-{re.sub(r'[^a-z0-9]', '-', cur_name.lower())}"
                 logo = cur_logo
@@ -581,9 +649,10 @@ def parse_jio_m3u(content: str, default_category: str = "General", is_jiotv: boo
                         key_id=pair[0] if pair else None,
                         key=pair[1] if pair else None,
                         cookie=cur_cookie,
-                        is_direct_worker=True,
+                        is_direct_worker=is_jiotv,
                         headers=merged_hdrs,
                         keys_map=dict(cur_keys),
+                        license_url=cur_license_url,
                     )
                 )
             cur_name = ""
@@ -593,6 +662,7 @@ def parse_jio_m3u(content: str, default_category: str = "General", is_jiotv: boo
             cur_keys = {}
             cur_cookie = None
             cur_headers = {}
+            cur_license_url = None
 
     seen: set[tuple[str, str]] = set()
     deduped: list[LiveChannel] = []
@@ -613,6 +683,7 @@ def parse_anyfilm_m3u(content: str, override_category: str | None = None) -> lis
     cur_group = "General"
     cur_keys: dict[str, str] = {}
     cur_headers: dict[str, str] = {}
+    cur_license_url: str | None = None
 
     for raw in content.splitlines():
         line = raw.strip()
@@ -631,10 +702,9 @@ def parse_anyfilm_m3u(content: str, override_category: str | None = None) -> lis
             cur_name = line[comma + 1 :].strip() if comma != -1 else "Live Channel"
             # Do NOT clear cur_keys or cur_headers here: #KODIPROP / #EXTVLCOPT can precede #EXTINF
         elif line.startswith("#KODIPROP:"):
-            prop = line[len("#KODIPROP:") :].strip()
-            if "license_key=" in prop:
-                val = prop.split("license_key=", 1)[1].strip()
-                cur_keys.update(parse_clearkey_map(val))
+            lic_u, _c_val = _apply_kodiprop(line, cur_keys, cur_headers)
+            if lic_u:
+                cur_license_url = lic_u
         elif line.startswith("#EXTVLCOPT:"):
             opt = line[len("#EXTVLCOPT:") :].strip()
             if "=" in opt:
@@ -681,6 +751,7 @@ def parse_anyfilm_m3u(content: str, override_category: str | None = None) -> lis
                         key=pair[1] if pair else None,
                         headers=merged_hdrs,
                         keys_map=dict(cur_keys),
+                        license_url=cur_license_url,
                     )
                 )
             cur_name = ""
@@ -689,6 +760,7 @@ def parse_anyfilm_m3u(content: str, override_category: str | None = None) -> lis
             cur_group = "General"
             cur_keys = {}
             cur_headers = {}
+            cur_license_url = None
 
     seen: set[tuple[str, str]] = set()
     deduped: list[LiveChannel] = []
@@ -841,7 +913,10 @@ class LiveTvProxy:
                         target_url = cur_upstream
                         is_entry = True
 
-                    target_url = _append_hdnea(target_url, cur_token)
+                    if sess.is_jiotv and cur_token:
+                        target_url = _replace_hdnea(target_url, cur_token)
+                    else:
+                        target_url = _append_hdnea(target_url, cur_token)
                     rng = self.headers.get("Range")
                     if rng:
                         _set_header_ci(req_hdrs, "Range", rng)
@@ -851,6 +926,7 @@ class LiveTvProxy:
                     retry_delays = (0.35, 0.5, 0.7, 0.9, 1.1, 1.4, 1.8)
                     refreshed_once = False
                     failed_over_once = False
+                    verify_ssl = True
                     last_exc: Exception | None = None
                     status = 502
                     resp_hdrs: dict[str, str] = {}
@@ -868,10 +944,22 @@ class LiveTvProxy:
                                 timeout=25.0,
                                 max_redirects=5,
                                 method=method,
+                                verify_ssl=verify_ssl,
                             )
                             last_exc = None
+                        except ssl.SSLCertVerificationError as exc:
+                            last_exc = exc
+                            if verify_ssl:
+                                # Many third-party IPTV relays use self-signed or expired certs
+                                verify_ssl = False
+                                continue
+                            self.send_error(502, f"Upstream TLS failed: {exc}")
+                            return
                         except Exception as exc:
                             last_exc = exc
+                            if verify_ssl and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                                verify_ssl = False
+                                continue
                             if attempt < max_attempts - 1:
                                 time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
                                 continue
@@ -957,26 +1045,86 @@ class LiveTvProxy:
 
                         lower_ct = ctype.lower()
                         lower_final = final_url.lower().split("?", 1)[0]
-                        is_manifest_hint = (
+                        is_explicit_manifest = (
                             "mpegurl" in lower_ct
                             or "dash+xml" in lower_ct
                             or lower_final.endswith((".m3u8", ".mpd"))
-                            or is_entry
+                        )
+                        is_known_seg_ext = lower_final.endswith(
+                            (".m4s", ".m4v", ".m4a", ".mp4", ".cmfv", ".cmfa", ".ts", ".aac", ".key", ".init")
+                        )
+                        needs_entry_peek = (
+                            method == "GET"
+                            and status == 200
+                            and is_entry
+                            and not is_explicit_manifest
+                            and clen_val <= 0
                         )
                         is_bounded_seg = (
                             method == "GET"
                             and status in (200, 206)
+                            and not needs_entry_peek
                             and (
-                                is_manifest_hint
+                                is_explicit_manifest
                                 or (0 < clen_val <= MAX_PROXY_SEG_BYTES)
-                                or lower_final.endswith((".m4s", ".m4v", ".m4a", ".mp4", ".cmfv", ".cmfa", ".ts", ".aac", ".key", ".init"))
-                                or (sess.decryptor is not None and clen_val <= MAX_PROXY_SEG_BYTES)
+                                or (is_known_seg_ext and not is_entry)
+                                or (sess.decryptor is not None and not is_entry and clen_val <= MAX_PROXY_SEG_BYTES)
                             )
                         )
 
-                        if is_bounded_seg:
+                        if needs_entry_peek:
+                            # Peek 8KB first so continuous MPEG-TS/FLV live streams stream immediately
+                            # instead of hanging until MAX_PROXY_SEG_BYTES (16MB) is buffered.
                             try:
-                                chunks: list[bytes] = []
+                                first_blk = resp.read(8192)
+                                probe_head = first_blk
+                                if len(probe_head) >= 2 and probe_head[0] == 0x1F and probe_head[1] == 0x8B:
+                                    looks_manifest = True
+                                else:
+                                    h_str = probe_head[:512].decode("utf-8", errors="ignore").lstrip("\ufeff \t\r\n")
+                                    looks_manifest = (
+                                        h_str.startswith("#EXTM3U")
+                                        or "<MPD" in h_str
+                                        or "<mpd" in h_str
+                                        or (h_str.startswith("<?xml") and ("mpd" in h_str.lower() or "dash" in h_str.lower()))
+                                    )
+                                if looks_manifest:
+                                    chunks = [first_blk] if first_blk else []
+                                    total = len(first_blk)
+                                    overflow = False
+                                    while True:
+                                        blk = resp.read(65536)
+                                        if not blk:
+                                            break
+                                        total += len(blk)
+                                        if total > 4 * 1024 * 1024:
+                                            overflow = True
+                                            break
+                                        chunks.append(blk)
+                                    if not overflow:
+                                        close_fn()
+                                        buffered_body = b"".join(chunks)
+                                        break
+                                    buffered_body = b"".join(chunks)
+                                    stream_resp = resp
+                                    stream_close = close_fn
+                                    break
+                                else:
+                                    buffered_body = first_blk
+                                    stream_resp = resp
+                                    stream_close = close_fn
+                                    break
+                            except Exception as read_exc:
+                                close_fn()
+                                last_exc = read_exc
+                                if attempt < max_attempts - 1:
+                                    time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
+                                    continue
+                                self.send_error(502, f"Upstream read interrupted: {read_exc}")
+                                return
+                        elif is_bounded_seg:
+                            try:
+                                chunks = []
                                 total = 0
                                 overflow = False
                                 while True:
@@ -1021,16 +1169,34 @@ class LiveTvProxy:
                     if is_entry and final_url:
                         with sess.lock:
                             sess.resolved_base_url = final_url
+                            sc_lines: list[str] = []
+                            for k, v in resp_hdrs.items():
+                                if k.lower() == "set-cookie" and v:
+                                    sc_lines.extend(ln.strip() for ln in v.splitlines() if ln.strip())
+                            if sc_lines:
+                                existing_c = ""
+                                for hk, hv in sess.headers.items():
+                                    if hk.lower() == "cookie":
+                                        existing_c = hv
+                                        break
+                                merged_c = merge_cookie_headers(existing_c, sc_lines)
+                                if merged_c:
+                                    _set_header_ci(sess.headers, "Cookie", merged_c)
                             new_tok = _extract_hdnea_token(final_url)
                             if not new_tok:
-                                for k, v in resp_hdrs.items():
-                                    if k.lower() == "set-cookie":
-                                        new_tok = _extract_hdnea_token(v)
-                                        if new_tok:
-                                            break
+                                for sc in sc_lines:
+                                    new_tok = _extract_hdnea_token(sc)
+                                    if new_tok:
+                                        break
                             if new_tok and new_tok != sess.hdnea_token:
                                 sess.hdnea_token = new_tok
-                                _set_header_ci(sess.headers, "Cookie", f"__hdnea__={new_tok}")
+                                existing_c = ""
+                                for hk, hv in sess.headers.items():
+                                    if hk.lower() == "cookie":
+                                        existing_c = hv
+                                        break
+                                merged_c = merge_cookie_headers(existing_c, [f"__hdnea__={new_tok}"])
+                                _set_header_ci(sess.headers, "Cookie", merged_c or f"__hdnea__={new_tok}")
                                 cur_token = new_tok
 
                     try:
@@ -1049,7 +1215,7 @@ class LiveTvProxy:
 
                         if (
                             method == "GET"
-                            and status == 200
+                            and status in (200, 206)
                             and buffered_body is not None
                             and stream_resp is None
                         ):
@@ -1060,14 +1226,16 @@ class LiveTvProxy:
                                 except Exception:
                                     pass
 
-                            if not (is_hls or is_dash) and is_entry:
-                                head_str = raw_body[:512].decode("utf-8", errors="ignore").lstrip()
-                                if head_str.startswith("#EXTM3U"):
-                                    is_hls = True
-                                elif "<MPD" in head_str or "<mpd" in head_str:
-                                    is_dash = True
+                            if status == 200 and not (is_hls or is_dash) and len(raw_body) <= 2 * 1024 * 1024:
+                                first_nz = raw_body.lstrip(b"\xef\xbb\xbf \t\r\n")[:1]
+                                if first_nz in (b"#", b"<"):
+                                    head_str = raw_body[:1024].decode("utf-8", errors="ignore").lstrip("\ufeff \t\r\n")
+                                    if head_str.startswith("#EXTM3U"):
+                                        is_hls = True
+                                    elif "<MPD" in head_str or "<mpd" in head_str:
+                                        is_dash = True
 
-                            if is_hls or is_dash:
+                            if status == 200 and (is_hls or is_dash):
                                 text = raw_body.decode("utf-8", errors="ignore")
                                 if is_hls:
                                     rewritten = proxy_ref.rewrite_m3u8(sid, final_url, text, cur_token)
@@ -1188,6 +1356,7 @@ class LiveTvProxy:
         failover_fn: Callable[[str], tuple[str, dict[str, str], str | None, dict[str, str]] | None] | None = None,
         decryptor: Fmp4CencDecryptor | None = None,
         resolve_kids_fn: Callable[[list[str]], dict[str, str]] | None = None,
+        manifest_hint: str | None = None,
     ) -> str:
         port = self.ensure_started()
         with self._lock:
@@ -1207,9 +1376,9 @@ class LiveTvProxy:
                 self._sessions.popitem(last=False)
 
         lower_path = urllib.parse.urlsplit(upstream_url).path.lower()
-        if lower_path.endswith(".mpd"):
+        if manifest_hint == "mpd" or lower_path.endswith(".mpd"):
             suffix = "manifest.mpd"
-        elif lower_path.endswith(".m3u8"):
+        elif manifest_hint == "m3u8" or lower_path.endswith(".m3u8"):
             suffix = "manifest.m3u8"
         else:
             suffix = "stream"
@@ -1232,7 +1401,7 @@ class LiveTvProxy:
         path = parts.path or "/"
         if not path.endswith("/"):
             path = path + "/"
-        clean_dir = urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        clean_dir = urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
         return f"http://127.0.0.1:{self._port}/s/{sid}/b64/{_b64url_encode(clean_dir)}/"
 
     def rewrite_m3u8(self, sid: str, base_url: str, text: str, hdnea_token: str | None) -> str:
@@ -1263,8 +1432,8 @@ class LiveTvProxy:
         hdnea_token: str | None,
         strip_drm: bool = False,
     ) -> str:
-        found_baseurl = False
-        active_root_base = _url_dir(base_url)
+        found_top_baseurl = False
+        root_dir = _url_dir(base_url)
 
         def repl_location(m: re.Match[str]) -> str:
             raw_loc = html.unescape(m.group(2).strip())
@@ -1273,37 +1442,73 @@ class LiveTvProxy:
 
         rewritten = _MPD_LOCATION_RE.sub(repl_location, text)
 
-        def repl_baseurl(m: re.Match[str]) -> str:
-            nonlocal found_baseurl, active_root_base
-            raw_val = html.unescape(m.group(2).strip())
-            if not found_baseurl:
-                abs_base = urllib.parse.urljoin(base_url, raw_val)
-                active_root_base = abs_base if abs_base.endswith("/") else _url_dir(abs_base)
-                found_baseurl = True
-            else:
-                abs_base = urllib.parse.urljoin(active_root_base, raw_val)
-            prox = self._proxify_base_dir(sid, abs_base)
-            return f"{m.group(1)}{_xml_escape_url(prox)}{m.group(3)}"
+        # Resolve <BaseURL> using a proper XML parent-element stack so sibling
+        # <AdaptationSet>/<Representation> BaseURLs never bleed into each other.
+        _token_re = re.compile(
+            r"(<BaseURL[^>]*>)([^<]+)(</BaseURL>)|<(/?)(MPD|Period|AdaptationSet|Representation)\b([^>]*)>",
+            re.IGNORECASE,
+        )
+        scope_stack: list[tuple[str, str]] = [("ROOT", root_dir)]
 
-        rewritten = _MPD_BASEURL_RE.sub(repl_baseurl, rewritten)
+        def repl_scoped(m: re.Match[str]) -> str:
+            nonlocal found_top_baseurl
+            if m.group(1) is not None:
+                raw_val = html.unescape(m.group(2).strip())
+                parent_name, parent_base = scope_stack[-1]
+                abs_base = urllib.parse.urljoin(parent_base, raw_val)
+                parsed_b = urllib.parse.urlsplit(abs_base)
+                is_file_base = bool(_SAFE_EXT_RE.search(parsed_b.path or "")) and not (parsed_b.path or "").endswith("/")
+                if parent_name in ("ROOT", "MPD"):
+                    found_top_baseurl = True
+                if not is_file_base:
+                    scope_stack[-1] = (parent_name, abs_base if abs_base.endswith("/") else _url_dir(abs_base))
+                    prox = self._proxify_base_dir(sid, abs_base)
+                else:
+                    prox = self._proxify_url(sid, parent_base, raw_val, hdnea_token)
+                return f"{m.group(1)}{_xml_escape_url(prox)}{m.group(3)}"
+
+            is_close = m.group(4) == "/"
+            tag_name = m.group(5)
+            attrs_tail = m.group(6) or ""
+            is_self_close = attrs_tail.rstrip().endswith("/")
+            if is_close:
+                if len(scope_stack) > 1 and scope_stack[-1][0].lower() == tag_name.lower():
+                    scope_stack.pop()
+            elif not is_self_close:
+                scope_stack.append((tag_name, scope_stack[-1][1]))
+            return m.group(0)
+
+        rewritten = _token_re.sub(repl_scoped, rewritten)
 
         def repl_attr(m: re.Match[str]) -> str:
             abs_u = html.unescape(m.group(2).strip())
             if "$" in abs_u:
                 parsed = urllib.parse.urlsplit(abs_u)
-                dir_url = _url_dir(abs_u)
-                fname = (parsed.path or "").rsplit("/", 1)[-1]
+                # Split BEFORE the first path component containing '$' so FFmpeg can
+                # substitute $RepresentationID$, $Number$, $Time$, $Bandwidth$ cleanly.
+                raw_path = parsed.path or "/"
+                segs = raw_path.split("/")
+                first_tpl_idx = len(segs) - 1
+                for idx, seg in enumerate(segs):
+                    if "$" in seg:
+                        first_tpl_idx = idx
+                        break
+                prefix_path = "/".join(segs[:first_tpl_idx]) + "/"
+                if not prefix_path.startswith("/"):
+                    prefix_path = "/" + prefix_path
+                tail_path = "/".join(segs[first_tpl_idx:])
                 if parsed.query:
-                    fname = f"{fname}?{parsed.query}"
-                prox = f"{self._proxify_base_dir(sid, dir_url)}{fname}"
+                    tail_path = f"{tail_path}?{parsed.query}"
+                dir_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, prefix_path, "", ""))
+                prox = f"{self._proxify_base_dir(sid, dir_url)}{tail_path}"
                 return f"{m.group(1)}{_xml_escape_url(prox)}{m.group(3)}"
             prox = self._proxify_url(sid, base_url, abs_u, hdnea_token)
             return f"{m.group(1)}{_xml_escape_url(prox)}{m.group(3)}"
 
         rewritten = _MPD_ATTR_URL_RE.sub(repl_attr, rewritten)
 
-        if not found_baseurl:
-            root_base = _xml_escape_url(self._proxify_base_dir(sid, _url_dir(base_url)))
+        if not found_top_baseurl:
+            root_base = _xml_escape_url(self._proxify_base_dir(sid, root_dir))
             rewritten = _MPD_OPEN_TAG_RE.sub(
                 lambda m: f"{m.group(1)}\n  <BaseURL>{root_base}</BaseURL>",
                 rewritten,
@@ -1362,6 +1567,7 @@ class LiveTvRepository:
         self._fallback_keys_lock = threading.Lock()
         self._fallback_keys: dict[str, dict[str, str]] | None = None
         self._fallback_keys_by_kid: dict[str, str] = {}
+        self._fallback_keys_fail_ts: float = 0.0
 
         self._zio_lock = threading.Lock()
         self._zio_by_id: dict[str, LiveChannel] | None = None
@@ -1631,9 +1837,12 @@ class LiveTvRepository:
 
     def _ensure_fallback_keys(self) -> dict[str, dict[str, str]]:
         """Ports MovieBox-Tv fallback ClearKey DB (jjtvxweb.pages.dev/jstr4web.json) with KID index."""
+        now = time.monotonic()
         with self._fallback_keys_lock:
             if self._fallback_keys is not None:
                 return self._fallback_keys
+            if self._fallback_keys_fail_ts and (now - self._fallback_keys_fail_ts) < 60.0:
+                return {}
         loaded: dict[str, dict[str, str]] = {}
         by_kid: dict[str, str] = {}
         try:
@@ -1665,8 +1874,12 @@ class LiveTvRepository:
         except Exception:
             pass
         with self._fallback_keys_lock:
-            self._fallback_keys = loaded
-            self._fallback_keys_by_kid = by_kid
+            if loaded or by_kid:
+                self._fallback_keys = loaded
+                self._fallback_keys_by_kid = by_kid
+                self._fallback_keys_fail_ts = 0.0
+            else:
+                self._fallback_keys_fail_ts = now
             return loaded
 
     def lookup_key_by_kid(self, kid: str) -> str | None:
@@ -1677,6 +1890,30 @@ class LiveTvRepository:
         self._ensure_fallback_keys()
         with self._fallback_keys_lock:
             return self._fallback_keys_by_kid.get(norm_kid)
+
+    @staticmethod
+    def _is_valid_probe_body(body: str) -> bool:
+        """Reject HTTP 200 HTML error pages / empty bodies so failover triggers cleanly."""
+        if not body or not body.strip():
+            return False
+        head = body[:1024].lstrip("\ufeff \t\r\n").lower()
+        if head.startswith("#extm3u") or "<mpd" in head:
+            return True
+        if head.startswith(("<!doctype", "<html", "<head", "<body")) or "error code" in head[:200]:
+            return False
+        return True
+
+    def _fetch_remote_clearkey_license(
+        self, license_url: str, headers: dict[str, str]
+    ) -> dict[str, str]:
+        """Fetch W3C ClearKey JSON keys from an HTTP(S) #KODIPROP license_key URL."""
+        if not license_url or not license_url.startswith(("http://", "https://")):
+            return {}
+        try:
+            raw = fetch_text(license_url, headers=headers, timeout=8.0, prefer_doh=True)
+            return parse_clearkey_map(raw)
+        except Exception:
+            return {}
 
     @staticmethod
     def _probe_manifest(url: str, headers: dict[str, str], timeout: float = 15.0) -> tuple[int, str, str]:
@@ -1806,34 +2043,40 @@ class LiveTvRepository:
             cand_hdrs = dict(base_headers)
             _set_header_ci(cand_hdrs, "Cookie", f"__hdnea__={fresh_tok}")
             st2, _fu2, body2 = self._probe_manifest(cand_url, cand_hdrs, timeout=15.0)
-            if st2 == 200:
+            if st2 == 200 and self._is_valid_probe_body(body2):
                 kids = _extract_mpd_kids(body2) if "<mpd" in body2.lower() else []
                 return cand_url, cand_hdrs, fresh_tok, dict(keys_map), kids
 
-        # Tier 1c: Force-refresh primary Jio playlists (recovers stale cached URLs/tokens)
-        try:
-            fresh_primary = self._fetch_jiotv_primary(int(time.time() * 1000))
-            norm_target = _norm_name(ch.name)
-            matched_p = None
-            for pc in fresh_primary:
-                if (ch.id and pc.id == ch.id) or (_norm_name(pc.name) == norm_target):
-                    matched_p = pc
-                    break
-            if matched_p and matched_p.stream_url:
-                cand_tok = (
-                    _extract_hdnea_token(matched_p.stream_url)
-                    or _extract_hdnea_token(matched_p.cookie or "")
-                    or fresh_tok
-                    or hdnea_token
-                )
-                if not cand_tok or _is_hdnea_expired(cand_tok):
-                    cand_tok = self.get_active_dynamic_jio_cookie(force=True) or cand_tok
-                cand_url = (
-                    _replace_hdnea(matched_p.stream_url.strip(), cand_tok)
-                    if cand_tok
-                    else matched_p.stream_url.strip()
-                )
-                if not skip_same_url or cand_url != current_url:
+        # Tier 1c: Try all primary & backup Jio playlists (not just the first reachable one)
+        ts_now = int(time.time() * 1000)
+        norm_target = _norm_name(ch.name)
+        for p_url in self._jiotv_playlist_urls(ts_now):
+            try:
+                txt = self._safe_fetch_text(p_url, timeout=8.0)
+                if not ("#EXTM3U" in txt or "#EXTINF" in txt):
+                    continue
+                fresh_primary = parse_jio_m3u(txt, default_category="General", is_jiotv=True)
+                matched_p = None
+                for pc in fresh_primary:
+                    if (ch.id and pc.id == ch.id) or (_norm_name(pc.name) == norm_target):
+                        matched_p = pc
+                        break
+                if matched_p and matched_p.stream_url:
+                    cand_tok = (
+                        _extract_hdnea_token(matched_p.stream_url)
+                        or _extract_hdnea_token(matched_p.cookie or "")
+                        or fresh_tok
+                        or hdnea_token
+                    )
+                    if not cand_tok or _is_hdnea_expired(cand_tok):
+                        cand_tok = self.get_active_dynamic_jio_cookie(force=True) or cand_tok
+                    cand_url = (
+                        _replace_hdnea(matched_p.stream_url.strip(), cand_tok)
+                        if cand_tok
+                        else matched_p.stream_url.strip()
+                    )
+                    if skip_same_url and cand_url == current_url:
+                        continue
                     cand_hdrs = dict(base_headers)
                     cand_hdrs.update(matched_p.headers)
                     if not any(k.lower() == "user-agent" for k in cand_hdrs):
@@ -1841,14 +2084,14 @@ class LiveTvRepository:
                     if cand_tok:
                         _set_header_ci(cand_hdrs, "Cookie", f"__hdnea__={cand_tok}")
                     st_p, _fu_p, body_p = self._probe_manifest(cand_url, cand_hdrs, timeout=15.0)
-                    if st_p == 200:
+                    if st_p == 200 and self._is_valid_probe_body(body_p):
                         merged_keys = dict(keys_map)
                         if matched_p.keys_map:
                             merged_keys.update(matched_p.keys_map)
                         kids = _extract_mpd_kids(body_p) if "<mpd" in body_p.lower() else []
                         return cand_url, cand_hdrs, cand_tok, merged_keys, kids
-        except Exception:
-            pass
+            except Exception:
+                continue
 
         # Tier 2: Manish Worker failover
         for force_m in (False, True):
@@ -1878,7 +2121,7 @@ class LiveTvRepository:
             if cand_tok:
                 _set_header_ci(cand_hdrs, "Cookie", f"__hdnea__={cand_tok}")
             st_m, _fu_m, body_m = self._probe_manifest(cand_url, cand_hdrs, timeout=15.0)
-            if st_m == 200:
+            if st_m == 200 and self._is_valid_probe_body(body_m):
                 merged_keys = dict(keys_map)
                 if matched_m.keys_map:
                     merged_keys.update(matched_m.keys_map)
@@ -1913,7 +2156,7 @@ class LiveTvRepository:
             if cand_tok:
                 _set_header_ci(cand_hdrs, "Cookie", f"__hdnea__={cand_tok}")
             st_z, _fu_z, body_z = self._probe_manifest(cand_url, cand_hdrs, timeout=15.0)
-            if st_z == 200:
+            if st_z == 200 and self._is_valid_probe_body(body_z):
                 merged_keys = dict(keys_map)
                 if matched_z.keys_map:
                     merged_keys.update(matched_z.keys_map)
@@ -1932,6 +2175,8 @@ class LiveTvRepository:
             keys_map.update(parse_clearkey_map(ch.key_id, ch.key))
         cookie_src = ch.cookie or ""
         headers: dict[str, str] = dict(ch.headers)
+        if ch.license_url and not keys_map:
+            keys_map.update(self._fetch_remote_clearkey_license(ch.license_url, headers))
 
         # Seed missing keys from fallback DB / workers if URL is empty
         if ch.is_jiotv:
@@ -2003,18 +2248,24 @@ class LiveTvRepository:
                     _set_header_ci(headers, "Cookie", f"hdnea={s_tok}")
 
         mpd_kids: list[str] = []
+        manifest_hint: str | None = None
         should_probe = url.startswith(("http://", "https://")) and (
             is_jio_cdn
             or ".mpd" in lower_u
             or bool(keys_map)
             or bool(ch.key)
+            or bool(ch.license_url)
             or force_fresh
         )
         if should_probe:
-            status, _final_u, body = self._probe_manifest(url, headers, timeout=15.0)
-            if status == 200:
-                if "<mpd" in body.lower():
+            status, final_u, body = self._probe_manifest(url, headers, timeout=15.0)
+            if status == 200 and self._is_valid_probe_body(body):
+                head_low = body[:1024].lstrip("\ufeff \t\r\n").lower()
+                if "<mpd" in head_low or final_u.lower().split("?", 1)[0].endswith(".mpd"):
+                    manifest_hint = "mpd"
                     mpd_kids = _extract_mpd_kids(body)
+                elif head_low.startswith("#extm3u") or final_u.lower().split("?", 1)[0].endswith(".m3u8"):
+                    manifest_hint = "m3u8"
             elif is_jio_cdn:
                 alt = self._try_jio_failover(
                     ch,
@@ -2026,6 +2277,10 @@ class LiveTvRepository:
                 )
                 if alt is not None:
                     url, headers, hdnea_token, keys_map, mpd_kids = alt
+                    if mpd_kids or ".mpd" in url.lower():
+                        manifest_hint = "mpd"
+                    elif ".m3u8" in url.lower():
+                        manifest_hint = "m3u8"
 
         # Collect ALL candidate keys for multi-KID proxy decryption
         all_keys = self._collect_keys_for_kids(mpd_kids, keys_map, ch)
@@ -2084,6 +2339,7 @@ class LiveTvRepository:
                     if decryptor is not None
                     else None
                 ),
+                manifest_hint=manifest_hint,
             )
             # When proxy-side multi-KID CENC decryption is active, mpv receives unencrypted fMP4
             mpv_clearkey = None if (decryptor is not None and decryptor.has_keys()) else clearkey
@@ -2188,14 +2444,17 @@ class LiveTvRepository:
                     return parsed
         return []
 
-    def _fetch_jiotv_primary(self, ts: int) -> list[LiveChannel]:
-        urls = [
+    @staticmethod
+    def _jiotv_playlist_urls(ts: int) -> list[str]:
+        return [
             "https://tghub.lindahicks827.workers.dev/",
             "https://master.ranasufyan5205007.workers.dev/jiotvplus.m3u?token=jiotvplus",
             "https://master.ranasufyan5205007.workers.dev/jiotv.m3u?token=jiotv",
             f"https://still-haze-50d5.lindahicks827.workers.dev/playlist.m3u?t={ts}",
         ]
-        for u in urls:
+
+    def _fetch_jiotv_primary(self, ts: int) -> list[LiveChannel]:
+        for u in self._jiotv_playlist_urls(ts):
             txt = self._safe_fetch_text(u, timeout=8.0)
             if "#EXTM3U" in txt or "#EXTINF" in txt:
                 res = parse_jio_m3u(txt, default_category="General", is_jiotv=True)
