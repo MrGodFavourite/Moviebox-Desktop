@@ -4,7 +4,7 @@
 
 # Moviebox-Desktop
 
-**An ultra-lightweight desktop port of MovieBox-Tv v2.0.0 for Linux & Windows 11 — native Kitty / Sixel terminal posters, MX Player, Nuvio pill badges, Live TV, and instant playback in `mpv`, VLC, or any video player.**
+**An ultra-lightweight desktop port of MovieBox-Tv v2.0.0 for Linux & Windows 10 / 11 — native Kitty / Sixel terminal posters, MX Player, Nuvio pill badges, Live TV, and instant playback in `mpv`, VLC, or any video player.**
 
 <p>
   <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest">
@@ -16,7 +16,7 @@
   <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/actions/workflows/build-linux.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MrGodFavourite/Moviebox-Desktop/build-linux.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=Build&labelColor=18181b" alt="Build Status" />
   </a>
-  <img src="https://img.shields.io/badge/Windows%2011-x64-0078D6?style=for-the-badge&logo=windows11&logoColor=white&labelColor=18181b" alt="Windows 11 Supported" />
+  <img src="https://img.shields.io/badge/Windows%2010%20%2F%2011-x64-0078D6?style=for-the-badge&logo=windows11&logoColor=white&labelColor=18181b" alt="Windows 11 Supported" />
   <img src="https://img.shields.io/badge/Linux-Mint%20%7C%20Ubuntu%20%7C%20Arch%20%7C%20Fedora-87cf3e?style=for-the-badge&logo=linux&logoColor=white&labelColor=18181b" alt="Supported Linux Distros" />
   <a href="LICENSE">
     <img src="https://img.shields.io/github/license/MrGodFavourite/Moviebox-Desktop?style=for-the-badge&color=10b981&labelColor=18181b" alt="MIT License" />
@@ -28,10 +28,10 @@
 
 <p>
   <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64-setup.exe">
-    <img src="https://img.shields.io/badge/Download-Windows%2011%20Installer%20(.exe)-0078D6?style=for-the-badge&logo=windows11&logoColor=white&labelColor=18181b" alt="Download Windows 11 Installer" />
+    <img src="https://img.shields.io/badge/Download-Windows%2010%2F11%20Installer%20(.exe)-0078D6?style=for-the-badge&logo=windows11&logoColor=white&labelColor=18181b" alt="Download Windows 11 Installer" />
   </a>
   <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64.zip">
-    <img src="https://img.shields.io/badge/Download-Windows%2011%20Portable%20(.zip)-0284c7?style=for-the-badge&logo=windows11&logoColor=white&labelColor=18181b" alt="Download Windows 11 Portable" />
+    <img src="https://img.shields.io/badge/Download-Windows%2010%2F11%20Portable%20(.zip)-0284c7?style=for-the-badge&logo=windows11&logoColor=white&labelColor=18181b" alt="Download Windows 11 Portable" />
   </a>
 </p>
 
@@ -87,13 +87,13 @@
 
 | Platform / Package | Direct Download | Best For |
 | :--- | :--- | :--- |
-| **Windows 11 Installer (`.exe`)** | [**Download `moviebox-desktop-windows-x64-setup.exe`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64-setup.exe) | 1-click Windows 11 (x64) install with Start Menu / Desktop shortcuts & PATH setup (no Admin needed) |
-| **Windows 11 Portable (`.zip`)** | [**Download `moviebox-desktop-windows-x64.zip`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64.zip) | Portable USB/folder run on Windows 11 (x64) — zero Visual C++ Redistributable required |
+| **Windows 10 / 11 Installer (`.exe`)** | [**Download `moviebox-desktop-windows-x64-setup.exe`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64-setup.exe) | 1-click Windows 11 (x64) install with Start Menu / Desktop shortcuts & PATH setup (no Admin needed) |
+| **Windows 10 / 11 Portable (`.zip`)** | [**Download `moviebox-desktop-windows-x64.zip`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64.zip) | Portable USB/folder run on Windows 11 (x64) — zero Visual C++ Redistributable required |
 | **Debian / Linux Mint `.deb`** | [**Download `moviebox-desktop-amd64.deb`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.deb) | Linux Mint 22.x (XFCE/Cinnamon/MATE), Ubuntu 24.04+, Debian 13+ |
 | **Linux Portable `.tar.gz`** | [**Download `moviebox-desktop-amd64.tar.gz`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-amd64.tar.gz) | Arch, EndeavourOS, Manjaro, Fedora 40+, openSUSE Tumbleweed, or user-local `~/.local` install |
 | **All Releases** | [**Browse GitHub Releases**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest) | Versioned builds, changelogs, and older packages |
 
-### Quick Install on Windows 11
+### Quick Install on Windows 10 / 11
 
 **Option 1 — 1-Click Installer (Recommended):**
 Download and run [**`moviebox-desktop-windows-x64-setup.exe`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64-setup.exe). It installs per-user into `%LOCALAPPDATA%\MovieBox-Desktop` (no Admin/UAC prompt required), adds `moviebox-desktop` to your `PATH`, and creates Start Menu & Desktop shortcuts.
@@ -115,7 +115,7 @@ winget install --id shinchiro.mpv -e
 Launch **MovieBox Desktop** from the **Start Menu**, **Desktop shortcut**, or by running `moviebox-desktop` in Windows Terminal.
 
 > [!TIP]
-> **Windows 11 Poster Rendering:** MovieBox Desktop automatically launches inside **WezTerm** (native Kitty Graphics posters, optional via `winget install wez.wezterm`) if installed, or falls back to the built-in **Windows Terminal** (truecolor + Sixel graphics in Windows Terminal 1.22+). To update anytime on Windows 11, run `moviebox-desktop -Update`.
+> **Windows 10 / 11 Poster Rendering & Dependencies:** Both the `.exe` installer and 1-line PowerShell installer can automatically install **WezTerm** (native Kitty Graphics posters — since Kitty is Linux/macOS-only) and **`mpv`** via `winget`. If WezTerm isn't installed, MovieBox Desktop automatically falls back to **Windows Terminal** (Sixel/truecolor) or PowerShell. To update anytime on Windows, run `moviebox-desktop -Update`.
 
 ### Quick Install on Linux Mint / Ubuntu 24.04+
 
@@ -135,7 +135,7 @@ Launch **MovieBox Desktop** from your Applications menu (*Multimedia → MovieBo
 
 | OS / Family | Supported Systems | Install Method |
 | :--- | :--- | :--- |
-| **Windows 11** | Windows 11 (x64) — Windows Terminal / WezTerm | Run [**`moviebox-desktop-windows-x64-setup.exe`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64-setup.exe) or 1-line PowerShell installer |
+| **Windows 10 / 11** | Windows 10 & Windows 11 (x64) — Windows Terminal / WezTerm | Run [**`moviebox-desktop-windows-x64-setup.exe`**](https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest/download/moviebox-desktop-windows-x64-setup.exe) or 1-line PowerShell installer |
 | **Ubuntu / Mint / Debian** | Linux Mint 22.x (XFCE, Cinnamon, MATE), Ubuntu 24.04+, Pop!\_OS 24.04+, elementary OS 8+, KDE neon (24.04), Zorin OS 18+, Debian 13 (Trixie) / Sid, LMDE 7+ | Direct `.deb` install via `sudo apt install ./moviebox-desktop-amd64.deb` |
 | **Arch-based** | Arch Linux, EndeavourOS, Manjaro, CachyOS | Install `kitty mpv` (or `gtk3 vte3 python-gobject mpv`), extract `.tar.gz`, and run `./install-local.sh` |
 | **Fedora / openSUSE** | Fedora 40+, Nobara, openSUSE Tumbleweed | Install `kitty mpv` (or GTK3 + VTE + PyGObject + `mpv`), extract `.tar.gz`, and run `./install-local.sh` |

@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    MovieBox Desktop launcher for Windows 11.
+    MovieBox Desktop launcher for Windows 10 & Windows 11.
 .DESCRIPTION
-    Launches the native Rust moviebox-tui engine inside WezTerm (Kitty Graphics posters)
-    or Windows Terminal (built into Windows 11, with truecolor + Sixel support), with
-    built-in DNS-over-HTTPS (DoH) and automatic mpv / VLC detection.
+    Launches the native Rust moviebox-tui engine inside WezTerm (Kitty Graphics posters),
+    Windows Terminal (truecolor + Sixel support), or a visible PowerShell console on Windows 10,
+    with built-in DNS-over-HTTPS (DoH) and automatic mpv / VLC detection.
 #>
 [CmdletBinding()]
 param(
@@ -24,12 +24,12 @@ $ErrorActionPreference = "Stop"
 $AppVersion = "2.0.0"
 
 if ($Version) {
-    Write-Host "MovieBox Desktop $AppVersion (Windows 11)"
+    Write-Host "MovieBox Desktop $AppVersion (Windows 10 / 11)"
     exit 0
 }
 
 if ($Help) {
-    Write-Host "MovieBox Desktop $AppVersion (Windows 11)"
+    Write-Host "MovieBox Desktop $AppVersion (Windows 10 / 11)"
     Write-Host ""
     Write-Host "Usage: moviebox-desktop [OPTIONS]"
     Write-Host ""
@@ -75,6 +75,25 @@ function Find-MovieBoxBinary {
     return $null
 }
 
+function Find-WezTerm {
+    foreach ($name in @("wezterm-gui.exe", "wezterm.exe")) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    $paths = @(
+        "C:\Program Files\WezTerm\wezterm-gui.exe",
+        "C:\Program Files\WezTerm\wezterm.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\WezTerm\wezterm-gui.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\WezTerm\wezterm.exe")
+    )
+    foreach ($p in $paths) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            return $p
+        }
+    }
+    return $null
+}
+
 $binPath = Find-MovieBoxBinary
 if (-not $binPath) {
     Write-Host "ERROR: moviebox-tui.exe was not found." -ForegroundColor Red
@@ -83,27 +102,42 @@ if (-not $binPath) {
     exit 1
 }
 
-# Re-launch inside WezTerm or Windows Terminal when invoked from Start Menu / Desktop shortcut
+# Re-launch inside a visible WezTerm, Windows Terminal, or PowerShell console window
+# when invoked from a Start Menu / Desktop shortcut (which may start hidden).
 $inModernTerm = ($env:WT_SESSION -or $env:TERM_PROGRAM -eq "WezTerm" -or $env:TERM_PROGRAM -eq "mintty")
 if (-not $NoTerminal -and -not $inModernTerm) {
     $selfScript = $MyInvocation.MyCommand.Path
-    $forwardArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $selfScript, "-NoTerminal")
-    if ($Player -ne "auto") { $forwardArgs += @("-Player", $Player) }
-    if ($Protocol -ne "auto") { $forwardArgs += @("-Protocol", $Protocol) }
+    $quotedSelf = '"' + $selfScript + '"'
+    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $psArgs = "-NoProfile -ExecutionPolicy Bypass -File $quotedSelf -NoTerminal"
+    if ($Player -ne "auto") { $psArgs += " -Player $Player" }
+    if ($Protocol -ne "auto") { $psArgs += " -Protocol $Protocol" }
 
-    $wezterm = Get-Command "wezterm.exe" -ErrorAction SilentlyContinue
+    $wezterm = Find-WezTerm
     if ($wezterm) {
-        $wtArgs = @("start", "--", "powershell.exe") + $forwardArgs
-        Start-Process -FilePath $wezterm.Source -ArgumentList $wtArgs
+        Start-Process -FilePath $wezterm -ArgumentList "start -- `"$psExe`" $psArgs"
         exit 0
     }
 
     $wt = Get-Command "wt.exe" -ErrorAction SilentlyContinue
     if ($wt) {
-        $wtArgs = @("--title", "MovieBox Desktop", "--maximized", "powershell.exe") + $forwardArgs
-        Start-Process -FilePath $wt.Source -ArgumentList $wtArgs
+        Start-Process -FilePath $wt.Source -ArgumentList "--title `"MovieBox Desktop`" --maximized `"$psExe`" $psArgs"
         exit 0
     }
+
+    # Windows 10 fallback when neither WezTerm nor Windows Terminal is installed:
+    # always open a visible console window so the TUI has an interactive TTY.
+    Start-Process -FilePath $psExe -ArgumentList $psArgs
+    exit 0
+}
+
+# Ensure UTF-8 console rendering for TUI borders/icons on Windows 10 & 11
+try {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [Console]::OutputEncoding = $utf8NoBom
+    [Console]::InputEncoding = $utf8NoBom
+} catch {
+    # Ignore if host does not expose Console encodings
 }
 
 # Ensure Windows config/data/cache directories exist
@@ -147,4 +181,10 @@ try {
 }
 
 & $binPath
-exit $LASTEXITCODE
+$rc = $LASTEXITCODE
+if ($rc -ne 0) {
+    Write-Host ""
+    Write-Host "MovieBox Desktop exited with code $rc." -ForegroundColor Red
+    Read-Host "Press Enter to close"
+}
+exit $rc

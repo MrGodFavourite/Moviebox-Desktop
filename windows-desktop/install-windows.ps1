@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-    One-command installer for MovieBox Desktop on Windows 11 (no Admin required).
+    One-command installer for MovieBox Desktop on Windows 10 & 11 (no Admin required).
+    Automatically installs WezTerm (for crisp Kitty Graphics posters) and mpv via winget when missing.
 .EXAMPLE
     irm https://raw.githubusercontent.com/MrGodFavourite/Moviebox-Desktop/main/windows-desktop/install-windows.ps1 | iex
 #>
@@ -8,7 +9,7 @@
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "MovieBox-Desktop"),
     [switch]$NoDesktopShortcut,
-    [switch]$SkipMpvCheck
+    [switch]$SkipDeps
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +19,7 @@ $Repo = "MrGodFavourite/Moviebox-Desktop"
 $ZipUrl = "https://github.com/$Repo/releases/latest/download/moviebox-desktop-windows-x64.zip"
 
 Write-Host ""
-Write-Host "=== MovieBox Desktop — Windows 11 Installer ===" -ForegroundColor Magenta
+Write-Host "=== MovieBox Desktop — Windows 10 / 11 Installer ===" -ForegroundColor Magenta
 Write-Host "Install location: $InstallDir" -ForegroundColor Gray
 
 $scriptDir = $PSScriptRoot
@@ -45,13 +46,12 @@ try {
         New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
         $zipPath = Join-Path $tempDir "moviebox-desktop-windows-x64.zip"
 
-        Write-Host "Downloading latest Windows 11 release from GitHub..." -ForegroundColor Cyan
+        Write-Host "Downloading latest Windows release from GitHub..." -ForegroundColor Cyan
         Invoke-WebRequest -Uri $ZipUrl -OutFile $zipPath -UseBasicParsing
 
         $extractDir = Join-Path $tempDir "extracted"
         Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
-        # Handle either flat archive or single top-level folder
         $foundExe = Get-ChildItem -Path $extractDir -Filter "moviebox-tui.exe" -Recurse | Select-Object -First 1
         if (-not $foundExe) {
             throw "Downloaded archive does not contain moviebox-tui.exe."
@@ -142,19 +142,45 @@ try {
         }
     }
 
-    # Check for mpv or VLC
-    if (-not $SkipMpvCheck) {
-        $hasMpv = (Get-Command "mpv.exe" -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files\mpv\mpv.exe")
-        $hasVlc = (Get-Command "vlc.exe" -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files\VideoLAN\VLC\vlc.exe")
-        if (-not $hasMpv -and -not $hasVlc) {
-            Write-Host ""
-            Write-Host "No video player (mpv or VLC) detected yet." -ForegroundColor Yellow
-            $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
+    # Auto-install WezTerm (Kitty Graphics posters) and mpv via winget when missing
+    if (-not $SkipDeps) {
+        $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
+
+        $hasWezTerm = (Get-Command "wezterm.exe" -ErrorAction SilentlyContinue) `
+            -or (Test-Path "C:\Program Files\WezTerm\wezterm.exe") `
+            -or (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\WezTerm\wezterm.exe"))
+
+        $hasMpv = (Get-Command "mpv.exe" -ErrorAction SilentlyContinue) `
+            -or (Test-Path "C:\Program Files\mpv\mpv.exe") `
+            -or (Test-Path (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\mpv.exe"))
+        $hasVlc = (Get-Command "vlc.exe" -ErrorAction SilentlyContinue) `
+            -or (Test-Path "C:\Program Files\VideoLAN\VLC\vlc.exe")
+
+        if (-not $hasWezTerm) {
             if ($winget) {
-                Write-Host "Install mpv (recommended) with:" -ForegroundColor Cyan
-                Write-Host "  winget install --id shinchiro.mpv -e" -ForegroundColor White
+                Write-Host ""
+                Write-Host "Installing WezTerm via winget (for crisp Kitty Graphics posters)..." -ForegroundColor Cyan
+                try {
+                    & $winget.Source install --id wez.wezterm -e --accept-source-agreements --accept-package-agreements
+                } catch {
+                    Write-Host "Could not auto-install WezTerm. You can install it later with: winget install wez.wezterm" -ForegroundColor Yellow
+                }
             } else {
-                Write-Host "Install mpv from https://mpv.io/installation/ or VLC from https://www.videolan.org/" -ForegroundColor Cyan
+                Write-Host "Optional: install WezTerm (https://wezfurlong.org/wezterm/) for crisp Kitty Graphics posters." -ForegroundColor Yellow
+            }
+        }
+
+        if (-not $hasMpv -and -not $hasVlc) {
+            if ($winget) {
+                Write-Host ""
+                Write-Host "Installing mpv video player via winget..." -ForegroundColor Cyan
+                try {
+                    & $winget.Source install --id shinchiro.mpv -e --accept-source-agreements --accept-package-agreements
+                } catch {
+                    Write-Host "Could not auto-install mpv. You can install it later with: winget install shinchiro.mpv" -ForegroundColor Yellow
+                }
+            } else {
+                Write-Host "Install mpv from https://mpv.io/installation/ or VLC from https://www.videolan.org/" -ForegroundColor Yellow
             }
         }
     }

@@ -1,4 +1,4 @@
-; Inno Setup 6 script for MovieBox Desktop (Windows 11 x64)
+; Inno Setup 6 script for MovieBox Desktop (Windows 10 & 11 x64)
 ; Compiled in GitHub Actions via ISCC.exe /DMyAppVersion=<version>
 
 #ifndef MyAppVersion
@@ -39,6 +39,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional shortcuts:"
 Name: "addtopath"; Description: "Add MovieBox Desktop to your user &PATH (run 'moviebox-desktop' in any terminal)"; GroupDescription: "System integration:"
+Name: "installwezterm"; Description: "Install &WezTerm via winget (recommended for crisp Kitty Graphics posters)"; GroupDescription: "Recommended dependencies:"
+Name: "installmpv"; Description: "Install &mpv video player via winget (if not already installed)"; GroupDescription: "Recommended dependencies:"
 
 [Files]
 Source: "bin\moviebox-tui.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
@@ -57,6 +59,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{sys}\WindowsPowerShell\v1.0\powe
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
+Filename: "winget.exe"; Parameters: "install --id wez.wezterm -e --accept-source-agreements --accept-package-agreements"; StatusMsg: "Installing WezTerm for crisp terminal posters..."; Tasks: installwezterm; Check: ShouldInstallWezTerm; Flags: waituntilterminated
+Filename: "winget.exe"; Parameters: "install --id shinchiro.mpv -e --accept-source-agreements --accept-package-agreements"; StatusMsg: "Installing mpv video player..."; Tasks: installmpv; Check: ShouldInstallMpv; Flags: waituntilterminated
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\moviebox-desktop.ps1"""; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -70,4 +74,32 @@ begin
     exit;
   end;
   Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+end;
+
+function HasWinget(): boolean;
+begin
+  Result := FileExists(ExpandConstant('{localappdata}\Microsoft\WindowsApps\winget.exe'));
+end;
+
+function ShouldInstallWezTerm(): boolean;
+begin
+  if not HasWinget() then
+  begin
+    Result := False;
+    exit;
+  end;
+  Result := (not FileExists('C:\Program Files\WezTerm\wezterm.exe'))
+    and (not FileExists(ExpandConstant('{localappdata}\Programs\WezTerm\wezterm.exe')));
+end;
+
+function ShouldInstallMpv(): boolean;
+begin
+  if not HasWinget() then
+  begin
+    Result := False;
+    exit;
+  end;
+  Result := (not FileExists('C:\Program Files\mpv\mpv.exe'))
+    and (not FileExists(ExpandConstant('{localappdata}\Microsoft\WinGet\Links\mpv.exe')))
+    and (not FileExists('C:\Program Files\VideoLAN\VLC\vlc.exe'));
 end;
