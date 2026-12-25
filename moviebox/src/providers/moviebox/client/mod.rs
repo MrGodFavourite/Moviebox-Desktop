@@ -36,10 +36,18 @@ pub const CLASSIC_HOST_POOL: &[&str] = &[
 
 pub const EXTENDED_EXTRA_HOST: &str = "https://apig.inmoviebox.com";
 
+pub const TV_HOST_POOL: &[&str] = &[
+    "https://tv.aoneroom.com",
+    "https://api6.aoneroom.com",
+    "https://api4sg.aoneroom.com",
+    "https://api.inmoviebox.com",
+];
+const TV_RETRY_STATUS_CODES: &[u16] = &[403, 404, 406, 407, 429, 500, 502, 503, 504];
+
 const HOST_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const RETRY_STATUS_CODES: &[u16] = &[406, 407, 429, 500, 502, 503, 504];
 const REGION_BLOCK_MESSAGE: &str = "Service not available in current region";
-const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 const ESCALATION_STATE_TTL: Duration = Duration::from_secs(5 * 60);
 const ESCALATION_MAX_HOSTS: usize = 3;
 const RESPONSE_BODY_CAP_BYTES: usize = 16 * 1024 * 1024;
@@ -78,7 +86,10 @@ pub struct MovieBoxClient {
     client: reqwest::Client,
     session: Arc<RwLock<Option<MovieBoxSession>>>,
     init_lock: Arc<tokio::sync::Mutex<()>>,
+    tv_session: Arc<RwLock<Option<MovieBoxSession>>>,
+    tv_init_lock: Arc<tokio::sync::Mutex<()>>,
     active_base_idx: Arc<AtomicUsize>,
+    active_tv_base_idx: Arc<AtomicUsize>,
     user_agent: String,
     client_info: Arc<RwLock<String>>,
     spoofed_ip: String,
@@ -150,7 +161,7 @@ impl MovieBoxClient {
             crate::net::http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(12))
-                .connect_timeout(Duration::from_secs(5))
+                .connect_timeout(Duration::from_secs(3))
                 .tcp_keepalive(Duration::from_secs(30))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(4)
@@ -178,7 +189,10 @@ impl MovieBoxClient {
             client,
             session: Arc::new(RwLock::new(None)),
             init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            tv_session: Arc::new(RwLock::new(None)),
+            tv_init_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_base_idx: Arc::new(AtomicUsize::new(0)),
+            active_tv_base_idx: Arc::new(AtomicUsize::new(0)),
             user_agent,
             client_info: Arc::new(RwLock::new(client_info)),
             spoofed_ip,
@@ -618,6 +632,9 @@ impl MovieBoxClient {
         let mut write_guard = self.session.write().unwrap_or_else(|e| e.into_inner());
         *write_guard = None;
         drop(write_guard);
+        let mut tv_guard = self.tv_session.write().unwrap_or_else(|e| e.into_inner());
+        *tv_guard = None;
+        drop(tv_guard);
         self.clear_play_info_cache();
         self.reset_escalation();
         if self.custom_hosts.is_none() {
@@ -639,6 +656,147 @@ impl MovieBoxClient {
                 clear_persisted_session();
             }
         }
+    }
+
+    async fn ensure_tv_session(&self) -> Result<String, ScraperError> {
+        if let Some(session) = self
+            .tv_session
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if session.is_valid() {
+                return Ok(session.token.clone());
+            }
+        }
+
+        let _guard = self.tv_init_lock.lock().await;
+
+        if let Some(session) = self
+            .tv_session
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if session.is_valid() {
+                return Ok(session.token.clone());
+            }
+        }
+
+        let session = self.fetch_fresh_tv_session().await?;
+        let token = session.token.clone();
+        let mut write_guard = self.tv_session.write().unwrap_or_else(|e| e.into_inner());
+        *write_guard = Some(session);
+        Ok(token)
+    }
+
+    async fn fetch_fresh_tv_session(&self) -> Result<MovieBoxSession, ScraperError> {
+        let path = "/wefeed-tv-bff/user/visitor-login";
+        let deadline = Instant::now() + self.request_deadline;
+        let overrides = self.baseline_overrides(path);
+        let val = self
+            .request_tv_hosts("POST", path, Some("{}"), None, &overrides, deadline)
+            .await?;
+
+        let token = val
+            .get("token")
+            .or_else(|| val.get("data").and_then(|d| d.get("token")))
+            .and_then(|t| t.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .ok_or(ScraperError::MissingToken)?;
+
+        let explicit_uid = val
+            .get("uid")
+            .or_else(|| val.get("userId"))
+            .or_else(|| val.get("data").and_then(|d| d.get("uid").or_else(|| d.get("userId"))))
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            });
+
+        Ok(MovieBoxSession::from_token_and_payload(
+            token.to_string(),
+            explicit_uid,
+        ))
+    }
+
+    async fn request_tv_hosts(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&str>,
+        auth_token: Option<&str>,
+        overrides: &RequestHeaderOverrides,
+        deadline: Instant,
+    ) -> Result<Value, ScraperError> {
+        let pool: Vec<String> = if let Some(ref custom) = self.custom_hosts {
+            custom.as_ref().clone()
+        } else {
+            TV_HOST_POOL.iter().map(|s| (*s).to_string()).collect()
+        };
+        let pool_len = pool.len().max(1);
+        let start = self.active_tv_base_idx.load(Ordering::Relaxed) % pool_len;
+
+        for offset in 0..pool.len() {
+            let idx = (start + offset) % pool_len;
+            let base = &pool[idx];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ScraperError::HostsExhausted);
+            }
+            let url = format!("{base}{path_and_query}");
+            match self
+                .send_single_host(method, &url, body, auth_token, overrides, remaining)
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_redirection() || TV_RETRY_STATUS_CODES.contains(&status) {
+                        self.active_tv_base_idx
+                            .store((idx + 1) % pool_len, Ordering::Relaxed);
+                        continue;
+                    }
+                    self.active_tv_base_idx.store(idx, Ordering::Relaxed);
+                    match self.parse_response(resp).await {
+                        Ok(val) => return Ok(val),
+                        Err(e @ ScraperError::ApiStatus(401)) => return Err(e),
+                        Err(error) => {
+                            log::warn!("moviebox tv host {idx} failed: {error}");
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::warn!("moviebox tv host {idx} network error: {error}");
+                    self.active_tv_base_idx
+                        .store((idx + 1) % pool_len, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
+        Err(ScraperError::HostsExhausted)
+    }
+
+    pub async fn get_tv(&self, path_and_query: &str) -> Result<Value, ScraperError> {
+        let deadline = Instant::now() + self.request_deadline;
+        let overrides = self.baseline_overrides(path_and_query);
+        for attempt in 0..2 {
+            let token = self.ensure_tv_session().await?;
+            match self
+                .request_tv_hosts("GET", path_and_query, None, Some(&token), &overrides, deadline)
+                .await
+            {
+                Ok(val) => return Ok(val),
+                Err(ScraperError::ApiStatus(401)) if attempt == 0 => {
+                    let mut guard = self.tv_session.write().unwrap_or_else(|e| e.into_inner());
+                    *guard = None;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(ScraperError::HostsExhausted)
     }
 
     pub fn has_session(&self) -> bool {
@@ -1055,7 +1213,6 @@ impl MovieBoxClient {
         let pool_len = self.host_pool().len().max(1);
         let mut backoff_ms: u64 = 50;
         let mut region_fallback_used = false;
-        let mut saw_403 = false;
 
         for (i, (idx, base)) in host_order.into_iter().enumerate() {
             let now = Instant::now();
@@ -1156,19 +1313,6 @@ impl MovieBoxClient {
                                 .store((idx + 1) % pool_len, Ordering::Relaxed);
                             continue;
                         }
-                        saw_403 = true;
-                        let lower_body = resp_body.to_ascii_lowercase();
-                        let looks_like_waf_or_isp_block = auth_token.is_none()
-                            || lower_body.contains("<html")
-                            || lower_body.contains("<!doctype")
-                            || lower_body.contains("cloudfront")
-                            || lower_body.contains("access denied");
-                        if looks_like_waf_or_isp_block && i + 1 < pool_len {
-                            self.mark_host_unhealthy(&base);
-                            self.active_base_idx
-                                .store((idx + 1) % pool_len, Ordering::Relaxed);
-                            continue;
-                        }
                         return Err(ScraperError::ApiStatus(403));
                     }
 
@@ -1230,9 +1374,6 @@ impl MovieBoxClient {
             }
         }
 
-        if saw_403 {
-            return Err(ScraperError::ApiStatus(403));
-        }
         log::error!("moviebox: all hosts exhausted for [redacted]");
         Err(ScraperError::HostsExhausted)
     }

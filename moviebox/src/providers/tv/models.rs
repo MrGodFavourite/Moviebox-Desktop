@@ -20,16 +20,6 @@ pub struct Channel {
 }
 
 impl Channel {
-    pub fn primary_group(&self) -> &str {
-        if !self.group.trim().is_empty() {
-            self.group.trim()
-        } else if let Some(first) = self.groups.first() {
-            first.trim()
-        } else {
-            "Uncategorized"
-        }
-    }
-
     pub fn is_hd(&self) -> bool {
         let lower_name = self.name.to_ascii_lowercase();
         let lower_url = self.stream_url.to_ascii_lowercase();

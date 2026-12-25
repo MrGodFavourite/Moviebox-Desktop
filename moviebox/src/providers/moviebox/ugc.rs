@@ -56,7 +56,7 @@ pub async fn fill_missing_links(
         .get("belongToCollection")
         .and_then(|c| json_non_empty_string(c, "collectionId"))
     {
-        match fill_from_collection(client, &collection_id, rows, &missing_indices).await {
+        match fill_from_collection(client, subject_id, &collection_id, rows, &missing_indices).await {
             Ok(filled) => filled,
             Err(error) => {
                 log::warn!("moviebox ugc {subject_id}: collection {collection_id} failed: {error}");
@@ -120,13 +120,66 @@ async fn fill_from_single_upload(
     Ok(filled)
 }
 
+async fn season_cumulative_offset(
+    client: &MovieBoxClient,
+    subject_id: &str,
+    target_season: u64,
+    cache: &mut Option<Vec<(u64, u64)>>,
+) -> u64 {
+    if target_season <= 1 {
+        return 0;
+    }
+    if cache.is_none() {
+        let path = format!(
+            "/wefeed-mobile-bff/subject-api/season-info/v2?subjectId={}",
+            crate::providers::moviebox::enc_id(subject_id)
+        );
+        let mut parsed = Vec::new();
+        if let Ok(payload) = client.get(&path).await {
+            let data = payload.get("data").unwrap_or(&payload);
+            let seasons = data
+                .get("seasons")
+                .or_else(|| data.get("seasonList"))
+                .or_else(|| data.get("list"))
+                .and_then(Value::as_array);
+            if let Some(arr) = seasons {
+                for s in arr {
+                    let s_num = json_u64(s, "se")
+                        .or_else(|| json_u64(s, "seasonNumber"))
+                        .or_else(|| json_u64(s, "season"))
+                        .unwrap_or(0);
+                    let max_ep = json_u64(s, "maxEp")
+                        .or_else(|| json_u64(s, "max_ep"))
+                        .or_else(|| json_u64(s, "allEp"))
+                        .unwrap_or(0);
+                    if s_num > 0 && max_ep > 0 {
+                        parsed.push((s_num, max_ep));
+                    }
+                }
+            }
+        }
+        *cache = Some(parsed);
+    }
+    cache
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .filter(|(s_num, _)| *s_num >= 1 && *s_num < target_season)
+                .map(|(_, max_ep)| *max_ep)
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 async fn fill_from_collection(
     client: &MovieBoxClient,
+    subject_id: &str,
     collection_id: &str,
     rows: &mut [Value],
     missing_indices: &[usize],
 ) -> Result<HashSet<usize>, ScraperError> {
     let mut pages: HashMap<usize, Vec<Value>> = HashMap::new();
+    let mut season_counts: Option<Vec<(u64, u64)>> = None;
     let first_page = fetch_collection_page(client, collection_id, 1).await?;
     let first_items = first_page
         .get("items")
@@ -145,9 +198,17 @@ async fn fill_from_collection(
         let se = json_u64(&rows[idx], "se").unwrap_or(0);
         let ep = json_u64(&rows[idx], "ep").unwrap_or(0);
         let target_key = episode_key(se, ep);
-        if let Some(episode) =
-            find_episode(client, collection_id, target_key, page_count, &mut pages).await?
-        {
+        let mut found =
+            find_episode(client, collection_id, target_key, page_count, &mut pages).await?;
+        if found.is_none() && se > 1 && ep > 0 {
+            let offset = season_cumulative_offset(client, subject_id, se, &mut season_counts).await;
+            if offset > 0 {
+                let flat_key = episode_key(1, offset.saturating_add(ep));
+                found =
+                    find_episode(client, collection_id, flat_key, page_count, &mut pages).await?;
+            }
+        }
+        if let Some(episode) = found {
             if fill_from(&mut rows[idx], &episode) {
                 filled.insert(idx);
             }

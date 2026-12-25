@@ -111,6 +111,8 @@ class DialogManager:
         on_toggle_topbar: Callable[[], None],
         on_toggle_fullscreen: Callable[[], None],
         on_exit_app: Callable[[], None],
+        config_dir: Path | None = None,
+        standalone: bool = False,
     ) -> None:
         self.window = window
         self.prefs = prefs
@@ -128,7 +130,131 @@ class DialogManager:
         self.on_toggle_topbar = on_toggle_topbar
         self.on_toggle_fullscreen = on_toggle_fullscreen
         self.on_exit_app = on_exit_app
+        self.config_dir = config_dir or prefs.config_dir
+        self.standalone = standalone
         self._menu_dlg: Gtk.Dialog | None = None
+
+    def show_addons_web_dialog(self) -> None:
+        """Start on-demand local web server to paste Stremio/AIOStreams manifest URLs (ports AddonWebServer.kt)."""
+        from .addons_web import AddonWebServer
+
+        status_lbl = Gtk.Label(label="Waiting for addon URL from browser or phone...")
+        status_lbl.set_xalign(0.0)
+        status_lbl.set_line_wrap(True)
+
+        def on_status(msg: str) -> None:
+            GLib.idle_add(status_lbl.set_text, msg)
+
+        on_add = None if self.standalone else (lambda url: GLib.idle_add(self.send, f"/config add {url}\r"))
+        srv = AddonWebServer(self.config_dir, on_add_url=on_add, on_status=on_status)
+        url = srv.start()
+        if not url:
+            self.show_toast("Could not start local Addons Web Server.")
+            return
+
+        dlg = Gtk.Dialog(
+            title="Addons from Phone / Browser (Web UI)",
+            transient_for=self.window if not self.standalone else None,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.get_style_context().add_class("mb-dialog")
+        dlg.set_default_size(480, 230)
+
+        box = dlg.get_content_area()
+        box.set_spacing(10)
+        box.set_border_width(14)
+
+        intro = Gtk.Label(
+            label="Open this URL on your phone (same Wi-Fi) or desktop browser to paste Stremio/AIOStreams addon links:"
+        )
+        intro.set_xalign(0.0)
+        intro.set_line_wrap(True)
+        box.pack_start(intro, False, False, 0)
+
+        url_entry = Gtk.Entry()
+        url_entry.set_text(url)
+        url_entry.set_editable(False)
+        box.pack_start(url_entry, False, False, 0)
+
+        box.pack_start(status_lbl, False, False, 0)
+
+        btn_open = dlg.add_button("Open in Browser", Gtk.ResponseType.APPLY)
+        dlg.add_button("Stop Server & Close", Gtk.ResponseType.CLOSE)
+        dlg.show_all()
+
+        try:
+            while True:
+                resp = dlg.run()
+                if resp == Gtk.ResponseType.APPLY:
+                    subprocess.Popen(
+                        ["xdg-open", url],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    continue
+                break
+        finally:
+            srv.stop()
+            dlg.destroy()
+
+    def show_terminal_backend_dialog(self) -> None:
+        """Choose between Kitty (ultra-lightweight native graphics) and legacy GTK3/VTE."""
+        dlg = Gtk.Dialog(
+            title="Terminal / Renderer Backend",
+            transient_for=self.window if not self.standalone else None,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.get_style_context().add_class("mb-dialog")
+        dlg.set_default_size(480, 290)
+
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(14)
+
+        hint = Gtk.Label(
+            label="Kitty mode renders native posters directly in the terminal with 0 MB Python/GTK/Cairo overhead."
+        )
+        hint.set_xalign(0.0)
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("mb-muted")
+        box.pack_start(hint, False, False, 0)
+
+        cur = str(self.prefs.get("terminal_backend") or "auto").lower()
+        choices = [
+            ("auto", "Auto (recommended — Kitty / Ghostty / WezTerm, else GTK3)"),
+            ("kitty", "Kitty (native Kitty Graphics Protocol posters, lightest)"),
+            ("ghostty", "Ghostty (native Kitty Graphics Protocol posters)"),
+            ("wezterm", "WezTerm (native Kitty Graphics Protocol posters)"),
+            ("gtk", "Legacy GTK3 + VTE + Cairo poster overlay"),
+        ]
+        radios: dict[str, Gtk.RadioButton] = {}
+        first_rb: Gtk.RadioButton | None = None
+        for key, label in choices:
+            rb = Gtk.RadioButton.new_with_label_from_widget(first_rb, label)
+            if first_rb is None:
+                first_rb = rb
+            rb.set_active(key == cur)
+            radios[key] = rb
+            box.pack_start(rb, False, False, 0)
+
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Save", Gtk.ResponseType.OK)
+        dlg.show_all()
+
+        resp = dlg.run()
+        chosen = cur
+        if resp == Gtk.ResponseType.OK:
+            for key, rb in radios.items():
+                if rb.get_active():
+                    chosen = key
+                    break
+        dlg.destroy()
+
+        if resp == Gtk.ResponseType.OK and chosen != cur:
+            self.prefs.set("terminal_backend", chosen)
+            self.show_toast(f"Backend set to '{chosen}'. Reopen MovieBox Desktop to apply.")
 
     def show_doh_dialog(self) -> None:
         """Configure DNS-over-HTTPS provider and benchmark latency (ports AppDohDns.kt)."""
@@ -477,20 +603,26 @@ class DialogManager:
 
         add_section("GO TO")
         add_action("Search  (/)", lambda: self.send("/"))
-        add_action("Browse  (/browse)", lambda: self.send("/browse\r"))
-        add_action("Watch History  (/history)", lambda: self.send("/history\r"))
-        add_action("Favorites  (/favorites)", lambda: self.send("/favorites\r"))
-        add_action("Addons / TV Sources  (/config)", lambda: self.send("/config\r"))
+        if not self.standalone:
+            add_action("Browse  (/browse)", lambda: self.send("/browse\r"))
+            add_action("Watch History  (/history)", lambda: self.send("/history\r"))
+            add_action("Favorites  (/favorites)", lambda: self.send("/favorites\r"))
+        if not self.standalone:
+            add_action("Addons / TV Sources  (/config)", lambda: self.send("/config\r"))
+        add_action("Addons from Phone / Browser (Web UI)", self.show_addons_web_dialog)
         add_action("Live TV — Native GUI  (Ctrl+T)", self.on_open_livetv)
-        add_action("Live TV — TUI / M3U  (/list)", lambda: self.send("/list\r"))
-        add_action("Live TV Sources  (/list sources)", lambda: self.send("/list sources\r"))
-        add_action("Refresh Channels  (/list refresh)", lambda: self.send("/list refresh\r"))
+        if not self.standalone:
+            add_action("Live TV — TUI / M3U  (/list)", lambda: self.send("/list\r"))
+            add_action("Live TV Sources  (/list sources)", lambda: self.send("/list sources\r"))
+            add_action("Refresh Channels  (/list refresh)", lambda: self.send("/list refresh\r"))
 
         add_section("APP & SYSTEM")
-        add_action("Settings  (/settings)", lambda: self.send("/settings\r"))
-        add_action("Help  (/help)", lambda: self.send("/help\r"))
-        add_action("Type Text / Command", self.show_type_dialog)
+        if not self.standalone:
+            add_action("Settings  (/settings)", lambda: self.send("/settings\r"))
+            add_action("Help  (/help)", lambda: self.send("/help\r"))
+            add_action("Type Text / Command", self.show_type_dialog)
         add_action("Default Video Player  (Ctrl+P)", self.on_pick_player)
+        add_action("Terminal Backend (Kitty / Auto / GTK)", self.show_terminal_backend_dialog)
         add_action("DNS-over-HTTPS (DoH) Settings", self.show_doh_dialog)
         add_action("Download Folder / USB Drive", self.pick_download_folder)
         add_action("Text Bigger  (Ctrl++)", lambda: self.on_adjust_text_size(1))

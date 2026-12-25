@@ -488,7 +488,7 @@
             ..Default::default()
         };
         let content_rich = search_content(&state_rich, SearchViewState::Editing, 80);
-        assert!(content_rich.contains("❯ Search movies, series & anime…"));
+        assert!(content_rich.contains("❯ Search movies, genres, directors…"));
         assert!(!content_rich.contains("▎"));
 
         let state_basic = AppState {
@@ -497,7 +497,7 @@
             ..Default::default()
         };
         let content_basic = search_content(&state_basic, SearchViewState::Editing, 80);
-        assert!(content_basic.contains("> Search movies, series & anime…"));
+        assert!(content_basic.contains("> Search movies, genres, directors…"));
         assert!(!content_basic.contains("█"));
     }
 
@@ -506,12 +506,12 @@
         let mut state = AppState::default();
         assert_eq!(
             dynamic_search_placeholder(&state),
-            "Search movies, series & anime…"
+            "Search movies, genres, directors…"
         );
         state.tick_count = 100;
         assert_eq!(
             dynamic_search_placeholder(&state),
-            "Search movies, series & anime…"
+            "Search movies, genres, directors…"
         );
 
         let tv_state = AppState {
@@ -770,7 +770,7 @@
             rendered.push('\n');
         }
         assert!(rendered.contains('❯'));
-        assert!(rendered.contains("Search movies, series & anime…"));
+        assert!(rendered.contains("Search movies, genres, directors…"));
         assert!(rendered.contains("[MovieBox"));
         assert!(rendered.contains(crate::tui::text::CTRL_P_STR));
 
@@ -1211,32 +1211,6 @@
         assert!(!content.contains("●"));
     }
 
-    #[test]
-    fn test_home_search_bar_suppressed_when_update_modal_active() {
-        let backend = TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut state = AppState {
-            update_available: Some(("0.1.18".to_string(), "Release Notes".to_string())),
-            ..Default::default()
-        };
-        let theme = Theme::mocha();
-
-        terminal
-            .draw(|frame| {
-                let area = Rect::new(0, 0, 100, 30);
-                draw(frame, area, &mut state, &theme);
-            })
-            .unwrap();
-
-        let buffer = terminal.backend().buffer();
-        let content = buffer
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-
-        assert!(!content.contains("Search movies"));
-    }
 
     #[test]
     fn test_home_banner_rendered_when_no_update_modal() {

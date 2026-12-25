@@ -5,18 +5,13 @@ pub fn landing_split(
     favorites_visible: bool,
 ) -> (HomeLayoutTier, LandingRows) {
     let tier = HomeLayoutTier::for_width(area.width);
-    let compact_logo = tier.is_compact() || (tv_mode && area.width < 80);
-    let effective_basic = basic_terminal || compact_logo;
-    let logo_height = if effective_basic { 2 } else { 6 };
-    let logo_width = if effective_basic {
-        if tv_mode { 33 } else { 31 }
-    } else if tv_mode {
-        75
-    } else {
-        73
-    };
-    let top_pad = if area.height < 24 { 1 } else { 2 };
-    let header_gap = if area.height < 24 { 1 } else { 2 };
+    let _ = basic_terminal;
+    // Suggestion 4: Refined Minimal OLED TUI — compact 1-line header + 1-line cyan divider
+    let logo_height = 1;
+    let logo_width = area.width.saturating_sub(4).max(24);
+    let top_pad = 1;
+    let header_gap = 1;
+    let _ = tv_mode;
     let favorites_gap = if favorites_visible { 1 } else { 0 };
     let rects = Layout::default()
         .direction(Direction::Vertical)
@@ -842,7 +837,7 @@ pub(crate) fn dynamic_search_placeholder(state: &AppState) -> &'static str {
     } else if state.active_provider == crate::providers::models::ProviderKind::Addons {
         "Search via addons…"
     } else {
-        "Search movies, series & anime…"
+        "Search movies, genres, directors…"
     }
 }
 

@@ -10,6 +10,76 @@ pub enum Screen {
     Details,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamBadgeFilter {
+    #[default]
+    All,
+    Uhd4K,
+    Fhd1080,
+    Cached,
+    HdrDv,
+    DualHindi,
+}
+
+impl StreamBadgeFilter {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::Uhd4K,
+        Self::Fhd1080,
+        Self::Cached,
+        Self::HdrDv,
+        Self::DualHindi,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Uhd4K => "4K",
+            Self::Fhd1080 => "1080p",
+            Self::Cached => "Cached",
+            Self::HdrDv => "HDR/DV",
+            Self::DualHindi => "Hindi/Dual",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn matches(self, release: &Release) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        let badges = crate::tui::widgets::extract_nuvio_badges(release);
+        match self {
+            Self::All => true,
+            Self::Uhd4K => matches!(badges.resolution, 2160 | 4320),
+            Self::Fhd1080 => badges.resolution == 1080,
+            Self::Cached => badges.cached,
+            Self::HdrDv => badges.hdr.is_some(),
+            Self::DualHindi => {
+                let lang = badges
+                    .language
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let fname = release.filename.to_ascii_lowercase();
+                lang.contains("hindi")
+                    || lang.contains("dual")
+                    || lang.contains("multi")
+                    || fname.contains("hindi")
+                    || fname.contains("dual")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DetailsPane {
     #[default]
@@ -167,6 +237,7 @@ pub struct NativePosterSlot {
     pub y: u16,
     pub w: u16,
     pub h: u16,
+    pub kind: u8,
 }
 
 pub struct AppState {
@@ -174,6 +245,7 @@ pub struct AppState {
     pub provider_generation: u64,
     pub active_screen: Screen,
     pub dirty: bool,
+    pub native_dirty: bool,
     pub input_mode: InputMode,
     pub search_query: crate::tui::text::TextInputBuffer,
     pub last_suggest_query: String,
@@ -201,6 +273,7 @@ pub struct AppState {
     pub selected_resources: Vec<Release>,
     pub addon_stream_statuses: Vec<crate::providers::addons::AddonStreamStatus>,
     pub addon_stream_filter: Option<String>,
+    pub stream_badge_filter: StreamBadgeFilter,
     pub stream_pool: std::collections::HashMap<String, SubjectStreamPool>,
     pub fetch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub is_waiting_for_download_stream: bool,
@@ -287,15 +360,8 @@ pub struct AppState {
     pub status_message: String,
     pub status_timer: usize,
     pub notifications: std::collections::VecDeque<crate::tui::overlay::Notification>,
-    pub update_available: Option<(String, String)>,
     pub auto_update: bool,
     pub last_update_check: u64,
-    pub manual_update_check: bool,
-    pub is_checking_updates: bool,
-    pub is_updating: bool,
-    pub update_release: Option<crate::updater::Release>,
-    pub update_progress_msg: Option<String>,
-    pub update_target_exe: Option<std::path::PathBuf>,
     pub download_progress: Option<f64>,
     pub download_status: Option<String>,
     pub download_title: Option<String>,
@@ -325,6 +391,7 @@ pub struct AppState {
     pub moviebox_extended_compat: bool,
     pub fourkhdhub_enabled: bool,
     pub dramachi_enabled: bool,
+    pub mxplayer_enabled: bool,
     pub bdix_circleftp_enabled: bool,
     pub bdix_dhakaflix_enabled: bool,
     pub bdix_probed: bool,
@@ -367,6 +434,11 @@ pub struct AppState {
     pub native_posters_grid: (u16, u16),
     pub last_native_posters_payload: String,
     pub native_posters_seq: u64,
+    /// Native Android screens mirror this state (see `app/native_ui.rs`).
+    pub native_ui: bool,
+    pub native_ui_last: String,
+    pub native_ui_seq: u64,
+    pub native_home_requested: bool,
     /// D-pad / keyboard focus on the "Discover Categories" rows of the empty home screen.
     pub discover_focus: Option<usize>,
     /// D-pad focus on the top search bar or provider pill on the home screen.
@@ -382,6 +454,7 @@ impl Default for AppState {
             provider_generation: 0,
             active_screen: Screen::Home,
             dirty: true,
+            native_dirty: true,
             input_mode: InputMode::Normal,
             search_query: crate::tui::text::TextInputBuffer::new(),
             last_suggest_query: String::new(),
@@ -408,6 +481,7 @@ impl Default for AppState {
             selected_resources: vec![],
             addon_stream_statuses: vec![],
             addon_stream_filter: None,
+            stream_badge_filter: StreamBadgeFilter::All,
             stream_pool: std::collections::HashMap::new(),
             fetch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_waiting_for_download_stream: false,
@@ -491,15 +565,8 @@ impl Default for AppState {
             status_message: String::new(),
             status_timer: 0,
             notifications: std::collections::VecDeque::new(),
-            update_available: None,
             auto_update: true,
             last_update_check: 0,
-            manual_update_check: false,
-            is_checking_updates: false,
-            is_updating: false,
-            update_release: None,
-            update_progress_msg: None,
-            update_target_exe: None,
             download_progress: None,
             download_status: None,
             download_title: None,
@@ -526,6 +593,7 @@ impl Default for AppState {
             moviebox_extended_compat: false,
             fourkhdhub_enabled: true,
             dramachi_enabled: true,
+            mxplayer_enabled: true,
             bdix_circleftp_enabled: false,
             bdix_dhakaflix_enabled: false,
             bdix_probed: false,
@@ -566,6 +634,10 @@ impl Default for AppState {
             native_posters_grid: (0, 0),
             last_native_posters_payload: String::new(),
             native_posters_seq: 0,
+            native_ui: std::env::var("MOVIEBOX_NATIVE_UI").is_ok_and(|v| v == "1"),
+            native_ui_last: String::new(),
+            native_ui_seq: 0,
+            native_home_requested: false,
             discover_focus: None,
             home_top_focus: HomeTopFocus::None,
             home_deck_tab: HomeDeckTab::default(),
@@ -609,6 +681,7 @@ impl AppState {
         self.selected_resources.clear();
         self.addon_stream_statuses.clear();
         self.addon_stream_filter = None;
+        self.stream_badge_filter = StreamBadgeFilter::All;
         self.active_subject_id = None;
         self.available_seasons.clear();
         self.available_episode_numbers.clear();
@@ -676,6 +749,7 @@ impl AppState {
             ProviderKind::MovieBox => self.moviebox_enabled,
             ProviderKind::FourKHdHub => self.fourkhdhub_enabled,
             ProviderKind::Dramachi => self.dramachi_enabled,
+            ProviderKind::MxPlayer => self.mxplayer_enabled,
             ProviderKind::BdixCircleFtp => self.bdix_circleftp_enabled,
             ProviderKind::BdixDhakaFlix => self.bdix_dhakaflix_enabled,
             ProviderKind::Addons => self.addons_enabled,
@@ -687,6 +761,7 @@ impl AppState {
             ProviderKind::MovieBox => self.moviebox_enabled = enabled,
             ProviderKind::FourKHdHub => self.fourkhdhub_enabled = enabled,
             ProviderKind::Dramachi => self.dramachi_enabled = enabled,
+            ProviderKind::MxPlayer => self.mxplayer_enabled = enabled,
             ProviderKind::BdixCircleFtp => self.bdix_circleftp_enabled = enabled,
             ProviderKind::BdixDhakaFlix => self.bdix_dhakaflix_enabled = enabled,
             ProviderKind::Addons => self.addons_enabled = enabled,
@@ -952,8 +1027,6 @@ impl AppState {
             || self.subtitle_popup
             || self.is_download_subtitle_popup
             || self.show_overview_modal
-            || (self.update_available.is_some() && self.input_mode != InputMode::Editing)
-            || self.is_updating
             || (self.input_mode == InputMode::Editing && !self.search_suggestions.is_empty())
     }
 
@@ -1057,14 +1130,17 @@ impl AppState {
     }
 
     pub fn visible_resources(&self) -> Vec<&Release> {
-        match &self.addon_stream_filter {
-            Some(addon_name) => self
-                .selected_resources
-                .iter()
-                .filter(|r| crate::providers::addons::release_matches_addon(r, addon_name))
-                .collect(),
-            None => self.selected_resources.iter().collect(),
-        }
+        self.selected_resources
+            .iter()
+            .filter(|r| {
+                self.addon_stream_filter
+                    .as_deref()
+                    .is_none_or(|addon_name| {
+                        crate::providers::addons::release_matches_addon(r, addon_name)
+                    })
+                    && self.stream_badge_filter.matches(r)
+            })
+            .collect()
     }
 
     pub fn set_addon_filter(&mut self, filter: Option<String>) {
@@ -1072,6 +1148,22 @@ impl AppState {
         let visible_len = self.visible_resources().len();
         self.resource_list_state
             .select(if visible_len == 0 { None } else { Some(0) });
+    }
+
+    pub fn set_badge_filter(&mut self, filter: StreamBadgeFilter) {
+        self.stream_badge_filter = filter;
+        let visible_len = self.visible_resources().len();
+        self.resource_list_state
+            .select(if visible_len == 0 { None } else { Some(0) });
+    }
+
+    pub fn cycle_badge_filter(&mut self, forward: bool) {
+        let next = if forward {
+            self.stream_badge_filter.next()
+        } else {
+            self.stream_badge_filter.prev()
+        };
+        self.set_badge_filter(next);
     }
 
     pub fn cycle_addon_filter(&mut self, forward: bool) {
@@ -1217,14 +1309,6 @@ impl AppState {
         }
     }
 
-    pub fn loading_dots(&self) -> &'static str {
-        match (self.tick_count / 4) % 4 {
-            0 => "",
-            1 => ".",
-            2 => "..",
-            _ => "...",
-        }
-    }
     pub fn settings_next_category(&mut self) {
         self.settings_category = self.settings_category.next();
         self.settings_selected_row = 0;
@@ -1732,13 +1816,6 @@ mod tests {
         state.is_download_subtitle_popup = true;
         assert!(state.has_active_modal());
         state.is_download_subtitle_popup = false;
-
-        state.update_available = Some(("v2.0.0".to_string(), "Notes".to_string()));
-        assert!(state.has_active_modal());
-        state.input_mode = InputMode::Editing;
-        assert!(!state.has_active_modal());
-        state.input_mode = InputMode::Normal;
-        state.update_available = None;
 
         state.input_mode = InputMode::Editing;
         state.search_suggestions = vec!["suggestion".to_string()];

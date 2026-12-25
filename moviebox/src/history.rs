@@ -107,11 +107,6 @@ impl WatchHistoryItem {
         ("━".repeat(filled), "─".repeat(empty))
     }
 
-    pub fn progress_bar(&self, width: usize) -> String {
-        let (filled, empty) = self.progress_bar_parts(width);
-        format!("{filled}{empty}")
-    }
-
     pub fn formatted_progress(&self) -> String {
         let pos = crate::tui::text::format_duration(self.progress_seconds);
         if let Some(dur) = self.duration_seconds {

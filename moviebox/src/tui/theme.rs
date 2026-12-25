@@ -964,9 +964,6 @@ impl Theme {
         self.crust.fg.unwrap_or(self.base)
     }
 
-    pub fn mantle_color(&self) -> Color {
-        self.mantle.fg.unwrap_or(self.base)
-    }
 }
 
 fn cp(r: u8, g: u8, b: u8) -> Color {

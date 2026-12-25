@@ -1,3 +1,9 @@
+/// True when "IMAX" appears as its own word (so "Climax" does not match).
+pub fn has_imax_tag(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("imax"))
+}
+
 pub fn clean_moviebox_title(raw_title: &str) -> &str {
     let mut title = raw_title.trim();
     if title.is_empty() {

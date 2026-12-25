@@ -1,7 +1,6 @@
 use super::adapter::stream_item_to_release;
 use super::client::AddonClient;
 use super::models::InstalledAddon;
-use super::torrent::{is_gateway_stream_url, is_low_quality_source, stream_seeders};
 use crate::providers::models::Release;
 use futures::StreamExt;
 
@@ -169,51 +168,31 @@ pub async fn aggregate_streams_progressive(
         let client_clone = client.clone();
         let id_clone = stream_id.clone();
         let m_type = media_type.to_string();
-        // Nuvio scrapers are looked up by the bare IMDb id, not "tt…:season:episode".
-        let nuvio_addon = super::nuvio::is_nuvio_addon(addon).then(|| addon.clone());
-        let imdb_id = clean_id
-            .split(':')
-            .next()
-            .filter(|id| id.starts_with("tt"))
-            .unwrap_or("")
-            .to_string();
 
         tasks.push(async move {
-            let streams_res = if let Some(nuvio_addon) = nuvio_addon {
-                tokio::time::timeout(
-                    super::nuvio::SCRAPER_DEADLINE,
-                    super::nuvio::fetch_streams(&nuvio_addon, &imdb_id, &m_type, season, episode),
-                )
-                .await
-            } else {
-                // One quick retry covers a dropped connection or a rate-limit
-                // blip; the whole attempt still has to fit in the deadline.
-                tokio::time::timeout(ADDON_STREAM_DEADLINE, async {
-                    let first = client_clone
-                        .fetch_streams(&base_url, &m_type, &id_clone)
-                        .await;
-                    if first.is_ok() {
-                        return first;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                    client_clone
-                        .fetch_streams(&base_url, &m_type, &id_clone)
-                        .await
-                })
-                .await
-            };
+            // One quick retry covers a dropped connection or a rate-limit
+            // blip; the whole attempt still has to fit in the deadline.
+            let streams_res = tokio::time::timeout(ADDON_STREAM_DEADLINE, async {
+                let first = client_clone
+                    .fetch_streams(&base_url, &m_type, &id_clone)
+                    .await;
+                if first.is_ok() {
+                    return first;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                client_clone
+                    .fetch_streams(&base_url, &m_type, &id_clone)
+                    .await
+            })
+            .await;
             match streams_res {
                 Ok(Ok(items)) => {
-                    let mut releases: Vec<(Release, Option<u32>)> = Vec::new();
+                    let mut releases: Vec<Release> = Vec::new();
                     for item in &items {
                         if let Some(rel) =
                             stream_item_to_release(&addon_name, item, season, episode)
                         {
-                            let seeders = rel
-                                .direct_url()
-                                .filter(|u| is_gateway_stream_url(u))
-                                .and_then(|_| stream_seeders(item));
-                            releases.push((rel, seeders));
+                            releases.push(rel);
                         }
                     }
                     if !items.is_empty() && releases.is_empty() {
@@ -242,7 +221,8 @@ pub async fn aggregate_streams_progressive(
     let total = tasks.len();
     on_update(Vec::new(), total, statuses.clone());
     let mut pending: futures::stream::FuturesUnordered<_> = tasks.into_iter().collect();
-    let mut all_releases: Vec<(Release, Option<u32>)> = Vec::new();
+    // One slot per addon, so arrival order never changes the list order.
+    let mut per_addon: Vec<Vec<Release>> = vec![Vec::new(); total];
     let mut blocked_addons = Vec::new();
     let mut failed_addons: Vec<(String, String)> = Vec::new();
     let mut answered = 0usize;
@@ -250,7 +230,7 @@ pub async fn aggregate_streams_progressive(
     while let Some((idx, releases, blocked, failed)) = pending.next().await {
         answered += 1;
         let stream_count = releases.len();
-        all_releases.extend(releases);
+        per_addon[idx] = releases;
         if let Some(failed_entry) = failed {
             if let Some(status) = statuses.get_mut(idx) {
                 status.state = AddonStreamState::Failed(failed_entry.1.clone());
@@ -270,13 +250,13 @@ pub async fn aggregate_streams_progressive(
         }
         // Show what has arrived (and per-addon status updates) while slower addons keep working.
         if answered < total {
-            let ranked = rank_releases(all_releases.clone());
+            let ranked = merge_releases(per_addon.concat());
             sync_found_counts(&mut statuses, &ranked);
             on_update(ranked, total - answered, statuses.clone());
         }
     }
 
-    let releases = rank_releases(all_releases);
+    let releases = merge_releases(per_addon.concat());
     sync_found_counts(&mut statuses, &releases);
     StreamAggregation {
         releases,
@@ -302,106 +282,31 @@ fn sync_found_counts(statuses: &mut [AddonStreamStatus], ranked: &[Release]) {
     }
 }
 
-/// Merges duplicate links and orders the streams best first.
-fn rank_releases(all_releases: Vec<(Release, Option<u32>)>) -> Vec<Release> {
-    let mut deduplicated: Vec<(Release, Option<u32>)> = Vec::new();
-    for (rel, seeders) in all_releases {
-        let direct = rel.direct_url().unwrap_or("").to_string();
-        if direct.is_empty() {
-            deduplicated.push((rel, seeders));
-            continue;
-        }
-        if let Some((existing, existing_seeders)) = deduplicated
-            .iter_mut()
-            .find(|(r, _)| r.direct_url() == Some(&direct))
-        {
-            *existing_seeders = (*existing_seeders).max(seeders);
-            for m in rel.mirrors {
-                if !existing
-                    .mirrors
-                    .iter()
-                    .any(|em| em.resolver_url == m.resolver_url && em.label == m.label)
-                {
-                    existing.mirrors.push(m);
+/// Merges duplicate links. The order is left alone: addons in the order they
+/// were installed, and each addon's streams in the order that addon sent them
+/// (addons already sort by their own settings).
+fn merge_releases(releases: Vec<Release>) -> Vec<Release> {
+    let mut merged: Vec<Release> = Vec::new();
+    for rel in releases {
+        let existing = rel
+            .direct_url()
+            .and_then(|url| merged.iter().position(|r| r.direct_url() == Some(url)));
+        match existing {
+            Some(i) => {
+                for m in rel.mirrors {
+                    if !merged[i]
+                        .mirrors
+                        .iter()
+                        .any(|em| em.resolver_url == m.resolver_url && em.label == m.label)
+                    {
+                        merged[i].mirrors.push(m);
+                    }
                 }
             }
-        } else {
-            deduplicated.push((rel, seeders));
+            None => merged.push(rel),
         }
     }
-
-    // Ranking, best first. Resolution always comes first, so a 1080p stream is
-    // never listed below a 720p one. Inside one resolution:
-    //   1. direct HTTP / Debrid streams (they start instantly)
-    //   2. torrents, healthiest swarm first (30+ seeds, 5-29, unknown, 1-4, 0)
-    //   3. more seeders first within the same health tier
-    //   4. size, then addon label, filename and URL, so the order is fully
-    //      deterministic and does not shuffle when addons answer in a
-    //      different order.
-    // CAM/telesync-type rips are pushed to the very bottom of the list.
-    deduplicated.sort_by(|(a, seeders_a), (b, seeders_b)| {
-        let is_torrent_a = a.direct_url().is_some_and(is_gateway_stream_url);
-        let is_torrent_b = b.direct_url().is_some_and(is_gateway_stream_url);
-        let tier_a = swarm_tier(*seeders_a, is_torrent_a, &a.filename);
-        let tier_b = swarm_tier(*seeders_b, is_torrent_b, &b.filename);
-        let junk_a = tier_a == 0;
-        let junk_b = tier_b == 0;
-        junk_a
-            .cmp(&junk_b)
-            .then_with(|| {
-                quality_score(b.quality.as_deref()).cmp(&quality_score(a.quality.as_deref()))
-            })
-            .then_with(|| tier_b.cmp(&tier_a))
-            .then_with(|| {
-                seeders_b
-                    .unwrap_or(u32::MAX)
-                    .cmp(&seeders_a.unwrap_or(u32::MAX))
-            })
-            .then_with(|| b.size_bytes.unwrap_or(0).cmp(&a.size_bytes.unwrap_or(0)))
-            .then_with(|| {
-                let label_a = a.mirrors.first().map(|m| m.label.as_str()).unwrap_or("");
-                let label_b = b.mirrors.first().map(|m| m.label.as_str()).unwrap_or("");
-                label_a.cmp(label_b)
-            })
-            .then_with(|| a.filename.cmp(&b.filename))
-            .then_with(|| a.direct_url().unwrap_or("").cmp(b.direct_url().unwrap_or("")))
-    });
-
-    deduplicated.into_iter().map(|(rel, _)| rel).collect()
-}
-
-/// Seeder counts that split torrents into health tiers.
-const SEEDS_HEALTHY: u32 = 30;
-const SEEDS_OK: u32 = 5;
-
-/// Playability tier inside one resolution, best first:
-/// 6 = direct HTTP / Debrid stream, 5 = healthy torrent (30+ seeds),
-/// 4 = workable swarm (5-29), 3 = unknown seeder count, 2 = barely alive (1-4),
-/// 1 = dead torrent (0 seeds), 0 = CAM/telesync-type rip (listed last overall).
-fn swarm_tier(seeders: Option<u32>, is_torrent: bool, filename: &str) -> u8 {
-    if is_low_quality_source(filename) {
-        return 0;
-    }
-    if !is_torrent {
-        return 6;
-    }
-    match seeders {
-        Some(0) => 1,
-        Some(n) if n < SEEDS_OK => 2,
-        None => 3,
-        Some(n) if n < SEEDS_HEALTHY => 4,
-        Some(_) => 5,
-    }
-}
-
-fn quality_score(quality: Option<&str>) -> u32 {
-    match quality {
-        Some("2160p") => 40,
-        Some("1080p") => 30,
-        Some("720p") => 20,
-        Some("480p") => 10,
-        _ => 0,
-    }
+    merged
 }
 
 #[cfg(test)]
@@ -482,82 +387,9 @@ mod tests {
             aggregate_streams(&client, &addons, "tt1234567", 0, 0, false).await;
         assert_eq!(blocked, vec!["P2P Addon".to_string()]);
         assert_eq!(releases.len(), 2);
-        assert_eq!(releases[0].quality.as_deref(), Some("2160p"));
-        assert_eq!(releases[1].quality.as_deref(), Some("720p"));
-    }
-
-    #[test]
-    fn swarm_tiers_rank_http_then_torrent_health() {
-        let name = "Movie.2024.1080p.WEB-DL.mkv";
-        assert!(swarm_tier(Some(0), true, name) < swarm_tier(Some(2), true, name));
-        assert!(swarm_tier(Some(2), true, name) < swarm_tier(None, true, name));
-        assert!(swarm_tier(None, true, name) < swarm_tier(Some(5), true, name));
-        assert!(swarm_tier(Some(29), true, name) < swarm_tier(Some(30), true, name));
-        // direct HTTP beats even a very healthy torrent
-        assert!(swarm_tier(Some(500), true, name) < swarm_tier(None, false, name));
-        // a CAM rip is worse than a dead torrent of a proper release
-        assert!(
-            swarm_tier(Some(900), true, "Movie.2024.HDCAM.mkv") < swarm_tier(Some(0), true, name)
-        );
-    }
-
-    #[test]
-    fn releases_sort_by_resolution_then_http_then_torrent_health() {
-        fn release(filename: &str, quality: &str, size: u64, url: &str) -> Release {
-            Release {
-                provider: crate::providers::models::ProviderKind::Addons,
-                filename: filename.to_string(),
-                quality: Some(quality.to_string()),
-                codec: None,
-                language: None,
-                size_bytes: Some(size),
-                season: None,
-                episode: None,
-                mirrors: vec![crate::providers::models::SourceMirror {
-                    label: "Addon".to_string(),
-                    resolver_url: url.to_string(),
-                    headers: Vec::new(),
-                    direct_file: false,
-                }],
-                resource_id: None,
-            }
-        }
-        let torrent = |n: &str| {
-            format!(
-                "{}/stream?link=magnet:?xt=urn:btih:{n}",
-                crate::config::torrent_engine_base()
-            )
-        };
-        let input = vec![
-            (release("dead.2160p.mkv", "2160p", 9, &torrent("a")), Some(0)),
-            (release("weak.2160p.mkv", "2160p", 8, &torrent("b")), Some(3)),
-            (release("direct.720p.mp4", "720p", 3, "https://cdn.example.com/d720.mp4"), None),
-            (release("ok.1080p.mkv", "1080p", 2, &torrent("c")), Some(12)),
-            (release("healthy.1080p.mkv", "1080p", 4, &torrent("d")), Some(400)),
-            (release("direct.1080p.mp4", "1080p", 3, "https://cdn.example.com/d1080.mp4"), None),
-            (release("direct.2160p.mp4", "2160p", 3, "https://cdn.example.com/d2160.mp4"), None),
-            (release("movie.2160p.hdcam.mkv", "2160p", 4, &torrent("e")), Some(900)),
-            (release("unknown.1080p.mkv", "1080p", 4, &torrent("f")), None),
-        ];
-        let reversed: Vec<_> = input.iter().cloned().rev().collect();
-        let expected = [
-            "direct.2160p.mp4",
-            "weak.2160p.mkv",
-            "dead.2160p.mkv",
-            "direct.1080p.mp4",
-            "healthy.1080p.mkv",
-            "ok.1080p.mkv",
-            "unknown.1080p.mkv",
-            "direct.720p.mp4",
-            "movie.2160p.hdcam.mkv",
-        ];
-        for list in [input, reversed] {
-            let order: Vec<String> = rank_releases(list)
-                .into_iter()
-                .map(|r| r.filename)
-                .collect();
-            assert_eq!(order, expected);
-        }
+        // kept in the order the addon sent them
+        assert_eq!(releases[0].quality.as_deref(), Some("720p"));
+        assert_eq!(releases[1].quality.as_deref(), Some("2160p"));
     }
 
     #[test]

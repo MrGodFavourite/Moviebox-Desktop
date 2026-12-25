@@ -564,6 +564,16 @@ pub fn get_addon_catalog_cache_typed(
     get_typed_cache(&path, HOMEPAGE_CACHE_EXPIRY_SECS)
 }
 
+pub fn get_addon_catalog_cache_stale(
+    manifest_url: &str,
+    r_type: &str,
+    catalog_id: &str,
+    extra: Option<&str>,
+) -> Option<Vec<CatalogItem>> {
+    let path = get_addon_catalog_path(manifest_url, r_type, catalog_id, extra);
+    get_typed_cache_stale(&path, HOMEPAGE_CACHE_EXPIRY_SECS)
+}
+
 pub fn set_addon_catalog_cache_typed(
     manifest_url: &str,
     r_type: &str,
@@ -585,6 +595,11 @@ pub fn get_addon_manifest_path(manifest_url: &str) -> PathBuf {
 pub fn get_addon_manifest_cache_typed(manifest_url: &str) -> Option<AddonManifest> {
     let path = get_addon_manifest_path(manifest_url);
     get_typed_cache(&path, CACHE_EXPIRY_SECS)
+}
+
+pub fn get_addon_manifest_cache_stale(manifest_url: &str) -> Option<AddonManifest> {
+    let path = get_addon_manifest_path(manifest_url);
+    get_typed_cache_stale(&path, CACHE_EXPIRY_SECS)
 }
 
 pub fn set_addon_manifest_cache_typed(manifest_url: &str, manifest: &AddonManifest) {
@@ -861,7 +876,13 @@ fn sweep_cache_dir() {
         return;
     }
     const MAX_AGE_SECS: u64 = 31 * 24 * 60 * 60;
+    #[cfg(target_os = "android")]
+    const POSTER_MAX_FILES: usize = 150;
+    #[cfg(target_os = "android")]
+    const POSTER_MAX_BYTES: u64 = 40 * 1024 * 1024;
+    #[cfg(not(target_os = "android"))]
     const POSTER_MAX_FILES: usize = 500;
+    #[cfg(not(target_os = "android"))]
     const POSTER_MAX_BYTES: u64 = 200 * 1024 * 1024;
 
     let mut poster_files: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();

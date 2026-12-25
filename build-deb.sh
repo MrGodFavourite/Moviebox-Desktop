@@ -50,10 +50,11 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: MrGodFavourite <https://github.com/MrGodFavourite>
-Depends: python3 (>= 3.10), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-vte-2.91, gir1.2-gdkpixbuf-2.0
-Recommends: mpv, yt-dlp, ffmpeg, nodejs, python3-cryptography
-Description: Lightweight MovieBox Desktop app for Linux Mint XFCE
- Native GTK3/VTE port of MovieBox-Tv featuring crisp native poster overlays,
+Depends: python3 (>= 3.10), kitty | gir1.2-vte-2.91, python3-gi, gir1.2-gtk-3.0, gir1.2-gdkpixbuf-2.0
+Recommends: kitty, mpv, yt-dlp, ffmpeg, python3-cryptography
+Description: Ultra-lightweight MovieBox Desktop app for Linux Mint XFCE
+ Kitty-first desktop port of MovieBox-Tv v2.0.0 with native Kitty Graphics
+ Protocol posters (zero Cairo image drawer overhead), MX Player & Nuvio badges,
  multi-player handoff (mpv, VLC, Celluloid, SMPlayer, custom), Live TV
  browser (India/JioTV/FanCode/SonyLIV/Global/iptv-org/M3U), fast downloads,
  USB drive picker, backup/restore, diagnostics, and GitHub Releases updater.

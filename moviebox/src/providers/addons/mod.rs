@@ -2,7 +2,6 @@ pub mod adapter;
 pub mod aggregator;
 pub mod client;
 pub mod models;
-pub mod nuvio;
 pub mod torrent;
 
 pub use adapter::{

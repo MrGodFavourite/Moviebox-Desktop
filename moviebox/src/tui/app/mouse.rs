@@ -30,10 +30,6 @@ impl App {
     }
 
     fn handle_overlay_mouse(&mut self, col: u16, row: u16, area: Rect) -> bool {
-        if self.state.is_updating {
-            return true;
-        }
-
         if !self.state.notifications.is_empty() {
             let rects = crate::tui::overlay::notification_rects(
                 area,
@@ -310,54 +306,6 @@ impl App {
 
         if self.state.show_help {
             self.state.show_help = false;
-            return true;
-        }
-
-        if self.state.input_mode != InputMode::Editing
-            && let Some((ver, notes)) = &self.state.update_available
-        {
-            let layout = crate::tui::overlay::update_modal_layout(area, notes);
-            if layout
-                .popup_area
-                .contains(ratatui::layout::Position::new(col, row))
-            {
-                let env = std::env::current_exe()
-                    .as_deref()
-                    .map(crate::updater::apply::detect_environment)
-                    .unwrap_or(crate::updater::apply::InstallationEnvironment::DirectReplace);
-
-                if row == layout.button_row_y {
-                    if col < layout.update_btn_end_x {
-                        match env {
-                            crate::updater::apply::InstallationEnvironment::Homebrew => {
-                                self.state.notify(
-                                    NotificationKind::Info,
-                                    "Homebrew Update",
-                                    "Installed via Homebrew.",
-                                );
-                            }
-                            crate::updater::apply::InstallationEnvironment::Scoop => {
-                                self.state.notify(
-                                    NotificationKind::Info,
-                                    "Scoop Update",
-                                    "Installed via Scoop.",
-                                );
-                            }
-                            crate::updater::apply::InstallationEnvironment::DirectReplace
-                            | crate::updater::apply::InstallationEnvironment::WindowsHelper => {
-                                self.action_sender.send(Action::StartSelfUpdate).ok();
-                            }
-                            _ => {}
-                        }
-                    } else if col < layout.open_btn_end_x {
-                        let url = crate::updater::check::release_tag_url(ver);
-                        let _ = crate::net::open_external_url(&url);
-                    }
-                    self.state.update_available = None;
-                }
-            } else {
-                self.state.update_available = None;
-            }
             return true;
         }
 

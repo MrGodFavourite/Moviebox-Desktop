@@ -73,22 +73,10 @@ impl AddonClient {
         }
     }
 
-    pub async fn fetch_manifest(&self, manifest_url: &str) -> Result<AddonManifest, String> {
-        let url = Self::normalize_manifest_url(manifest_url);
-        let url_clone = url.clone();
-        if let Ok(Some(manifest)) = tokio::task::spawn_blocking(move || {
-            crate::cache::get_addon_manifest_cache_typed(&url_clone)
-        })
-        .await
-        {
-            if !manifest.name.trim().is_empty() {
-                return Ok(manifest);
-            }
-        }
-
+    async fn fetch_manifest_network(&self, url: &str) -> Result<AddonManifest, String> {
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| format!("Failed to reach manifest: {e}"))?;
@@ -106,6 +94,51 @@ impl AddonClient {
             return Err("Addon manifest missing valid name".to_string());
         }
 
+        Ok(manifest)
+    }
+
+    pub async fn fetch_manifest(&self, manifest_url: &str) -> Result<AddonManifest, String> {
+        let url = Self::normalize_manifest_url(manifest_url);
+        let url_clone = url.clone();
+        if let Ok(Some(manifest)) = tokio::task::spawn_blocking(move || {
+            crate::cache::get_addon_manifest_cache_typed(&url_clone)
+        })
+        .await
+        {
+            if !manifest.name.trim().is_empty() {
+                return Ok(manifest);
+            }
+        }
+
+        // Stale-while-revalidate: serve stale manifest immediately and refresh
+        // in the background, replacing cached definitions whenever meaningful
+        // manifest content changes (even when `version` stays unchanged).
+        let stale_url = url.clone();
+        if let Ok(Some(stale_manifest)) = tokio::task::spawn_blocking(move || {
+            crate::cache::get_addon_manifest_cache_stale(&stale_url)
+        })
+        .await
+            && !stale_manifest.name.trim().is_empty()
+        {
+            let bg_client = self.clone();
+            let bg_url = url.clone();
+            let prev = stale_manifest.clone();
+            tokio::spawn(async move {
+                if let Ok(fresh) = bg_client.fetch_manifest_network(&bg_url).await {
+                    let changed = manifest_meaningfully_changed(&prev, &fresh);
+                    if changed {
+                        log::info!("Refreshed changed addon manifest: {}", fresh.name);
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::cache::set_addon_manifest_cache_typed(&bg_url, &fresh);
+                    })
+                    .await;
+                }
+            });
+            return Ok(stale_manifest);
+        }
+
+        let manifest = self.fetch_manifest_network(&url).await?;
         let url_clone = url.clone();
         let manifest_clone = manifest.clone();
         tokio::task::spawn_blocking(move || {
@@ -279,6 +312,16 @@ impl AddonClient {
     }
 }
 
+fn manifest_meaningfully_changed(old: &AddonManifest, new: &AddonManifest) -> bool {
+    old.name != new.name
+        || old.version != new.version
+        || old.description != new.description
+        || old.resources != new.resources
+        || old.types != new.types
+        || old.catalogs != new.catalogs
+        || old.id_prefixes != new.id_prefixes
+}
+
 fn json_string_list(value: Option<&serde_json::Value>) -> Vec<String> {
     value
         .and_then(|v| v.as_array())
@@ -363,11 +406,8 @@ pub(crate) fn parse_manifest_lenient(raw: &serde_json::Value) -> Result<AddonMan
     let obj = raw
         .as_object()
         .ok_or_else(|| "Manifest is not a JSON object".to_string())?;
-    // A Nuvio plugin repository lists JavaScript scrapers, not Stremio
-    // resources. The installer recognises this error and installs the
-    // scrapers instead (see `nuvio`).
     if obj.get("scrapers").is_some_and(|v| v.is_array()) && !obj.contains_key("resources") {
-        return Err(super::nuvio::REPO_MANIFEST_ERROR.to_string());
+        return Err("JavaScript scraper repositories are not supported; use a Stremio addon manifest URL.".to_string());
     }
     let text = |key: &str| -> Option<String> {
         match obj.get(key)? {
@@ -505,13 +545,13 @@ mod tests {
         assert_eq!(manifest.catalogs[1].extra.len(), 1);
         assert!(parse_manifest_lenient(&serde_json::json!({"resources": []})).is_err());
         assert!(parse_manifest_lenient(&serde_json::json!([1])).is_err());
-        let nuvio = serde_json::json!({
-            "name": "All-in-One-Nuvio",
+        let scraper_repo = serde_json::json!({
+            "name": "ScraperRepo",
             "version": "1.0.0",
             "scrapers": [{"id": "torrentio", "filename": "providers/torrentio.js"}]
         });
-        let err = parse_manifest_lenient(&nuvio).unwrap_err();
-        assert!(err.contains("Nuvio"));
+        let err = parse_manifest_lenient(&scraper_repo).unwrap_err();
+        assert!(err.contains("not supported"));
     }
 
     #[test]

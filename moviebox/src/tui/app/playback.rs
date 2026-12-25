@@ -397,12 +397,7 @@ impl App {
             let has_extra_headers = headers.iter().any(|(name, _)| {
                 !name.eq_ignore_ascii_case("referer") && !name.eq_ignore_ascii_case("user-agent")
             });
-            let link_host_needs_doh = url::Url::parse(&link)
-                .ok()
-                .and_then(|u| u.host_str().map(crate::net::should_prefer_doh))
-                .unwrap_or(false);
             let eager_proxy = is_dash
-                || link_host_needs_doh
                 || (matches!(
                     kind,
                     crate::tui::state::PlayerKind::Vlc
@@ -587,16 +582,11 @@ impl App {
                     crate::player::configure_detached_process(&mut cmd);
                     cmd.spawn()
                 };
-            let player_headers: &[(String, String)] = if sidecar_child.is_some() {
-                &[]
-            } else {
-                &headers
-            };
             let command = crate::tui::player::command(
                 kind,
                 &effective_link,
                 effective_subtitle.as_deref(),
-                player_headers,
+                &headers,
                 window,
                 resume_seconds,
                 tracker_ref,
@@ -947,6 +937,7 @@ impl App {
                 if self.current_subject_provider() == ProviderKind::FourKHdHub
                     || self.current_subject_provider() == ProviderKind::Addons
                     || self.current_subject_provider() == ProviderKind::Dramachi
+                    || self.current_subject_provider() == ProviderKind::MxPlayer
                     || self.current_subject_provider().is_bdix()
                 {
                     if let Some(release) = self.get_selected_release() {
@@ -1026,6 +1017,7 @@ impl App {
                         }
                         let client = if release.provider == ProviderKind::Addons
                             || release.provider == ProviderKind::Dramachi
+                            || release.provider == ProviderKind::MxPlayer
                             || release.provider == ProviderKind::BdixCircleFtp
                             || release.provider == ProviderKind::BdixDhakaFlix
                         {

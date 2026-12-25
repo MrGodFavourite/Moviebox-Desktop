@@ -60,14 +60,62 @@ pub struct Engine {
 static ENGINE: OnceCell<Arc<Engine>> = OnceCell::const_new();
 
 /// Starts the engine (once per process): torrent session + local HTTP server.
+fn torrent_cache_dir() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("MOVIEBOX_TORRENT_CACHE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    crate::config::cache_dir().join("torrents")
+}
+
+#[cfg(unix)]
+fn check_torrent_free_space(dir: &std::path::Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const MIN_FREE_BYTES: u64 = 25 * 1024 * 1024;
+    const WARN_FREE_BYTES: u64 = 100 * 1024 * 1024;
+
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Ok(());
+    }
+    let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    if avail < MIN_FREE_BYTES {
+        return Err(format!(
+            "Not enough free storage for torrent buffering ({} MB free; need at least 25 MB).",
+            avail / (1024 * 1024)
+        ));
+    }
+    if avail < WARN_FREE_BYTES {
+        log::warn!(
+            "torrent engine: low free storage in {} ({} MB available)",
+            dir.display(),
+            avail / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_torrent_free_space(_dir: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
 pub async fn ensure_started() -> Result<Arc<Engine>, String> {
     ENGINE
         .get_or_try_init(|| async {
-            let dir = crate::config::cache_dir().join("torrents");
+            let dir = torrent_cache_dir();
             let _ = tokio::fs::remove_dir_all(&dir).await;
             tokio::fs::create_dir_all(&dir)
                 .await
                 .map_err(|e| format!("Cannot create torrent cache dir: {e}"))?;
+            check_torrent_free_space(&dir)?;
 
             let session = new_session(dir).await?;
 
@@ -377,7 +425,7 @@ pub fn status() -> Option<Status> {
 
 /// Deletes downloaded pieces. Called on exit; the next start also clears them.
 pub fn cleanup() {
-    let _ = std::fs::remove_dir_all(crate::config::cache_dir().join("torrents"));
+    let _ = std::fs::remove_dir_all(torrent_cache_dir());
 }
 
 impl Engine {

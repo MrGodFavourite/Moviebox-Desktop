@@ -22,7 +22,10 @@ impl App {
 
     pub(super) fn switch_provider(&mut self, provider: ProviderKind) {
         if self.state.is_tv_mode {
-            return;
+            if !self.state.streaming_enabled {
+                return;
+            }
+            self.state.set_mode(crate::tui::state::AppMode::Streaming);
         }
         let previous_query = if !self.state.search_query.trim().is_empty() {
             Some(self.state.search_query.trim().to_string())
@@ -517,6 +520,9 @@ impl App {
                         if had_search {
                             self.state.set_status_default("Search cleared.");
                             self.state.exit_armed_at = None;
+                        } else if self.state.is_tv_mode && self.state.streaming_enabled {
+                            self.state.exit_armed_at = None;
+                            self.action_sender.send(Action::SwitchToStreamingMode).ok();
                         } else if self
                             .state
                             .exit_armed_at
@@ -919,7 +925,9 @@ impl App {
                 if self.state.active_screen == Screen::Home {
                     match self.state.home_top_focus {
                         crate::tui::state::HomeTopFocus::Search => {
-                            if !self.state.is_tv_mode && self.state.search_query.is_empty() {
+                            if (!self.state.is_tv_mode || self.state.streaming_enabled)
+                                && self.state.search_query.is_empty()
+                            {
                                 self.state.home_top_focus =
                                     crate::tui::state::HomeTopFocus::Provider;
                             }
@@ -935,7 +943,9 @@ impl App {
                         return None;
                     }
                     if self.state.discover_focus.is_some() || self.state.search_results.is_empty() {
-                        if !self.state.is_tv_mode && self.state.search_query.is_empty() {
+                        if (!self.state.is_tv_mode || self.state.streaming_enabled)
+                            && self.state.search_query.is_empty()
+                        {
                             self.state.discover_focus = None;
                             self.state.home_top_focus = crate::tui::state::HomeTopFocus::Provider;
                         } else {

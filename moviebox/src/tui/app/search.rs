@@ -167,6 +167,39 @@ impl App {
             return Some(true);
         }
 
+        if matches!(lower_query.trim(), "/stream" | "/streaming") {
+            self.state.search_query.clear();
+            self.state.input_mode = InputMode::Normal;
+            if self.state.streaming_enabled {
+                self.action_sender.send(Action::SwitchToStreamingMode).ok();
+            } else {
+                self.state
+                    .set_status_short("Streaming Mode is disabled. Use /settings to enable.");
+            }
+            return Some(true);
+        }
+
+        if let Some(rest) = trimmed
+            .strip_prefix("/provider ")
+            .or_else(|| trimmed.strip_prefix("/PROVIDER "))
+        {
+            self.state.search_query.clear();
+            self.state.input_mode = InputMode::Normal;
+            let target = match rest.trim().to_ascii_lowercase().as_str() {
+                "moviebox" => Some(crate::providers::models::ProviderKind::MovieBox),
+                "4khdhub" | "4khd" => Some(crate::providers::models::ProviderKind::FourKHdHub),
+                "dramachi" => Some(crate::providers::models::ProviderKind::Dramachi),
+                "mxplayer" | "mx" => Some(crate::providers::models::ProviderKind::MxPlayer),
+                "addons" | "addon" => Some(crate::providers::models::ProviderKind::Addons),
+                _ => None,
+            };
+            if let Some(provider) = target {
+                self.action_sender
+                    .send(Action::SwitchProvider(provider))
+                    .ok();
+            }
+            return Some(true);
+        }
         let parsed = match crate::tui::commands::SlashCommand::parse(trimmed) {
             Some(p) => p,
             None => {
@@ -212,7 +245,20 @@ impl App {
                 Some(true)
             }
             crate::tui::commands::SlashCommand::Config => {
-                if self.state.is_tv_mode {
+                let arg = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                if let Some(url) = arg
+                    .strip_prefix("add ")
+                    .or_else(|| arg.strip_prefix("ADD "))
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                {
+                    self.action_sender
+                        .send(Action::AddonAddManifest(url.to_string()))
+                        .ok();
+                } else if self.state.is_tv_mode {
                     self.action_sender.send(Action::ShowTvConfig).ok();
                 } else if self.state.active_provider
                     == crate::providers::models::ProviderKind::Addons
@@ -815,7 +861,7 @@ impl App {
     }
 
     pub(super) fn prefetch_visible_posters(&mut self) {
-        if !self.state.image_supported || self.state.search_results.is_empty() {
+        if self.state.native_ui || !self.state.image_supported || self.state.search_results.is_empty() {
             return;
         }
         let total = self.state.search_results.len();
@@ -841,7 +887,7 @@ impl App {
         &mut self,
         results: Vec<(String, Option<String>, ProviderKind)>,
     ) {
-        if !self.state.image_supported {
+        if self.state.native_ui || !self.state.image_supported {
             return;
         }
 

@@ -84,6 +84,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         let mut play_info_error = None;
         let mut preview_seconds = None;
         let mut low_stream_height = None;
+        let mut max_mobile_duration: u64 = 0;
 
         match details_res {
             Ok(json) => {
@@ -104,6 +105,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 placeholders += placeholder_stream_count(&json);
                 preview_seconds = adapt::play_info_preview_seconds(&json);
                 low_stream_height = adapt::play_info_low_stream_height(&json);
+                max_mobile_duration = adapt::play_info_max_duration_secs(&json).unwrap_or(0);
                 play_info_releases = adapt::moviebox_play_info_json_to_releases(
                     &json,
                     season,
@@ -248,6 +250,51 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         // Merge direct MP4 files discovered on the H5 website endpoint so they can
         // fill missing resolutions and replace preview-only or /low/ streams.
         recovered_direct.extend(website_releases);
+
+        // TV BFF fallback (/wefeed-tv-bff/subject/play-info/v2) when mobile + H5 web
+        // returned no full-length stream or only a 5-15 minute preview.
+        let has_full_recovered = recovered_direct
+            .iter()
+            .any(|(rel, dur)| !rel.mirrors.is_empty() && dur.is_none_or(|d| d > 960));
+        let mobile_has_preview_url = play_info_releases.iter().any(|rel| {
+            rel.direct_url()
+                .is_some_and(|u| adapt::is_preview_stream_url(u) || adapt::is_low_tier_stream_url(u))
+        });
+        let need_tv_bff = !has_full_recovered
+            && (play_info_releases.is_empty()
+                || (1..=960).contains(&max_mobile_duration)
+                || mobile_has_preview_url);
+        if need_tv_bff {
+            match self.get_tv_play_info(id, season, episode).await {
+                Ok(tv_payload) => {
+                    let tv_max_dur = adapt::play_info_max_duration_secs(&tv_payload).unwrap_or(0);
+                    let tv_releases = adapt::moviebox_play_info_json_to_releases(
+                        &tv_payload,
+                        season,
+                        episode,
+                        self.user_agent(),
+                    );
+                    if !tv_releases.is_empty() {
+                        let replaces_preview = (1..=960).contains(&max_mobile_duration)
+                            && tv_max_dur > max_mobile_duration.saturating_add(120);
+                        if replaces_preview {
+                            log::info!(
+                                "moviebox tv-bff replaced {max_mobile_duration}s mobile preview with {tv_max_dur}s full stream"
+                            );
+                            play_info_releases.clear();
+                        }
+                        if replaces_preview || play_info_releases.is_empty() || recovered_direct.is_empty() {
+                            for rel in tv_releases {
+                                recovered_direct.push((rel, (tv_max_dur > 0).then_some(tv_max_dur)));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::debug!("moviebox tv-bff fallback failed for {id}: {error}");
+                }
+            }
+        }
 
         filter_limited_play_info_releases(
             &mut play_info_releases,
@@ -500,6 +547,32 @@ impl MovieBoxClient {
             resolutions = vec![1080, 720, 480, 360];
         }
         Ok(resolutions)
+    }
+
+    pub async fn get_tv_play_info(
+        &self,
+        subject_id: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<Value, ScraperError> {
+        let path = format!(
+            "/wefeed-tv-bff/subject/play-info/v2?subjectId={}&se={season}&ep={episode}&vipLevel=1&isVip=true",
+            enc_id(subject_id)
+        );
+        self.get_tv(&path).await
+    }
+
+    pub async fn get_stream_captions(
+        &self,
+        subject_id: &str,
+        stream_id: &str,
+    ) -> Result<Value, ScraperError> {
+        let path = format!(
+            "/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId={}&streamId={}",
+            enc_id(subject_id),
+            enc_id(stream_id)
+        );
+        self.get(&path).await
     }
 
     pub async fn get_ext_captions(

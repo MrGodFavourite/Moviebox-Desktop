@@ -716,11 +716,13 @@ pub fn is_deprecation_notice_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.contains("1c7de0bd3393702d9191801f15f88f8d")
         || lower.contains("9a0461bc39da389663bf3dbb17091d3f")
-        || lower.contains("b164fbfb4347792950bdfbfb563d39d9")
+        || lower.contains("80da52722ee7de7a4303290af6783424")
+        || lower.contains("b164fbfb43")
         || lower.contains("/notice.mp4")
         || lower.contains("please_update")
         || lower.contains("update_app")
-        || (lower.contains("macdn.aoneroom.com") && lower.contains("/other/"))
+        || (lower.contains("aoneroom.com/other/") && lower.contains("upgrade"))
+        || lower.contains("macdn.aoneroom.com")
 }
 
 pub fn is_preview_stream_url(url: &str) -> bool {
@@ -743,6 +745,65 @@ pub fn low_stream_tier_height(url: &str) -> Option<u64> {
 
 pub fn is_low_tier_stream_url(url: &str) -> bool {
     low_stream_tier_height(url).is_some()
+}
+
+pub fn play_info_max_duration_secs(payload: &serde_json::Value) -> Option<u64> {
+    let data = payload.get("data").unwrap_or(payload);
+    let mut max_dur: Option<u64> = None;
+    for key in ["streams", "streamList", "resources"] {
+        let Some(arr) = data.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in arr {
+            let url = item
+                .get("url")
+                .or_else(|| item.get("resourceLink"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("");
+            if url.is_empty() || is_deprecation_notice_url(url) {
+                continue;
+            }
+            if let Some(dur) = item.get("duration").and_then(|d| {
+                d.as_u64()
+                    .or_else(|| d.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    .or_else(|| d.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
+                    .or_else(|| d.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| *f > 0.0).map(|f| f as u64))
+            }) {
+                if dur > 0 {
+                    max_dur = Some(max_dur.map_or(dur, |cur| cur.max(dur)));
+                }
+            }
+        }
+    }
+    max_dur
+}
+
+pub fn extract_play_info_stream_ids(payload: &serde_json::Value) -> Vec<String> {
+    let data = payload.get("data").unwrap_or(payload);
+    let mut ids = Vec::new();
+    for key in ["streamList", "streams"] {
+        let Some(arr) = data.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in arr {
+            let sid = item
+                .get("id")
+                .or_else(|| item.get("streamId"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        .or_else(|| v.as_str().map(|s| s.trim().to_string()))
+                })
+                .filter(|s| !s.is_empty() && s != "0");
+            if let Some(id) = sid {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
 }
 
 pub fn play_info_preview_seconds(payload: &serde_json::Value) -> Option<u64> {
@@ -916,6 +977,7 @@ pub fn moviebox_play_info_json_to_releases(
     let Some(streams) = data
         .get("streams")
         .or_else(|| data.get("streamList"))
+        .or_else(|| data.get("resources"))
         .and_then(|s| s.as_array())
     else {
         return Vec::new();
@@ -970,7 +1032,7 @@ pub fn moviebox_play_info_json_to_releases(
             .filter(|c| !c.trim().is_empty())
             .unwrap_or(top_sign_cookie);
 
-        let stream_url = stream.get("url").and_then(|u| u.as_str()).unwrap_or("");
+        let stream_url = stream.get("url").or_else(|| stream.get("resourceLink")).and_then(|u| u.as_str()).unwrap_or("");
 
         let manifest_url = resolve_dash_manifest_from_policy(sign_cookie).or_else(|| {
             if is_deprecation_notice_url(stream_url) {
@@ -1027,6 +1089,15 @@ pub fn moviebox_play_info_json_to_releases(
         };
 
         let codec_disp = codec.as_deref().unwrap_or(format_type);
+        // Title cleaning drops "[IMAX]", so read the tag from the raw text first.
+        let imax = crate::providers::moviebox::title::has_imax_tag(raw_title_prefix)
+            || ["title", "fileName"].iter().any(|key| {
+                stream
+                    .get(*key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(crate::providers::moviebox::title::has_imax_tag)
+            });
+        let imax_tag = if imax { " IMAX" } else { "" };
 
         let highest_res = parsed_resolutions.first().copied().unwrap_or(0) as f64;
 
@@ -1054,9 +1125,9 @@ pub fn moviebox_play_info_json_to_releases(
                 format!("{res_label} {codec_disp}")
             };
             let filename = if season > 0 && episode > 0 {
-                format!("{title_prefix} S{season:02}E{episode:02} {label_parts}")
+                format!("{title_prefix}{imax_tag} S{season:02}E{episode:02} {label_parts}")
             } else {
-                format!("{title_prefix} {label_parts}")
+                format!("{title_prefix}{imax_tag} {label_parts}")
             };
 
             let mirror = SourceMirror {

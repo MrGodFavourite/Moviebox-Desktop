@@ -23,10 +23,8 @@ impl App {
     {
         let should_probe = self.state.image_supported;
         if self.state.image_picker.is_none() && should_probe {
-            let queried_stdio = self.probe_terminal().await;
-            if queried_stdio {
-                Self::drain_probe_replies().await;
-            }
+            self.probe_terminal().await;
+            Self::drain_probe_replies().await;
         }
 
         let mut events = EventHandler::new(Duration::from_millis(100));
@@ -42,20 +40,6 @@ impl App {
             self.action_sender.send(Action::CheckBdixNetwork).ok();
         }
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        #[cfg(not(target_os = "android"))]
-        if self.state.auto_update
-            && !std::env::var("MOVIEBOX_GUI_HOST")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            && now.saturating_sub(self.state.last_update_check) > 3600
-        {
-            self.state.manual_update_check = false;
-            self.action_sender.send(Action::CheckForUpdates).ok();
-        }
         self.state.active_screen = Screen::Home;
 
         self.state.available_players = crate::tui::player::detect();
@@ -96,10 +80,13 @@ impl App {
             self.state.available_players.insert(0, kind);
         }
         let mut last_window_title = String::new();
+        let mut prev_native_visible = false;
         let gui_host = cfg!(target_os = "android")
             || std::env::var("MOVIEBOX_GUI_HOST")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let mut last_host_theme = String::new();
+        #[cfg(target_os = "android")]
+        let mut last_android_provider = String::new();
 
         loop {
             let want_beam =
@@ -114,7 +101,7 @@ impl App {
                 let _ = crossterm::execute!(std::io::stdout(), style);
                 self.state.cursor_beam = want_beam;
             }
-            if self.state.dirty || last_window_title.is_empty() {
+            if !self.state.native_ui && (self.state.dirty || last_window_title.is_empty()) {
                 let title = self.contextual_title();
                 if title != last_window_title {
                     let _ = crate::tui::terminal::set_window_title(&title);
@@ -145,6 +132,13 @@ impl App {
                 }
                 #[cfg(target_os = "android")]
                 {
+                    let cur_provider = self.state.active_provider.label();
+                    if cur_provider != last_android_provider {
+                        last_android_provider.clear();
+                        last_android_provider.push_str(cur_provider);
+                        let title = format!("mb:provider:{cur_provider}");
+                        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(title));
+                    }
                     let want = self.state.input_mode == crate::tui::state::InputMode::Editing
                         || self.state.settings_download_dir_input.is_some()
                         || self.state.tv_input_active
@@ -156,15 +150,28 @@ impl App {
                     }
                 }
             }
+            let native_visible = self.state.native_ui && self.native_ui_visible();
+            if prev_native_visible && !native_visible {
+                self.state.dirty = true;
+            }
             if self.state.dirty {
-                if let Err(err) = terminal.draw(|frame| self.draw(frame)) {
-                    log::warn!("transient draw warning: {err}");
-                }
-                if self.state.native_posters {
-                    self.sync_native_posters();
+                if !native_visible {
+                    if let Err(err) = terminal.draw(|frame| self.draw(frame)) {
+                        log::warn!("transient draw warning: {err}");
+                    }
+                    if self.state.native_posters {
+                        self.sync_native_posters();
+                    }
                 }
                 self.state.dirty = false;
             }
+            if self.state.native_ui
+                && (self.state.native_dirty || native_visible != prev_native_visible)
+            {
+                self.sync_native_ui();
+                self.state.native_dirty = false;
+            }
+            prev_native_visible = native_visible;
 
             events.set_tick_active(self.needs_tick());
 
@@ -193,25 +200,25 @@ impl App {
         }
     }
 
-    pub(super) async fn probe_terminal(&mut self) -> bool {
+    pub(super) async fn probe_terminal(&mut self) {
         use ratatui_image::picker::{Capability, ProtocolType};
 
         match Self::forced_protocol() {
             Some(ForcedProtocol::None) => {
                 self.state.image_supported = false;
                 self.state.image_picker = None;
-                return false;
+                return;
             }
             Some(ForcedProtocol::Type(ProtocolType::Halfblocks)) => {
                 let picker = Self::create_picker_with_font_size(None, ProtocolType::Halfblocks);
                 self.accept_picker(picker);
-                return false;
+                return;
             }
             Some(ForcedProtocol::Type(protocol)) => {
                 let picker =
                     Self::create_picker_with_font_size(Self::cell_size_override(), protocol);
                 self.accept_picker(picker);
-                return false;
+                return;
             }
             None => {}
         }
@@ -273,10 +280,9 @@ impl App {
         {
             self.state.image_supported = false;
             self.state.image_picker = None;
-            return true;
+            return;
         }
         self.accept_picker(picker);
-        true
     }
 
     /// Halfblock (unicode colour block) posters work in any truecolor terminal,
@@ -438,6 +444,12 @@ impl App {
             || !matches!(action, Action::Tick | Action::UpdateDownload(..))
         {
             self.state.dirty = true;
+            if !matches!(
+                action,
+                Action::Tick | Action::UpdateDownload(..) | Action::Resize(..)
+            ) {
+                self.state.native_dirty = true;
+            }
         }
         match action {
             Action::Quit => {
@@ -497,10 +509,6 @@ impl App {
             | Action::ShowBrowseMenu
             | Action::SetStatus(..)
             | Action::CheckForUpdates
-            | Action::UpdateAvailable(..)
-            | Action::StartSelfUpdate
-            | Action::SelfUpdateProgress(..)
-            | Action::SelfUpdateComplete(..)
             | Action::ToggleSettingsPopup
             | Action::SelectSettingsCategory(..)
             | Action::SettingsAdjustValue(..)
@@ -621,8 +629,8 @@ impl App {
             use std::fmt::Write;
             let _ = writeln!(
                 payload,
-                "{}\t{}\t{}\t{}\t{}",
-                slot.x, slot.y, slot.w, slot.h, slot.path
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                slot.x, slot.y, slot.w, slot.h, slot.path, slot.kind
             );
         }
         if payload == self.state.last_native_posters_payload {
@@ -686,8 +694,6 @@ impl App {
         self.draw_theme_picker(frame, area);
         self.draw_player_picker(frame, area);
         self.draw_subtitle_picker(frame, area);
-        self.draw_update_modal(frame, area);
-        self.draw_updating_modal(frame, area);
         if self.state.native_posters && (self.state.has_active_modal() || self.state.show_help) {
             self.state.native_poster_slots.clear();
         }
@@ -1295,380 +1301,6 @@ impl App {
         }
     }
 
-    fn draw_update_modal(&self, frame: &mut Frame, area: Rect) {
-        if self.state.input_mode == crate::tui::state::InputMode::Editing {
-            return;
-        }
-
-        if let Some((version, notes)) = &self.state.update_available {
-            use ratatui::text::{Line, Span};
-            use ratatui::widgets::Paragraph;
-
-            let env = std::env::current_exe()
-                .ok()
-                .map(|p| crate::updater::apply::detect_environment(&p))
-                .unwrap_or(crate::updater::apply::InstallationEnvironment::DirectReplace);
-
-            let layout = crate::tui::overlay::update_modal_layout_with_env(
-                area,
-                notes,
-                env.has_managed_notice(),
-            );
-            let popup_area = layout.popup_area;
-            let display_count = layout.display_count;
-            let _ = layout.has_more;
-
-            let note_lines: Vec<&str> = notes
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .filter(|l| {
-                    let lower = l.to_ascii_lowercase();
-                    !lower.contains("read full changelog")
-                        && !lower.contains("press [o]")
-                        && !lower.contains("press o to")
-                })
-                .collect();
-
-            let title_str = format!("Update Available: v{version}");
-            let is_compact_modal = popup_area.width < 50;
-            let buttons = match env {
-                crate::updater::apply::InstallationEnvironment::Homebrew => {
-                    if is_compact_modal {
-                        vec![
-                            Span::styled("[b]", self.theme.shortcut),
-                            Span::styled(" Copy ", self.theme.text),
-                            Span::styled("[o]", self.theme.shortcut),
-                            Span::styled(" GitHub", self.theme.text),
-                        ]
-                    } else {
-                        vec![
-                            Span::styled("[b]", self.theme.shortcut),
-                            Span::styled(" Copy Command ──── ", self.theme.text),
-                            Span::styled("[o]", self.theme.shortcut),
-                            Span::styled(" GitHub", self.theme.text),
-                        ]
-                    }
-                }
-                crate::updater::apply::InstallationEnvironment::Scoop => {
-                    if is_compact_modal {
-                        vec![
-                            Span::styled("[s]", self.theme.shortcut),
-                            Span::styled(" Copy ", self.theme.text),
-                            Span::styled("[o]", self.theme.shortcut),
-                            Span::styled(" GitHub", self.theme.text),
-                        ]
-                    } else {
-                        vec![
-                            Span::styled("[s]", self.theme.shortcut),
-                            Span::styled(" Copy Command ──── ", self.theme.text),
-                            Span::styled("[o]", self.theme.shortcut),
-                            Span::styled(" GitHub", self.theme.text),
-                        ]
-                    }
-                }
-                crate::updater::apply::InstallationEnvironment::Termux
-                | crate::updater::apply::InstallationEnvironment::Flatpak
-                | crate::updater::apply::InstallationEnvironment::Snap
-                | crate::updater::apply::InstallationEnvironment::ReadOnly => vec![
-                    Span::styled("[o]", self.theme.shortcut),
-                    Span::styled(" Open GitHub", self.theme.text),
-                ],
-                crate::updater::apply::InstallationEnvironment::DirectReplace
-                | crate::updater::apply::InstallationEnvironment::WindowsHelper => {
-                    if is_compact_modal {
-                        vec![
-                            Span::styled("[u]", self.theme.shortcut),
-                            Span::styled(" Update ", self.theme.text),
-                            Span::styled("[o]", self.theme.shortcut),
-                            Span::styled(" GitHub", self.theme.text),
-                        ]
-                    } else {
-                        vec![
-                            Span::styled("[u]", self.theme.shortcut),
-                            Span::styled(" Update ──── ", self.theme.text),
-                            Span::styled("[o]", self.theme.shortcut),
-                            Span::styled(" GitHub", self.theme.text),
-                        ]
-                    }
-                }
-            };
-
-            let inner_area = crate::tui::widgets::ModalFrame::new(
-                &title_str,
-                &self.theme,
-                self.state.basic_terminal,
-            )
-            .title_bottom(Line::from(buttons))
-            .render(frame, popup_area, area);
-
-            let mut text = vec![Line::from("")];
-            match env {
-                crate::updater::apply::InstallationEnvironment::Homebrew => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled("Homebrew Managed • Run: ", self.theme.text_dim),
-                        Span::styled(
-                            "brew upgrade moviebox-tui",
-                            self.theme
-                                .shortcut
-                                .add_modifier(ratatui::style::Modifier::BOLD),
-                        ),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::Scoop => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled("Scoop Managed • Run: ", self.theme.text_dim),
-                        Span::styled(
-                            "scoop update moviebox-tui",
-                            self.theme
-                                .shortcut
-                                .add_modifier(ratatui::style::Modifier::BOLD),
-                        ),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::Termux => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
-                            "Termux / Android • Re-run installer script to update",
-                            self.theme.accent,
-                        ),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::Flatpak => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled("Flatpak sandbox • Run: flatpak update", self.theme.accent),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::Snap => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
-                            "Snap sandbox • Run: sudo snap refresh moviebox-tui",
-                            self.theme.accent,
-                        ),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::ReadOnly => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
-                            "Binary is read-only • Update via package manager",
-                            self.theme.accent,
-                        ),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::DirectReplace
-                | crate::updater::apply::InstallationEnvironment::WindowsHelper => {}
-            }
-
-            let mut current_category = "Added";
-            let mut rendered_bullets = 0;
-
-            for line in &note_lines {
-                let trimmed = line.trim();
-                if trimmed.starts_with("### ")
-                    || trimmed.starts_with("## ")
-                    || trimmed.starts_with("# ")
-                {
-                    let title = trimmed.trim_start_matches('#').trim();
-                    if title.eq_ignore_ascii_case("Fixed") || title.eq_ignore_ascii_case("Fixes") {
-                        current_category = "Fixed";
-                    } else if title.eq_ignore_ascii_case("Added")
-                        || title.eq_ignore_ascii_case("Features")
-                        || title.eq_ignore_ascii_case("New Features")
-                    {
-                        current_category = "Added";
-                    } else if title.eq_ignore_ascii_case("Changed") {
-                        current_category = "Changed";
-                    } else if title.eq_ignore_ascii_case("Performance")
-                        || title.eq_ignore_ascii_case("Perf")
-                    {
-                        current_category = "Perf";
-                    } else {
-                        current_category = title;
-                    }
-                    continue;
-                }
-
-                if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-                    if rendered_bullets >= display_count {
-                        break;
-                    }
-                    rendered_bullets += 1;
-                    let bullet = trimmed[2..].trim();
-                    let mut spans = vec![Span::raw("  ")];
-
-                    let (badge_style, badge_text) = match current_category {
-                        "Fixed" => (
-                            self.theme
-                                .rating
-                                .add_modifier(ratatui::style::Modifier::BOLD),
-                            "[Fixed] ",
-                        ),
-                        "Changed" => (
-                            self.theme
-                                .sapphire
-                                .add_modifier(ratatui::style::Modifier::BOLD),
-                            "[Changed] ",
-                        ),
-                        "Perf" => (
-                            self.theme
-                                .accent
-                                .add_modifier(ratatui::style::Modifier::BOLD),
-                            "[Perf] ",
-                        ),
-                        _ => (
-                            self.theme.teal.add_modifier(ratatui::style::Modifier::BOLD),
-                            "[Added] ",
-                        ),
-                    };
-                    spans.push(Span::styled(badge_text, badge_style));
-
-                    if let Some(rest) = bullet.strip_prefix("**") {
-                        if let Some(end) = rest.find("**") {
-                            let title = &rest[..end];
-                            let after = &rest[end + 2..];
-                            let (colon, rest) = if let Some(stripped) = after.strip_prefix(':') {
-                                (": ", stripped.trim())
-                            } else {
-                                ("", after.trim())
-                            };
-                            let clean_rest = rest.replace('`', "");
-                            spans.push(Span::styled(
-                                title,
-                                self.theme.text.add_modifier(ratatui::style::Modifier::BOLD),
-                            ));
-                            if !colon.is_empty() {
-                                spans.push(Span::styled(colon, self.theme.subtext1));
-                            }
-                            if !clean_rest.is_empty() {
-                                let prefix_w = 2
-                                    + badge_text.len()
-                                    + crate::tui::text::width(title)
-                                    + colon.len();
-                                let budget =
-                                    (inner_area.width as usize).saturating_sub(prefix_w + 2);
-                                if budget > 0 {
-                                    spans.push(Span::styled(
-                                        crate::tui::text::truncate_width(&clean_rest, budget)
-                                            .into_owned(),
-                                        self.theme.text_dim,
-                                    ));
-                                }
-                            }
-                        } else {
-                            let clean = bullet.replace('`', "");
-                            let budget = (inner_area.width as usize)
-                                .saturating_sub(2 + badge_text.len() + 2);
-                            spans.push(Span::styled(
-                                crate::tui::text::truncate_width(&clean, budget).into_owned(),
-                                self.theme.text,
-                            ));
-                        }
-                    } else {
-                        let clean = bullet.replace('`', "");
-                        let budget =
-                            (inner_area.width as usize).saturating_sub(2 + badge_text.len() + 2);
-                        spans.push(Span::styled(
-                            crate::tui::text::truncate_width(&clean, budget).into_owned(),
-                            self.theme.text,
-                        ));
-                    }
-                    text.push(Line::from(spans));
-                }
-            }
-
-            if rendered_bullets == 0 {
-                text.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("No release highlights provided.", self.theme.text_dim),
-                ]));
-            }
-            text.push(Line::from(""));
-
-            let popup = Paragraph::new(text);
-            frame.render_widget(popup, inner_area);
-        }
-    }
-
-    fn draw_updating_modal(&self, frame: &mut Frame, area: Rect) {
-        if !self.state.is_updating {
-            return;
-        }
-
-        use ratatui::layout::Alignment;
-        use ratatui::text::{Line, Span};
-        use ratatui::widgets::Paragraph;
-
-        let width = 42.min(area.width.saturating_sub(4)).max(32);
-        let height = 5.min(area.height.saturating_sub(2)).max(3);
-        let x = area.x + area.width.saturating_sub(width) / 2;
-        let search_y = crate::tui::overlay::home_search_y(area);
-        let y = search_y.min(area.bottom().saturating_sub(height));
-        let popup_area = ratatui::layout::Rect::new(x, y, width, height);
-
-        let target_version = self
-            .state
-            .update_release
-            .as_ref()
-            .map(|r| r.version.as_str())
-            .unwrap_or("latest");
-        let title_str = format!("Updating: v{target_version}");
-
-        let inner_area = crate::tui::widgets::ModalFrame::new(
-            &title_str,
-            &self.theme,
-            self.state.basic_terminal,
-        )
-        .render(frame, popup_area, area);
-
-        let spinner =
-            crate::tui::widgets::loading_spinner(self.state.tick_count, self.state.basic_terminal);
-
-        let progress_msg = self
-            .state
-            .update_progress_msg
-            .as_deref()
-            .unwrap_or("Applying update...");
-
-        let action_text = if progress_msg.contains("SHA256") || progress_msg.contains("checksum") {
-            "Verifying checksum"
-        } else if progress_msg.contains("Extracting") || progress_msg.contains("Applying") {
-            "Installing binary"
-        } else {
-            "Downloading release"
-        };
-
-        let text = vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    format!("{spinner} "),
-                    self.theme
-                        .accent
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                ),
-                Span::styled(
-                    action_text,
-                    self.theme.text.add_modifier(ratatui::style::Modifier::BOLD),
-                ),
-            ])
-            .alignment(Alignment::Center),
-            Line::from(""),
-        ];
-        let popup = Paragraph::new(text);
-        frame.render_widget(popup, inner_area);
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -1751,110 +1383,4 @@ mod tests {
         assert!(res.is_ok());
     }
 
-    #[test]
-    fn test_update_modal_rendering_and_markdown_formatting() {
-        let backend = TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new();
-        let notes = "### Added\n- **Anchored Provider Selection Menu**: Replaced immediate mouse cycling\n- Added dedicated keyboard navigation\n### Fixed\n- **Stream Table Alignment**: Corrected column budget\n";
-        app.state.update_available = Some(("0.1.18".to_string(), notes.to_string()));
-
-        terminal
-            .draw(|f| {
-                app.draw(f);
-            })
-            .unwrap();
-
-        let mut rendered = String::new();
-        for y in 0..30 {
-            for x in 0..100 {
-                let cell = terminal.backend().buffer().cell((x, y)).unwrap();
-                rendered.push_str(cell.symbol());
-            }
-            rendered.push('\n');
-        }
-        assert!(rendered.contains("Update Available: v0.1.18"));
-        assert!(rendered.contains("v0.1.18"));
-        assert!(!rendered.contains("▌"));
-        assert!(rendered.contains("[Added]"));
-        assert!(rendered.contains("[Fixed]"));
-        assert!(rendered.contains("Anchored Provider Selection Menu:"));
-        assert!(rendered.contains("Stream Table Alignment:"));
-        assert!(!rendered.contains("**Anchored"));
-        assert!(!rendered.contains("**Stream"));
-        assert!(rendered.contains("[u]"));
-        assert!(rendered.contains("[o]"));
-    }
-
-    #[test]
-    fn test_updating_modal_pipeline_rendering_and_geometry() {
-        let backend = TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new();
-        app.state.is_updating = true;
-        app.state.update_progress_msg =
-            Some("Downloading MovieBox_macOS_Universal.tar.gz...".to_string());
-        app.state.basic_terminal = false;
-
-        terminal
-            .draw(|f| {
-                app.draw(f);
-            })
-            .unwrap();
-
-        let mut rendered = String::new();
-        for y in 0..30 {
-            for x in 0..100 {
-                let cell = terminal.backend().buffer().cell((x, y)).unwrap();
-                rendered.push_str(cell.symbol());
-            }
-            rendered.push('\n');
-        }
-
-        assert!(rendered.contains("Updating: v"));
-        assert!(rendered.contains("Downloading release"));
-        assert!(!rendered.contains("⚠"));
-
-        app.state.basic_terminal = true;
-        app.state.update_progress_msg = Some("Applying update...".to_string());
-        terminal
-            .draw(|f| {
-                app.draw(f);
-            })
-            .unwrap();
-
-        let mut basic_rendered = String::new();
-        for y in 0..30 {
-            for x in 0..100 {
-                let cell = terminal.backend().buffer().cell((x, y)).unwrap();
-                basic_rendered.push_str(cell.symbol());
-            }
-            basic_rendered.push('\n');
-        }
-        assert!(basic_rendered.contains("Updating: v"));
-        assert!(basic_rendered.contains("Installing binary"));
-        assert!(!basic_rendered.contains("[!]"));
-
-        let min_backend = TestBackend::new(50, 14);
-        let mut min_terminal = Terminal::new(min_backend).unwrap();
-        app.state.basic_terminal = false;
-        app.state.update_progress_msg =
-            Some("Downloading MovieBox_macOS_Universal.tar.gz...".to_string());
-        min_terminal
-            .draw(|f| {
-                app.draw(f);
-            })
-            .unwrap();
-        let mut min_rendered = String::new();
-        for y in 0..14 {
-            for x in 0..50 {
-                let cell = min_terminal.backend().buffer().cell((x, y)).unwrap();
-                min_rendered.push_str(cell.symbol());
-            }
-            min_rendered.push('\n');
-        }
-        assert!(min_rendered.contains("Updating: v"));
-        assert!(min_rendered.contains("Downloading release"));
-        assert!(!min_rendered.contains("Please wait"));
-    }
 }

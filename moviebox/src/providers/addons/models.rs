@@ -436,6 +436,10 @@ pub struct StreamBehaviorHints {
     )]
     pub video_size: Option<u64>,
     pub filename: Option<String>,
+    #[serde(rename = "bingeGroup", default)]
+    pub binge_group: Option<String>,
+    #[serde(rename = "folderName", default)]
+    pub folder_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

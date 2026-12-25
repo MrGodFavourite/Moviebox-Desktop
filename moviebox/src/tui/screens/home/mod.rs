@@ -63,10 +63,6 @@ impl HomeLayoutTier {
             Self::Wide
         }
     }
-
-    pub(crate) fn is_compact(self) -> bool {
-        self == Self::Compact
-    }
 }
 
 pub struct LandingRows {
@@ -589,72 +585,77 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         );
         let vertical_chunks = &rows.rects;
 
-        let logo_text: &'static str = if basic_terminal || tier.is_compact() {
-            if state.is_tv_mode {
-                "█▀▄▀█ █▀█ █ █ █ █▀▀ █▀▄ █▀█ ▀▄▀\n█ ▀ █ █▄█ ▀▄▀ █ ██▄ █▄▀ █▄█ █ █TV"
-            } else {
-                "█▀▄▀█ █▀█ █ █ █ █▀▀ █▀▄ █▀█ ▀▄▀\n█ ▀ █ █▄█ ▀▄▀ █ ██▄ █▄▀ █▄█ █ █"
-            }
-        } else if state.is_tv_mode {
-            r"███╗   ███╗  ██████╗  ██╗   ██╗ ██╗ ███████╗ ██████╗   ██████╗  ██╗  ██╗
-████╗ ████║ ██╔═══██╗ ██║   ██║ ██║ ██╔════╝ ██╔══██╗ ██╔═══██╗ ╚██╗██╔╝
-██╔████╔██║ ██║   ██║ ██║   ██║ ██║ █████╗   ██████╔╝ ██║   ██║  ╚███╔╝ 
-██║╚██╔╝██║ ██║   ██║ ╚██╗ ██╔╝ ██║ ██╔══╝   ██╔══██╗ ██║   ██║  ██╔██╗ TV
-██║ ╚═╝ ██║ ╚██████╔╝  ╚████╔╝  ██║ ███████╗ ██████╔╝ ╚██████╔╝ ██╔╝ ██╗
-╚═╝     ╚═╝  ╚═════╝    ╚═══╝   ╚═╝ ╚══════╝ ╚═════╝   ╚═════╝  ╚═╝  ╚═╝"
-        } else {
-            r"███╗   ███╗  ██████╗  ██╗   ██╗ ██╗ ███████╗ ██████╗   ██████╗  ██╗  ██╗
-████╗ ████║ ██╔═══██╗ ██║   ██║ ██║ ██╔════╝ ██╔══██╗ ██╔═══██╗ ╚██╗██╔╝
-██╔████╔██║ ██║   ██║ ██║   ██║ ██║ █████╗   ██████╔╝ ██║   ██║  ╚███╔╝ 
-██║╚██╔╝██║ ██║   ██║ ╚██╗ ██╔╝ ██║ ██╔══╝   ██╔══██╗ ██║   ██║  ██╔██╗ 
-██║ ╚═╝ ██║ ╚██████╔╝  ╚████╔╝  ██║ ███████╗ ██████╔╝ ╚██████╔╝ ██╔╝ ██╗
-╚═╝     ╚═╝  ╚═════╝    ╚═══╝   ╚═╝ ╚══════╝ ╚═════╝   ╚═════╝  ╚═╝  ╚═╝"
-        };
-
+        let _ = tier;
         let logo_width: u16 = rows.logo_width;
-
         let pad = area.width.saturating_sub(logo_width) / 2;
-        let horizontal_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(pad),
-                Constraint::Length(logo_width),
-                Constraint::Min(0),
-            ])
-            .split(vertical_chunks[rows.logo]);
-
-        let version_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(pad),
-                Constraint::Length(logo_width),
-                Constraint::Min(0),
-            ])
-            .split(vertical_chunks[rows.version]);
-
-        let update_active = (state.update_available.is_some()
-            && state.input_mode != InputMode::Editing)
-            || state.is_updating;
-        let modal_active = state.has_active_modal() || state.show_settings_popup || update_active;
-        let logo_style = if modal_active {
-            theme.overlay0
-        } else {
-            theme.title
+        let header_area = Rect {
+            x: area.x + pad,
+            y: vertical_chunks[rows.logo].y,
+            width: logo_width,
+            height: 1,
         };
-        let title_art = Paragraph::new(logo_text)
-            .alignment(Alignment::Left)
-            .style(logo_style);
-        frame.render_widget(title_art, horizontal_chunks[1]);
+        let divider_area = Rect {
+            x: area.x + pad,
+            y: vertical_chunks[rows.version].y,
+            width: logo_width,
+            height: 1,
+        };
 
-        let version_style = if modal_active {
+        let modal_active = state.has_active_modal() || state.show_settings_popup;
+
+        let brand_label = if state.is_tv_mode {
+            "MOVIEBOX TV"
+        } else {
+            "MOVIEBOX"
+        };
+        let ver_pill = format!(" [ v{} ] ", env!("CARGO_PKG_VERSION"));
+        let status_label = format!(
+            "{} · ONLINE",
+            state.active_provider.label().to_ascii_uppercase()
+        );
+        let brand_style = if modal_active {
             theme.muted
         } else {
-            theme.text_dim
+            theme.title.add_modifier(Modifier::BOLD)
         };
-        let version = Paragraph::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-            .alignment(Alignment::Right)
-            .style(version_style);
-        frame.render_widget(version, version_chunks[1]);
+        let ver_style = if modal_active {
+            theme.muted
+        } else if basic_terminal {
+            theme.teal
+        } else {
+            Style::default()
+                .fg(theme.accent.fg.unwrap_or(ratatui::style::Color::Cyan))
+                .bg(theme.surface0_color())
+                .add_modifier(Modifier::BOLD)
+        };
+        let status_style = if modal_active {
+            theme.muted
+        } else {
+            theme.teal.add_modifier(Modifier::BOLD)
+        };
+        let left_w = crate::tui::text::width(brand_label) + 1 + crate::tui::text::width(&ver_pill);
+        let right_w = crate::tui::text::width(&status_label);
+        let mut header_spans = vec![
+            Span::styled(brand_label, brand_style),
+            Span::raw(" "),
+            Span::styled(ver_pill, ver_style),
+        ];
+        if (logo_width as usize) > left_w + right_w + 2 {
+            let gap = (logo_width as usize).saturating_sub(left_w + right_w);
+            header_spans.push(Span::raw(" ".repeat(gap)));
+            header_spans.push(Span::styled(status_label, status_style));
+        }
+        frame.render_widget(Paragraph::new(Line::from(header_spans)), header_area);
+
+        // Sleek cyan accent divider line directly under compact header (Suggestion 4)
+        let div_char = if basic_terminal { "-" } else { "━" };
+        let div_line = div_char.repeat(logo_width as usize);
+        let div_style = if modal_active {
+            theme.muted
+        } else {
+            theme.border_focus
+        };
+        frame.render_widget(Paragraph::new(Span::styled(div_line, div_style)), divider_area);
 
         let card_width = search_deck_width(area, state, true);
         let card_x = area.x + area.width.saturating_sub(card_width) / 2;
@@ -667,7 +668,6 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
 
         if !state.tv_config_popup
             && !state.addon_manager_popup
-            && !update_active
             && !state.show_settings_popup
             && !state.show_help
         {
@@ -680,7 +680,6 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         if state.landing_deck_visible()
             && !state.tv_config_popup
             && !state.addon_manager_popup
-            && !update_active
             && !state.show_settings_popup
         {
             render_landing_deck(frame, vertical_chunks[rows.favorites], state, theme);
@@ -688,7 +687,6 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             && !state.tv_config_popup
             && !state.addon_manager_popup
             && !suggestions_open
-            && !update_active
             && !state.show_settings_popup
             && area.height >= 26
         {
@@ -808,6 +806,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                                         y: p_area.y,
                                         w: p_area.width,
                                         h: p_area.height,
+                                        kind: if is_selected && !is_editing { 1 } else { 0 },
                                     },
                                 );
                             }

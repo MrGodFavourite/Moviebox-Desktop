@@ -103,22 +103,6 @@ pub fn supports_headers(kind: PlayerKind, headers: &[(String, String)]) -> bool 
     }
 }
 
-pub fn header_capable_players() -> &'static [PlayerKind] {
-    #[cfg(target_os = "macos")]
-    {
-        &[
-            PlayerKind::Mpv,
-            PlayerKind::Iina,
-            PlayerKind::Vlc,
-            PlayerKind::AndroidIntent,
-        ]
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        &[PlayerKind::Mpv, PlayerKind::Vlc, PlayerKind::AndroidIntent]
-    }
-}
-
 pub fn is_dash_url(url: &str) -> bool {
     let clean = url
         .split('#')
@@ -201,12 +185,6 @@ pub fn command(
         PlayerKind::Vlc => vlc_command(url, subtitle, headers, window, resume_seconds, max_height),
         PlayerKind::AndroidIntent => {
             let mut cmd = android_intent_command(url, subtitle, headers);
-            if let Some(sub) = subtitle {
-                cmd.env("MOVIEBOX_PLAYBACK_SUBTITLE", sub);
-            }
-            if let Some(secs) = resume_seconds.filter(|&s| s > 0) {
-                cmd.env("MOVIEBOX_RESUME_SECONDS", secs.to_string());
-            }
             if let Some((provider, subject_id, season, episode)) = tracker
                 && let Some(state_file) =
                     tracker::state_file_path(provider, subject_id, season, episode)
@@ -558,15 +536,10 @@ fn mpv_command(
     command.arg(format!("{prefix}demuxer-max-back-bytes={back_bytes}"));
     command.arg(format!("{prefix}demuxer-readahead-secs=120"));
     command.arg(format!("{prefix}demuxer-lavf-buffersize=1048576"));
-    command.arg(format!("{prefix}demuxer-lavf-probesize=1048576"));
-    command.arg(format!("{prefix}demuxer-lavf-analyzeduration=2"));
     command.arg(format!("{prefix}stream-buffer-size=4M"));
     if is_dash {
         command.arg(format!("{prefix}ytdl=yes"));
         command.arg(format!("{prefix}force-seekable=yes"));
-        if !iina {
-            command.arg(format!("{prefix}ytdl-raw-options-append=ignore-config="));
-        }
     } else {
         command.arg(format!("{prefix}ytdl=no"));
     }

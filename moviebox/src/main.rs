@@ -1,9 +1,5 @@
 use moviebox_tui::tui::app::App;
 
-#[cfg(not(target_os = "android"))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 struct TerminalGuard;
 
 fn restore_terminal() {
@@ -50,15 +46,6 @@ fn purge_stale_subtitles() {
     });
 }
 
-#[cfg(not(target_os = "android"))]
-fn purge_stale_update_artifacts() {
-    tokio::task::spawn_blocking(|| {
-        if let Ok(current_exe) = std::env::current_exe() {
-            moviebox_tui::updater::apply::cleanup_stale_update_artifacts(&current_exe);
-        }
-    });
-}
-
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
@@ -69,12 +56,13 @@ fn main() -> std::io::Result<()> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
         .unwrap_or(2);
-    tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
         .worker_threads(workers)
         .max_blocking_threads(8)
-        .enable_all()
-        .build()?
-        .block_on(async_main())
+        .enable_all();
+    let rt = builder.build()?;
+    rt.block_on(async_main())
 }
 
 async fn async_main() -> std::io::Result<()> {
@@ -149,7 +137,7 @@ async fn async_main() -> std::io::Result<()> {
 
     let stdout = std::io::stdout();
     let backend = ratatui_crossterm::CrosstermBackend::new(std::io::BufWriter::with_capacity(
-        262_144, stdout,
+        65_536, stdout,
     ));
     let mut terminal = ratatui::Terminal::new(backend)?;
     crossterm::terminal::enable_raw_mode()?;
@@ -172,8 +160,7 @@ async fn async_main() -> std::io::Result<()> {
 
     moviebox_tui::cache::clean_old_cache_background();
     purge_stale_subtitles();
-    #[cfg(not(target_os = "android"))]
-    purge_stale_update_artifacts();
+    tokio::task::spawn_blocking(moviebox_tui::download::sweep_stale_partials);
 
     let mut app = App::new();
     if let Err(err) = app.run(&mut terminal).await {

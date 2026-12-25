@@ -570,6 +570,7 @@ impl App {
                 if self.current_subject_provider() == ProviderKind::FourKHdHub
                     || self.current_subject_provider() == ProviderKind::Addons
                     || self.current_subject_provider() == ProviderKind::Dramachi
+                    || self.current_subject_provider() == ProviderKind::MxPlayer
                     || self.current_subject_provider().is_bdix()
                 {
                     if let Some(release) = self.get_selected_release() {
@@ -593,6 +594,7 @@ impl App {
                         );
                         let client = if release.provider == ProviderKind::Addons
                             || release.provider == ProviderKind::Dramachi
+                            || release.provider == ProviderKind::MxPlayer
                             || release.provider == ProviderKind::BdixCircleFtp
                             || release.provider == ProviderKind::BdixDhakaFlix
                         {
@@ -864,9 +866,14 @@ impl App {
 
             Action::UpdateDownload(prog, stat) => {
                 if self.state.download_progress != prog || self.state.download_status != stat {
+                    let pct_changed = self.state.download_progress.map(f64::floor)
+                        != prog.map(f64::floor);
                     self.state.download_progress = prog;
                     self.state.download_status = stat;
                     self.state.dirty = true;
+                    if pct_changed {
+                        self.state.native_dirty = true;
+                    }
                 }
             }
             Action::DownloadCompleted(path) => {

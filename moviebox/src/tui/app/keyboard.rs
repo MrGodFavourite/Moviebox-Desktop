@@ -9,7 +9,8 @@ impl App {
     pub(super) async fn handle_key(&mut self, key: KeyEvent) -> Option<()> {
         use crossterm::event::{KeyCode, KeyModifiers};
 
-        if self.state.is_updating {
+        if key.code == KeyCode::F(12) && self.state.native_ui {
+            self.run_native_commands();
             return None;
         }
         if self.state.show_help {
@@ -120,61 +121,6 @@ impl App {
             return None;
         }
 
-        if self.state.input_mode != InputMode::Editing {
-            if let Some((version, _)) = &self.state.update_available {
-                let env = std::env::current_exe()
-                    .as_deref()
-                    .map(crate::updater::apply::detect_environment)
-                    .unwrap_or(crate::updater::apply::InstallationEnvironment::DirectReplace);
-
-                match key.code {
-                    KeyCode::Char('u') | KeyCode::Char('U')
-                        if matches!(
-                            env,
-                            crate::updater::apply::InstallationEnvironment::DirectReplace
-                                | crate::updater::apply::InstallationEnvironment::WindowsHelper
-                        ) =>
-                    {
-                        self.action_sender.send(Action::StartSelfUpdate).ok();
-                        return None;
-                    }
-                    KeyCode::Char('b') | KeyCode::Char('B')
-                        if env == crate::updater::apply::InstallationEnvironment::Homebrew =>
-                    {
-                        self.state.notify(
-                            crate::tui::overlay::NotificationKind::Info,
-                            "Homebrew Update",
-                            "Installed via Homebrew.",
-                        );
-                        self.state.update_available = None;
-                        return None;
-                    }
-                    KeyCode::Char('s') | KeyCode::Char('S')
-                        if env == crate::updater::apply::InstallationEnvironment::Scoop =>
-                    {
-                        self.state.notify(
-                            crate::tui::overlay::NotificationKind::Info,
-                            "Scoop Update",
-                            "Installed via Scoop.",
-                        );
-                        self.state.update_available = None;
-                        return None;
-                    }
-                    KeyCode::Char('o') | KeyCode::Char('O') => {
-                        let url = crate::updater::check::release_tag_url(version);
-                        let _ = crate::net::open_external_url(&url);
-                        self.state.update_available = None;
-                        return None;
-                    }
-                    KeyCode::Esc => {
-                        self.state.update_available = None;
-                        return None;
-                    }
-                    _ => {}
-                }
-                return None;
-            }
-        }
         if self.state.show_provider_popup {
             let available = self.state.available_providers();
             let total_count = available.len();
@@ -1364,12 +1310,36 @@ impl App {
                                 self.state.cycle_addon_filter(true);
                             }
                         }
+                        KeyCode::Char('b') => {
+                            if !self.state.subtitle_popup
+                                && !self.state.player_picker_popup
+                                && !self.state.is_download_subtitle_popup
+                            {
+                                self.state.cycle_badge_filter(true);
+                                let label = self.state.stream_badge_filter.label();
+                                self.state
+                                    .set_status_default(format!("Badge filter: {label}"));
+                            }
+                        }
+                        KeyCode::Char('B') => {
+                            if !self.state.subtitle_popup
+                                && !self.state.player_picker_popup
+                                && !self.state.is_download_subtitle_popup
+                            {
+                                self.state.cycle_badge_filter(false);
+                                let label = self.state.stream_badge_filter.label();
+                                self.state
+                                    .set_status_default(format!("Badge filter: {label}"));
+                            }
+                        }
                         KeyCode::Char('0') => {
                             if !self.state.subtitle_popup
                                 && !self.state.player_picker_popup
                                 && !self.state.is_download_subtitle_popup
                             {
                                 self.state.set_addon_filter(None);
+                                self.state
+                                    .set_badge_filter(crate::tui::state::StreamBadgeFilter::All);
                             }
                         }
                         KeyCode::Char(c @ '1'..='9') => {
@@ -1577,46 +1547,6 @@ mod tests {
         assert_eq!(notif.message, "Removed: History Movie");
     }
 
-    #[tokio::test]
-    async fn test_update_modal_keystroke_isolation() {
-        let mut app = App::new();
-        app.state.active_screen = crate::tui::state::Screen::Home;
-        app.state.input_mode = InputMode::Normal;
-        app.state.update_available = Some(("2.0.0".to_string(), "Notes".to_string()));
-        app.state.search_results = vec![
-            crate::models::SearchResult {
-                id: "1".to_string(),
-                title: "Movie 1".to_string(),
-                stype: 1,
-                release_year: "2020".to_string(),
-                provider: crate::models::ProviderKind::MovieBox,
-                cover_url: None,
-                season: 0,
-                episode: 0,
-            },
-            crate::models::SearchResult {
-                id: "2".to_string(),
-                title: "Movie 2".to_string(),
-                stype: 1,
-                release_year: "2021".to_string(),
-                provider: crate::models::ProviderKind::MovieBox,
-                cover_url: None,
-                season: 0,
-                episode: 0,
-            },
-        ];
-        app.state.search_list_state.select(Some(0));
-
-        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::empty()))
-            .await;
-        assert_eq!(app.state.search_list_state.selected(), Some(0));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
-            .await;
-        assert!(app.state.update_available.is_none());
-        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::empty()))
-            .await;
-        assert_eq!(app.state.search_list_state.selected(), Some(1));
-    }
     #[tokio::test]
     async fn test_normal_mode_c_clears_search_and_results() {
         let mut app = App::new();

@@ -395,6 +395,7 @@ pub fn build_signed_headers_with_options(
     headers
 }
 
+#[cfg(test)]
 pub(crate) fn generate_client_info_and_ua() -> (String, String) {
     generate_client_info_and_ua_for_region(&crate::config::resolved_moviebox_region(None))
 }
@@ -404,20 +405,29 @@ pub(crate) fn generate_client_info_and_ua_for_region(region: &str) -> (String, S
     let mut rng = rand::rng();
 
     let android_versions = [
-        ("9", "PQ3A.190605.03081104"),
-        ("10", "QP1A.191005.007.A3"),
         ("11", "RP1A.200720.011"),
-        ("12", "S1B.220414.015"),
+        ("12", "SP1A.210812.016"),
         ("13", "TQ2A.230405.003"),
+        ("13", "TQ3A.230805.001"),
+        ("14", "UP1A.231005.007"),
+        ("14", "AP2A.240805.005"),
+        ("15", "AP3A.241005.015"),
     ];
     let redmi_devices = [
+        ("SM-S918B", "Samsung"),
+        ("SM-A546E", "Samsung"),
+        ("SM-M346B", "Samsung"),
+        ("Pixel 7", "Google"),
+        ("Pixel 8", "Google"),
+        ("CPH2449", "OnePlus"),
+        ("NE2215", "OnePlus"),
+        ("23049PCD8G", "Xiaomi"),
         ("23078RKD5C", "Redmi"),
-        ("2201117TY", "Redmi"),
-        ("2201117TG", "Redmi"),
         ("22101316G", "Redmi"),
-        ("21121210G", "Redmi"),
-        ("M2012K11AG", "Redmi"),
-        ("M2007J20CG", "Redmi"),
+        ("2311DRK48G", "POCO"),
+        ("A065", "Nothing"),
+        ("RMX3741", "realme"),
+        ("XT2343-2", "motorola"),
     ];
     let version_codes = [50020130, 50020131, 50020132, 50020133];
     let network_types = ["NETWORK_WIFI", "NETWORK_MOBILE"];

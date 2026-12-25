@@ -83,17 +83,6 @@ impl FourKHdHubClient {
         })
     }
 
-    pub async fn health_check(&self) -> Result<(), FourKHdHubError> {
-        let response = self.client.get(self.base_url.clone()).send().await?;
-        if !response.status().is_success() {
-            return Err(FourKHdHubError::Parse(format!(
-                "health check returned {}",
-                response.status()
-            )));
-        }
-        Ok(())
-    }
-
     pub async fn search(&self, query: &str) -> Result<Vec<CatalogItem>, FourKHdHubError> {
         let mut url = self.base_url.clone();
         url.query_pairs_mut().append_pair("s", query);

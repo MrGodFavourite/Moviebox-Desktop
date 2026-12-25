@@ -16,6 +16,7 @@ pub fn resolution_label(resolution: i64) -> &'static str {
         480 | 576 => "480p",
         360 => "360p",
         _ if resolution > 0 => "HD",
+        0 => "?",
         _ => "SD",
     }
 }
@@ -37,6 +38,7 @@ pub fn resolution_badge_spans<'a>(
                 480 | 540 | 576 => "[480p]",
                 360 => "[360p]",
                 _ if resolution > 0 => "[HD]",
+                0 => "[?]",
                 _ => "[SD]",
             };
             return vec![
@@ -53,6 +55,7 @@ pub fn resolution_badge_spans<'a>(
             480 | 540 | 576 => " 480p  ",
             360 => " 360p  ",
             _ if resolution > 0 => "  HD   ",
+            0 => "   ?   ",
             _ => "  SD   ",
         };
         let badge_bg = theme.surface0_color();
@@ -72,6 +75,7 @@ pub fn resolution_badge_spans<'a>(
             480 | 540 | 576 => ("[480p]", theme.text_dim.add_modifier(Modifier::BOLD)),
             360 => ("[360p]", theme.text_dim.add_modifier(Modifier::BOLD)),
             _ if resolution > 0 => ("[HD]", theme.text.add_modifier(Modifier::BOLD)),
+            0 => ("[?]", theme.text_dim),
             _ => ("[SD]", theme.text_dim),
         };
         return vec![Span::styled(format!("{:<7}", label), style), Span::raw(" ")];
@@ -91,33 +95,36 @@ pub fn resolution_badge_spans<'a>(
             }
         }
         2160 | 4320 => {
-            let accent_color = theme.rating.fg.unwrap_or(theme.base);
+            let pill_bg = ratatui::style::Color::Rgb(8, 145, 178);
+            let pill_fg = ratatui::style::Color::Rgb(255, 255, 255);
             if is_selected {
-                (accent_color, selected_fg, "  4K   ")
+                (ratatui::style::Color::Rgb(6, 182, 212), selected_fg, "  4K   ")
             } else if is_light {
-                (theme.surface2_color(), accent_color, "  4K   ")
+                (theme.surface2_color(), pill_bg, "  4K   ")
             } else {
-                (theme.surface1_color(), accent_color, "  4K   ")
+                (pill_bg, pill_fg, "  4K   ")
             }
         }
         1080 => {
-            let accent_color = theme.sapphire.fg.unwrap_or(theme.base);
+            let pill_bg = ratatui::style::Color::Rgb(14, 116, 144);
+            let pill_fg = ratatui::style::Color::Rgb(255, 255, 255);
             if is_selected {
-                (accent_color, selected_fg, " 1080p ")
+                (ratatui::style::Color::Rgb(56, 189, 248), selected_fg, " 1080p ")
             } else if is_light {
-                (theme.surface2_color(), accent_color, " 1080p ")
+                (theme.surface2_color(), pill_bg, " 1080p ")
             } else {
-                (theme.surface1_color(), accent_color, " 1080p ")
+                (pill_bg, pill_fg, " 1080p ")
             }
         }
         720 => {
-            let accent_color = theme.teal.fg.unwrap_or(theme.base);
+            let pill_bg = ratatui::style::Color::Rgb(21, 94, 117);
+            let pill_fg = ratatui::style::Color::Rgb(224, 242, 254);
             if is_selected {
-                (accent_color, selected_fg, " 720p  ")
+                (theme.teal.fg.unwrap_or(theme.base), selected_fg, " 720p  ")
             } else if is_light {
-                (theme.surface2_color(), accent_color, " 720p  ")
+                (theme.surface2_color(), pill_bg, " 720p  ")
             } else {
-                (theme.surface1_color(), accent_color, " 720p  ")
+                (pill_bg, pill_fg, " 720p  ")
             }
         }
         480 | 540 | 576 => (
@@ -161,6 +168,7 @@ pub fn provider_origin_tag(provider: ProviderKind) -> &'static str {
         ProviderKind::BdixDhakaFlix => "[DhakaFlix]",
         ProviderKind::Addons => "[Addon]",
         ProviderKind::Dramachi => "[Dramachi]",
+        ProviderKind::MxPlayer => "[MX]",
     }
 }
 
@@ -183,6 +191,7 @@ pub fn provider_badge_span<'a>(
             ProviderKind::BdixDhakaFlix => theme.sapphire,
             ProviderKind::Addons => theme.accent,
             ProviderKind::Dramachi => theme.rosewater,
+            ProviderKind::MxPlayer => theme.rosewater,
         };
         Span::styled(tag, style)
     }
@@ -420,6 +429,334 @@ pub fn render_media_tag_spans<'a>(
     spans
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NuvioBadgeSet {
+    pub cached: bool,
+    pub resolution: i64,
+    pub hdr: Option<&'static str>,
+    pub audio: Option<&'static str>,
+    pub channels: Option<&'static str>,
+    pub codec: Option<&'static str>,
+    pub bit_depth: Option<&'static str>,
+    pub source: Option<&'static str>,
+    pub warning: Option<&'static str>,
+    pub size: Option<String>,
+    pub language: Option<String>,
+}
+
+pub fn extract_nuvio_badges(release: &crate::providers::models::Release) -> NuvioBadgeSet {
+    let source_label = release.source_label();
+    let codec_hint = release.codec.as_deref().unwrap_or("");
+    let combined = format!("{} {} {}", release.filename, source_label, codec_hint);
+    let lower = combined.to_ascii_lowercase();
+
+    let cached = combined.contains('⚡')
+        || lower.contains("cached")
+        || lower.contains("instant")
+        || lower.contains("[rd+]")
+        || lower.contains("[tb+]")
+        || lower.contains("[ad+]")
+        || lower.contains("[pm+]")
+        || lower.contains("[ed+]")
+        || lower.contains("rd+")
+        || lower.contains("tb+")
+        || lower.contains("ad+")
+        || lower.contains("pm+");
+
+    let base_tags = extract_media_tags(&combined, codec_hint);
+
+    let hdr = if lower.contains("dolby vision")
+        || lower.contains("dolbyvision")
+        || lower.contains("dovi")
+        || lower.contains("dv+hdr")
+        || lower.contains("hdr+dv")
+        || lower.contains(".dv.")
+        || lower.contains(" dv ")
+        || lower.contains("-dv")
+        || lower.contains("|dv")
+    {
+        if lower.contains("hdr10+") || lower.contains("hdr10plus") {
+            Some("DV·HDR10+")
+        } else if lower.contains("hdr") {
+            Some("DV·HDR")
+        } else {
+            Some("DV")
+        }
+    } else if lower.contains("hdr10+") || lower.contains("hdr10plus") {
+        Some("HDR10+")
+    } else if lower.contains("hdr10") {
+        Some("HDR10")
+    } else if lower.contains("hlg") {
+        Some("HLG")
+    } else {
+        base_tags.hdr
+    };
+
+    let audio = if lower.contains("atmos") {
+        Some("ATMOS")
+    } else if lower.contains("truehd") || lower.contains("true-hd") {
+        Some("TrueHD")
+    } else if lower.contains("dts-hd") || lower.contains("dtshd") || lower.contains("dts:x") || lower.contains("dtsx") {
+        Some("DTS-HD")
+    } else if lower.contains("dts") {
+        Some("DTS")
+    } else if lower.contains("ddp") || lower.contains("dd+") || lower.contains("eac3") || lower.contains("e-ac-3") {
+        Some("DD+")
+    } else if lower.contains("ac3") || lower.contains("dd5.1") {
+        Some("DD")
+    } else if lower.contains("aac") {
+        Some("AAC")
+    } else {
+        None
+    };
+
+    let channels = if lower.contains("7.1") {
+        Some("7.1")
+    } else if lower.contains("5.1") || lower.contains("ddp5.1") || lower.contains("dd5.1") {
+        Some("5.1")
+    } else if lower.contains("2.0") {
+        Some("2.0")
+    } else {
+        None
+    };
+
+    let bit_depth = if lower.contains("12bit") || lower.contains("12-bit") {
+        Some("12bit")
+    } else if lower.contains("10bit") || lower.contains("10-bit") {
+        Some("10bit")
+    } else {
+        None
+    };
+
+    let warning = if lower.contains("hdcam") || lower.contains("camrip") || lower.contains(".cam.") {
+        Some("CAM")
+    } else if lower.contains("telesync") || lower.contains("hdts") || lower.contains(".ts.") {
+        Some("TS")
+    } else {
+        None
+    };
+
+    let source = if warning.is_some() {
+        None
+    } else {
+        base_tags.source
+    };
+
+    let size = release
+        .size_bytes
+        .filter(|&b| b > 0)
+        .map(|b| crate::tui::text::format_file_size(b as f64));
+
+    let language = release
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::providers::fourkhdhub::parser::detect_language(&release.filename));
+
+    NuvioBadgeSet {
+        cached,
+        resolution: release.resolution_i64(),
+        hdr,
+        audio,
+        channels,
+        codec: base_tags.codec,
+        bit_depth,
+        source,
+        warning,
+        size,
+        language,
+    }
+}
+
+fn nuvio_pill<'a>(
+    label: String,
+    accent: ratatui::style::Color,
+    filled: bool,
+    theme: &'a Theme,
+    basic_terminal: bool,
+    modal_active: bool,
+) -> Vec<Span<'a>> {
+    if modal_active {
+        let text = if basic_terminal {
+            format!("[{label}]")
+        } else {
+            format!(" {label} ")
+        };
+        return vec![
+            Span::styled(
+                text,
+                Style::default()
+                    .bg(theme.surface0_color())
+                    .fg(theme.muted.fg.unwrap_or(theme.base)),
+            ),
+            Span::raw(" "),
+        ];
+    }
+    if basic_terminal {
+        return vec![
+            Span::styled(
+                format!("[{label}]"),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ];
+    }
+    let style = if filled {
+        Style::default()
+            .bg(accent)
+            .fg(theme.crust_color())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        let bg = if theme.is_light {
+            theme.surface2_color()
+        } else {
+            theme.surface1_color()
+        };
+        Style::default()
+            .bg(bg)
+            .fg(accent)
+            .add_modifier(Modifier::BOLD)
+    };
+    vec![Span::styled(format!(" {label} "), style), Span::raw(" ")]
+}
+
+/// Renders a Nuvio-style row of color-coded media badge pills for a stream.
+pub fn render_nuvio_badge_bar<'a>(
+    badges: &NuvioBadgeSet,
+    theme: &'a Theme,
+    basic_terminal: bool,
+    modal_active: bool,
+) -> Vec<Span<'a>> {
+    let mut spans = Vec::new();
+    let gold = theme.rating.fg.unwrap_or(theme.base);
+    let green = theme.success.fg.unwrap_or(theme.base);
+    let blue = theme.sapphire.fg.unwrap_or(theme.base);
+    let teal = theme.teal.fg.unwrap_or(theme.base);
+    let lavender = theme.lavender.fg.unwrap_or(theme.base);
+    let rose = theme.rosewater.fg.unwrap_or(theme.base);
+    let red = theme.error.fg.unwrap_or(theme.base);
+    let neutral = theme.text.fg.unwrap_or(theme.base);
+
+    if badges.cached {
+        let lbl = if basic_terminal {
+            "CACHED".to_string()
+        } else {
+            "⚡ CACHED".to_string()
+        };
+        spans.extend(nuvio_pill(lbl, green, true, theme, basic_terminal, modal_active));
+    }
+
+    if let Some(warn) = badges.warning {
+        spans.extend(nuvio_pill(
+            warn.to_string(),
+            red,
+            true,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    let res_label = resolution_label(badges.resolution);
+    if res_label != "?" {
+        let (res_color, filled) = match badges.resolution {
+            2160 | 4320 => (gold, true),
+            1080 => (blue, false),
+            720 => (teal, false),
+            -1 => (lavender, false),
+            _ => (neutral, false),
+        };
+        spans.extend(nuvio_pill(
+            res_label.to_string(),
+            res_color,
+            filled,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    if let Some(hdr) = badges.hdr {
+        spans.extend(nuvio_pill(
+            hdr.to_string(),
+            gold,
+            false,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    if let Some(audio) = badges.audio {
+        let is_premium = audio == "ATMOS" || audio == "TrueHD";
+        spans.extend(nuvio_pill(
+            audio.to_string(),
+            if is_premium { gold } else { blue },
+            false,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    if let Some(ch) = badges.channels {
+        spans.extend(nuvio_pill(
+            ch.to_string(),
+            blue,
+            false,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    if let Some(source) = badges.source {
+        let is_remux = source.contains("REMUX");
+        spans.extend(nuvio_pill(
+            source.to_string(),
+            if is_remux { gold } else { lavender },
+            is_remux,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    if let Some(codec) = badges.codec {
+        let label = match badges.bit_depth {
+            Some(bits) => format!("{codec} {bits}"),
+            None => codec.to_string(),
+        };
+        spans.extend(nuvio_pill(label, teal, false, theme, basic_terminal, modal_active));
+    }
+
+    if let Some(size) = &badges.size {
+        spans.extend(nuvio_pill(
+            size.clone(),
+            neutral,
+            false,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    if let Some(lang) = &badges.language {
+        spans.extend(nuvio_pill(
+            lang.clone(),
+            rose,
+            false,
+            theme,
+            basic_terminal,
+            modal_active,
+        ));
+    }
+
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,7 +785,7 @@ mod tests {
     #[test]
     fn test_extract_media_tags_imax_and_web_types() {
         let imax = extract_media_tags("Movie.2024.IMAX.1080p.WEB-DL.DDP5.1.x265", "");
-        assert_eq!(imax.source, Some("IMAX WEB-DL"));
+        assert_eq!(imax.source, Some("WEB-DL IMAX"));
         let webrip = extract_media_tags("Movie.2024.1080p.WEBRip.x264", "");
         assert_eq!(webrip.source, Some("WEBRip"));
         let plain = extract_media_tags("Movie 2024 1080p", "");
@@ -518,7 +855,7 @@ mod tests {
         assert_eq!(resolution_label(480), "480p");
         assert_eq!(resolution_label(576), "480p");
         assert_eq!(resolution_label(360), "360p");
-        assert_eq!(resolution_label(0), "SD");
+        assert_eq!(resolution_label(0), "?");
     }
     #[test]
     fn test_render_media_tag_spans() {

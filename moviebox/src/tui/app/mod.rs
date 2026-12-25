@@ -10,6 +10,7 @@ mod download;
 mod favorites;
 mod keyboard;
 mod mouse;
+mod native_ui;
 mod navigation;
 mod playback;
 mod requests;
@@ -93,14 +94,6 @@ impl RequestTaskHandles {
         self.search = Some(tokio::spawn(future));
     }
 
-    pub fn spawn_details<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.cancel_details();
-        self.details = Some(tokio::spawn(future));
-    }
-
     pub fn spawn_streams<F>(&mut self, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -115,38 +108,6 @@ impl RequestTaskHandles {
     {
         self.cancel_suggest();
         self.suggest = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_homepage<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.cancel_homepage();
-        self.homepage = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_download<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.cancel_download();
-        self.download = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_stream_pool_init<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.cancel_stream_pool_init();
-        self.stream_pool_init = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_episode_prefetch<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.cancel_episode_prefetch();
-        self.episode_prefetch = Some(tokio::spawn(future));
     }
 
     pub fn spawn_playback_resolve<F>(&mut self, future: F)
@@ -207,6 +168,7 @@ impl App {
         state.moviebox_extended_compat = config.moviebox_extended_compat;
         state.fourkhdhub_enabled = config.fourkhdhub_enabled;
         state.dramachi_enabled = config.dramachi_enabled;
+        state.mxplayer_enabled = config.mxplayer_enabled;
         state.bdix_circleftp_enabled = config.bdix_circleftp_enabled;
         state.bdix_dhakaflix_enabled = config.bdix_dhakaflix_enabled;
         state.bdix_probed = config.bdix_probed;
@@ -318,10 +280,6 @@ impl App {
         &self.state
     }
 
-    pub fn state_mut(&mut self) -> &mut AppState {
-        &mut self.state
-    }
-
     fn request_context(&self) -> RequestContext {
         RequestContext {
             provider: self.state.active_provider,
@@ -356,6 +314,7 @@ impl App {
             moviebox_extended_compat: self.state.moviebox_extended_compat,
             fourkhdhub_enabled: self.state.fourkhdhub_enabled,
             dramachi_enabled: self.state.dramachi_enabled,
+            mxplayer_enabled: self.state.mxplayer_enabled,
             bdix_circleftp_enabled: self.state.bdix_circleftp_enabled,
             bdix_dhakaflix_enabled: self.state.bdix_dhakaflix_enabled,
             bdix_probed: self.state.bdix_probed,

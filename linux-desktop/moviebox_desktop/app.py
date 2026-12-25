@@ -153,6 +153,7 @@ class MovieBoxDesktopApp(Gtk.Window):
             on_toggle_topbar=self.toggle_topbar,
             on_toggle_fullscreen=self.toggle_fullscreen,
             on_exit_app=self.close,
+            config_dir=self.config_dir,
         )
 
         self._refresh_player_button()

@@ -14,7 +14,7 @@ const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
 const CHUNK_IDLE_TIMEOUT_SECS: u64 = 60;
 const WATCHDOG_IDLE_SECS: u64 = 21_600;
 // Bigger ranges mean far fewer round trips per segment (was 95 KiB).
-const DASH_RANGE_CHUNK_BYTES: usize = 256 * 1024;
+const DASH_RANGE_CHUNK_BYTES: usize = 512 * 1024;
 #[cfg(not(target_os = "android"))]
 const MAX_CACHED_SEGMENTS: usize = 24;
 #[cfg(not(target_os = "android"))]
@@ -68,13 +68,57 @@ impl SegmentCache {
         false
     }
 
+    fn max_cache_bytes() -> usize {
+        static MAX_BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            if let Ok(raw) = std::env::var("MOVIEBOX_PROXY_MAX_CACHE_MB")
+                && let Ok(mb) = raw.trim().parse::<usize>()
+                && mb >= 4
+            {
+                return mb.saturating_mul(1024 * 1024);
+            }
+            #[cfg(target_os = "android")]
+            {
+                if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+                    for line in meminfo.lines() {
+                        if let Some(rest) = line.strip_prefix("MemTotal:") {
+                            if let Some(kb) = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|s| s.parse::<u64>().ok())
+                            {
+                                let mb = kb / 1024;
+                                if mb <= 1536 {
+                                    return 16 * 1024 * 1024;
+                                } else if mb <= 2560 {
+                                    return 32 * 1024 * 1024;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            MAX_CACHED_SEGMENTS * MAX_SEGMENT_BYTES
+        });
+        *MAX_BYTES
+    }
+
     fn insert(&self, url: String, content_type: String, data: Arc<[u8]>) {
+        let budget = Self::max_cache_bytes();
+        if data.len() > budget {
+            return;
+        }
         if let Ok(mut lock) = self.completed.lock() {
             if lock.iter().any(|(u, _, _)| u == &url) {
                 return;
             }
-            if lock.len() >= MAX_CACHED_SEGMENTS {
-                lock.pop_front();
+            let mut used: usize = lock.iter().map(|(_, _, b)| b.len()).sum();
+            while (lock.len() >= MAX_CACHED_SEGMENTS || used.saturating_add(data.len()) > budget)
+                && !lock.is_empty()
+            {
+                if let Some((_, _, evicted)) = lock.pop_front() {
+                    used = used.saturating_sub(evicted.len());
+                }
             }
             lock.push_back((url, content_type, data));
         }
@@ -732,49 +776,20 @@ async fn handle_connection(
             }
         }
 
-        let build_req = |override_ua: Option<&str>,
-                         drop_origin: bool,
-                         override_referer: Option<&str>| {
-            let mut req = match method {
-                "HEAD" => client.head(&target_url),
-                _ => client.get(&target_url),
-            };
-            let mut has_ua = false;
-            let mut has_ref = false;
-            for (name, val) in auth_headers {
-                if !should_forward_header(forward_all_headers, name) {
-                    continue;
-                }
-                if drop_origin && name.eq_ignore_ascii_case("origin") {
-                    continue;
-                }
-                if name.eq_ignore_ascii_case("user-agent") {
-                    has_ua = true;
-                    req = req.header(name.as_str(), override_ua.unwrap_or(val.as_str()));
-                } else if name.eq_ignore_ascii_case("referer") {
-                    has_ref = true;
-                    req = req.header(name.as_str(), override_referer.unwrap_or(val.as_str()));
-                } else {
-                    req = req.header(name.as_str(), val.as_str());
-                }
-            }
-            if !has_ua {
-                if let Some(ua) = override_ua {
-                    req = req.header("User-Agent", ua);
-                }
-            }
-            if !has_ref {
-                if let Some(referer) = override_referer {
-                    req = req.header("Referer", referer);
-                }
-            }
-            if let Some(range) = range_header.as_deref() {
-                req = req.header("Range", range);
-            }
-            req
+        let mut req = match method {
+            "HEAD" => client.head(&target_url),
+            _ => client.get(&target_url),
         };
 
-        let mut upstream_res = match build_req(None, false, None).send().await {
+        for (name, val) in auth_headers {
+            if should_forward_header(forward_all_headers, name) {
+                req = req.header(name.as_str(), val.as_str());
+            }
+        }
+        if let Some(range) = range_header {
+            req = req.header("Range", range);
+        }
+        let upstream_res = match req.send().await {
             Ok(res) => res,
             Err(e) => {
                 proxy_log(&format!("502 {method} {target_url}: {e:?}"));
@@ -789,40 +804,7 @@ async fn handle_connection(
             }
         };
 
-        // Some MovieBox CDNs (e.g. bcdnxw.hakunaymatata.com) return HTTP 427/403 when
-        // browser Referer/Origin headers are paired with a mobile app User-Agent.
-        let mut status = upstream_res.status();
-        if matches!(status.as_u16(), 403 | 427) && target_url.contains("hakunaymatata.com") {
-            const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-            let retries: &[(Option<&str>, bool, Option<&str>)] = &[
-                (Some(BROWSER_UA), false, None),
-                (Some(BROWSER_UA), true, None),
-                (Some(BROWSER_UA), true, Some("https://sportslive.wine/")),
-            ];
-            for &(ua, drop_origin, ref_override) in retries {
-                proxy_log(&format!(
-                    "retrying {} {} after HTTP {} (drop_origin={drop_origin})",
-                    method,
-                    target_url.split('?').next().unwrap_or(&target_url),
-                    status.as_u16()
-                ));
-                if let Ok(res) = build_req(ua, drop_origin, ref_override).send().await {
-                    status = res.status();
-                    upstream_res = res;
-                    if status.is_success() || status.is_redirection() {
-                        break;
-                    }
-                }
-            }
-        }
-        if !status.is_success() && !status.is_redirection() {
-            proxy_log(&format!(
-                "upstream HTTP {} for {} {}",
-                status.as_u16(),
-                method,
-                target_url.split('?').next().unwrap_or(&target_url)
-            ));
-        }
+        let status = upstream_res.status();
 
         let content_length = upstream_res
             .headers()
@@ -1127,6 +1109,11 @@ fn parse_byte_range_request(header_val: &str, total: usize) -> Option<(usize, us
     }
     let spec = header_val.trim().strip_prefix("bytes=")?;
     let (start_str, end_str) = spec.split_once('-')?;
+    // "bytes=-N" asks for the last N bytes.
+    if start_str.trim().is_empty() {
+        let suffix = end_str.trim().parse::<usize>().ok()?;
+        return (suffix > 0).then(|| (total.saturating_sub(suffix), total - 1));
+    }
     let start = start_str.trim().parse::<usize>().ok()?;
     if start >= total {
         return None;

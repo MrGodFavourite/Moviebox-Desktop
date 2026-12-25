@@ -5,8 +5,8 @@ impl App {
     pub(super) async fn handle_system(&mut self, action: Action) -> Option<()> {
         match action {
             Action::Tick => {
-                let mut needs_redraw = (self.state.is_loading || self.state.tick_count < 15)
-                    && self.state.tick_count % 5 == 0;
+                let mut needs_redraw = (self.state.is_loading && self.state.tick_count % 5 == 0)
+                    || self.state.tick_count < 15;
                 self.state.tick_count = self.state.tick_count.wrapping_add(1);
                 self.tick_torrent_notice();
                 if !self.state.notifications.is_empty() {
@@ -14,6 +14,7 @@ impl App {
                     self.state.expire_notifications();
                     if self.state.notifications.len() != before {
                         needs_redraw = true;
+                        self.state.native_dirty = true;
                     }
                 }
                 if self.state.status_timer > 0 {
@@ -21,6 +22,7 @@ impl App {
                     if self.state.status_timer == 0 {
                         self.state.status_message.clear();
                         needs_redraw = true;
+                        self.state.native_dirty = true;
                     }
                 }
                 if let Some((time, _, _)) = self.state.last_resize_time {
@@ -126,6 +128,8 @@ impl App {
                                     "Resolved {} direct stream sources (cached).",
                                     count
                                 ));
+                                self.state.dirty = true;
+                                self.state.native_dirty = true;
                             }
                         }
 
@@ -403,12 +407,12 @@ impl App {
                                 );
                             } else {
                                 self.state.streaming_enabled = enable_req;
-                                self.persist_config();
                                 if !self.state.streaming_enabled && !self.state.is_tv_mode {
                                     if self.state.tv_enabled {
                                         self.state.set_mode(crate::tui::state::AppMode::Tv);
                                     }
                                 }
+                                self.persist_config();
                             }
                         }
                         1 => {
@@ -427,12 +431,12 @@ impl App {
                                 );
                             } else {
                                 self.state.tv_enabled = enable_req;
-                                self.persist_config();
                                 if !self.state.tv_enabled && self.state.is_tv_mode {
                                     if self.state.streaming_enabled {
                                         self.state.set_mode(crate::tui::state::AppMode::Streaming);
                                     }
                                 }
+                                self.persist_config();
                             }
                         }
                         _ => {}
@@ -550,12 +554,12 @@ impl App {
                                 );
                             } else {
                                 self.state.streaming_enabled = enable_req;
-                                self.persist_config();
                                 if !self.state.streaming_enabled && !self.state.is_tv_mode {
                                     if self.state.tv_enabled {
                                         self.state.set_mode(crate::tui::state::AppMode::Tv);
                                     }
                                 }
+                                self.persist_config();
                             }
                         }
                         1 => {
@@ -574,12 +578,12 @@ impl App {
                                 );
                             } else {
                                 self.state.tv_enabled = enable_req;
-                                self.persist_config();
                                 if !self.state.tv_enabled && self.state.is_tv_mode {
                                     if self.state.streaming_enabled {
                                         self.state.set_mode(crate::tui::state::AppMode::Streaming);
                                     }
                                 }
+                                self.persist_config();
                             }
                         }
                         _ => {}
@@ -602,12 +606,6 @@ impl App {
                 crate::tui::state::SettingsCategory::StorageInfo => {
                     match self.state.settings_selected_row {
                         0 => {
-                            self.state.manual_update_check = true;
-                            self.state.notify(
-                                NotificationKind::Info,
-                                "Checking for updates",
-                                "Checking GitHub releases...",
-                            );
                             self.action_sender.send(Action::CheckForUpdates).ok();
                         }
                         1 => {
@@ -762,226 +760,16 @@ impl App {
             }
 
             Action::CheckForUpdates => {
-                let is_gui_host = std::env::var("MOVIEBOX_GUI_HOST")
-                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                if cfg!(target_os = "android") || is_gui_host {
-                    if self.state.manual_update_check {
-                        self.state.notify(
-                            NotificationKind::Info,
-                            "Updates",
-                            if is_gui_host {
-                                "Use Menu -> Check for updates to update MovieBox Desktop."
-                            } else {
-                                "Use the TV Menu -> Check for updates to update MovieBox TV."
-                            },
-                        );
-                    }
-                    return None;
-                }
-                if self.state.is_checking_updates {
-                    return None;
-                }
-                self.state.is_checking_updates = true;
-                let update_sender = self.action_sender.clone();
-                tokio::spawn(async move {
-                    let check_future = crate::updater::check_release(env!("CARGO_PKG_VERSION"));
-                    let result = match tokio::time::timeout(
-                        std::time::Duration::from_secs(15),
-                        check_future,
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => Err("update check timed out after 15 seconds".to_string()),
-                    };
-                    update_sender.send(Action::UpdateAvailable(result)).ok();
-                });
-            }
-
-            Action::UpdateAvailable(result) => {
-                self.state.is_checking_updates = false;
-                self.state.last_update_check = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                self.persist_config();
-
-                self.state
-                    .notifications
-                    .retain(|n| !n.title.eq_ignore_ascii_case("Checking for updates"));
-
-                match result {
-                    Ok(None) => {
-                        if self.state.manual_update_check {
-                            self.state.set_status_long(format!(
-                                "MovieBox-Tui is up to date (v{}).",
-                                env!("CARGO_PKG_VERSION")
-                            ));
-                            self.state.notify(
-                                NotificationKind::Success,
-                                "Up to date",
-                                format!(
-                                    "MovieBox-Tui v{} is the latest version.",
-                                    env!("CARGO_PKG_VERSION")
-                                ),
-                            );
-                        }
-                        self.state.manual_update_check = false;
-                    }
-                    Err(err) => {
-                        if self.state.manual_update_check {
-                            self.state
-                                .set_status_long(format!("Update check failed: {err}"));
-                            self.state
-                                .notify(NotificationKind::Error, "Update check failed", err);
-                        }
-                        self.state.manual_update_check = false;
-                    }
-                    Ok(Some(release)) => {
-                        self.state.manual_update_check = false;
-                        let version = release.version.clone();
-                        let notes = release.notes.clone();
-                        self.state.update_release = Some(release);
-                        if self.state.input_mode == crate::tui::state::InputMode::Editing {
-                            self.state.update_available = Some((version.clone(), notes));
-                            self.state.notify(
-                                NotificationKind::Info,
-                                "Update Available",
-                                format!(
-                                    "MovieBox-Tui v{version} is available. Exit search to view."
-                                ),
-                            );
-                        } else if self.state.is_playing || self.state.download_progress.is_some() {
-                            self.state.update_available = Some((version.clone(), notes));
-                            self.state
-                                .set_status_short(format!("Update v{version} available."));
-                        } else {
-                            self.reset_transient_overlays();
-                            self.state.update_available = Some((version, notes));
-                        }
-                    }
-                }
-            }
-
-            Action::StartSelfUpdate => {
-                if self.state.is_updating {
-                    return None;
-                }
-                if self.state.download_progress.is_some() {
-                    self.state.notify(
-                        NotificationKind::Warning,
-                        "Update Deferred",
-                        "Cannot perform in-app update while a download is active.",
-                    );
-                    return None;
-                }
-                if self.state.is_playing {
-                    self.state.notify(
-                        NotificationKind::Warning,
-                        "Update Deferred",
-                        "Cannot perform in-app update while playback is active.",
-                    );
-                    return None;
-                }
-
-                self.state.is_updating = true;
-                self.state.update_available = None;
-                self.state.update_progress_msg = Some("Starting self-update...".to_string());
-                self.state.update_target_exe = std::env::current_exe().ok();
+                let is_desktop = !cfg!(target_os = "android");
                 self.state.notify(
                     NotificationKind::Info,
-                    "Self-Update",
-                    "Downloading and verifying release...",
+                    "Updates",
+                    if is_desktop {
+                        "Press F10 -> Check for updates to update MovieBox Desktop."
+                    } else {
+                        "Use the TV Menu -> Check for updates to update MovieBox TV."
+                    },
                 );
-
-                let cached_release = self.state.update_release.clone();
-                let update_sender = self.action_sender.clone();
-                tokio::spawn(async move {
-                    let release = match cached_release {
-                        Some(r) => r,
-                        None => {
-                            match crate::updater::check_release(env!("CARGO_PKG_VERSION")).await {
-                                Ok(Some(r)) => r,
-                                Ok(None) => {
-                                    update_sender
-                                        .send(Action::SelfUpdateComplete(Err(
-                                            "Already on the latest version.".to_string(),
-                                        )))
-                                        .ok();
-                                    return;
-                                }
-                                Err(e) => {
-                                    update_sender.send(Action::SelfUpdateComplete(Err(e))).ok();
-                                    return;
-                                }
-                            }
-                        }
-                    };
-
-                    let (progress_tx, mut progress_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<String>();
-                    let fwd_sender = update_sender.clone();
-                    tokio::spawn(async move {
-                        while let Some(msg) = progress_rx.recv().await {
-                            fwd_sender.send(Action::SelfUpdateProgress(msg)).ok();
-                        }
-                    });
-
-                    let outcome =
-                        crate::updater::perform_self_update(&release, Some(&progress_tx)).await;
-                    update_sender.send(Action::SelfUpdateComplete(outcome)).ok();
-                });
-            }
-
-            Action::SelfUpdateProgress(msg) => {
-                self.state.update_progress_msg = Some(msg.clone());
-                self.state.set_status_long(msg);
-            }
-
-            Action::SelfUpdateComplete(result) => {
-                self.state.is_updating = false;
-                self.state.update_progress_msg = None;
-                match result {
-                    Ok(crate::updater::SelfUpdateOutcome::Success) => {
-                        self.state.notify(
-                            NotificationKind::Success,
-                            "Update Installed",
-                            "Restarting MovieBox-Tui...",
-                        );
-
-                        crossterm::terminal::disable_raw_mode().ok();
-                        crossterm::execute!(
-                            std::io::stdout(),
-                            crossterm::terminal::LeaveAlternateScreen,
-                            crossterm::event::DisableMouseCapture,
-                            crossterm::cursor::Show
-                        )
-                        .ok();
-
-                        #[cfg(unix)]
-                        {
-                            let exe_path = self
-                                .state
-                                .update_target_exe
-                                .clone()
-                                .or_else(|| std::env::current_exe().ok());
-                            if let Some(exe_path) = exe_path {
-                                if let Err(e) = crate::updater::restart_process(&exe_path) {
-                                    log::error!("failed to restart process after update: {e}");
-                                }
-                            }
-                        }
-                        std::process::exit(0);
-                    }
-                    Ok(crate::updater::SelfUpdateOutcome::RequiresManualUpgrade(msg)) => {
-                        self.state
-                            .notify(NotificationKind::Warning, "Manual Update", msg);
-                    }
-                    Err(err) => {
-                        self.state
-                            .notify(NotificationKind::Error, "Update Failed", err);
-                    }
-                }
             }
 
             Action::ToggleProvider(provider) => {

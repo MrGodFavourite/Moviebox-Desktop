@@ -1232,6 +1232,7 @@ impl App {
                 self.state.selected_resources.clear();
                 self.state.addon_stream_statuses.clear();
                 self.state.addon_stream_filter = None;
+                self.state.stream_badge_filter = crate::tui::state::StreamBadgeFilter::All;
                 self.state.stream_error = None;
 
                 if force_refresh {
@@ -1421,6 +1422,7 @@ impl App {
 
                 if context.provider == ProviderKind::FourKHdHub
                     || context.provider == ProviderKind::Dramachi
+                    || context.provider == ProviderKind::MxPlayer
                     || context.provider.is_bdix()
                 {
                     let sender = self.action_sender.clone();
@@ -1429,6 +1431,7 @@ impl App {
                     let circleftp_client = self.service.circleftp_client.clone();
                     let dhakaflix_client = self.service.dhakaflix_client.clone();
                     let id = subject_id.clone();
+                    let mx_client = self.service.mx_client.clone();
                     self.request_tasks.spawn_streams(async move {
                         let result = match context.provider {
                             ProviderKind::FourKHdHub => {
@@ -1442,6 +1445,12 @@ impl App {
                                         "4KHDHub provider is unavailable".to_string(),
                                     ))
                                 }
+                            }
+                            ProviderKind::MxPlayer => {
+                                crate::providers::ReleaseProvider::episode_streams(
+                                    &mx_client, &id, season, episode,
+                                )
+                                .await
                             }
                             ProviderKind::Dramachi => {
                                 crate::providers::ReleaseProvider::episode_streams(
@@ -1708,13 +1717,13 @@ impl App {
                 }
 
                 // If streams were already shown while slower addons loaded, keep
-                // the cursor on the one the person was looking at.
+                // the cursor on the exact stream (by stable key, then filename).
                 let previously_selected = self
                     .state
                     .resource_list_state
                     .selected()
                     .and_then(|i| self.state.visible_resources().get(i).copied())
-                    .map(|r| r.filename.clone());
+                    .map(|r| (r.stable_key(), r.filename.clone()));
                 self.state.selected_resources = filtered;
                 self.state.is_loading = false;
                 self.state.is_fetching_streams = false;
@@ -1751,7 +1760,12 @@ impl App {
                     None
                 };
                 let preferred_stream_idx = previously_selected
-                    .and_then(|name| visible.iter().position(|r| r.filename == name))
+                    .and_then(|(key, name)| {
+                        visible
+                            .iter()
+                            .position(|r| r.stable_key() == key)
+                            .or_else(|| visible.iter().position(|r| r.filename == name))
+                    })
                     .or(preferred_stream_idx);
                 self.state.resource_list_state.select(preferred_stream_idx);
                 self.state
@@ -1902,14 +1916,14 @@ impl App {
                     return None;
                 }
 
-                // Keep the cursor on the stream the person is looking at while
-                // new ones are slotted in around it.
-                let selected_filename = self
+                // Keep the cursor on the exact stream the person is looking at while
+                // new ones are slotted in around it (stable key prevents focus jumps).
+                let selected_anchor = self
                     .state
                     .resource_list_state
                     .selected()
                     .and_then(|i| self.state.visible_resources().get(i).copied())
-                    .map(|r| r.filename.clone());
+                    .map(|r| (r.stable_key(), r.filename.clone()));
                 let mut list = releases;
                 if context.provider != ProviderKind::Addons {
                     list.sort_by_key(|b| std::cmp::Reverse(b.resolution_u64()));
@@ -1920,8 +1934,13 @@ impl App {
                 let keep_idx = if visible.is_empty() {
                     None
                 } else {
-                    selected_filename
-                        .and_then(|name| visible.iter().position(|r| r.filename == name))
+                    selected_anchor
+                        .and_then(|(key, name)| {
+                            visible
+                                .iter()
+                                .position(|r| r.stable_key() == key)
+                                .or_else(|| visible.iter().position(|r| r.filename == name))
+                        })
                         .or(Some(0))
                 };
 

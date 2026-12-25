@@ -169,30 +169,35 @@ pub fn meta_detail_to_media_details(detail: &MetaDetail) -> MediaDetails {
 }
 
 pub fn parse_quality(text: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    if upper.contains("2160P") || upper.contains("4K") || upper.contains("UHD") {
-        Some("2160p".to_string())
-    } else if upper.contains("1080P")
-        || upper.contains("FHD")
-        || upper.contains("FULL HD")
-        || upper.contains("FULLHD")
-    {
-        Some("1080p".to_string())
-    } else if upper.contains("720P")
-        || upper
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == "HD")
-    {
-        Some("720p".to_string())
-    } else if upper.contains("480P")
-        || upper
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == "SD")
-    {
-        Some("480p".to_string())
+    let upper = text.to_ascii_uppercase().replace("FULL HD", "FHD");
+    let words: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let has = |tags: &[&str]| words.iter().any(|w| tags.contains(w));
+    // An explicit line count wins: "UHD BluRay 1080p" is a 1080p file.
+    // "HD" alone is ignored if part of an audio name such as "DTS-HD".
+    let plain_hd = words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| *w == "HD" && (i == 0 || words[i - 1] != "DTS"));
+    let quality = if has(&["2160P"]) {
+        "2160p"
+    } else if has(&["1080P", "1080I"]) {
+        "1080p"
+    } else if has(&["720P"]) {
+        "720p"
+    } else if has(&["480P"]) {
+        "480p"
+    } else if has(&["4K", "UHD"]) {
+        "2160p"
+    } else if has(&["FHD", "FULLHD"]) {
+        "1080p"
+    } else if plain_hd {
+        "720p"
+    } else if has(&["SD"]) {
+        "480p"
     } else {
-        None
-    }
+        return None;
+    };
+    Some(quality.to_string())
 }
 
 pub fn parse_codec(text: &str) -> Option<String> {
@@ -459,11 +464,6 @@ pub fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
 
 const MAX_MAGNET_TRACKERS: usize = 30;
 
-pub fn is_valid_info_hash(hash: &str) -> bool {
-    let hash = hash.trim();
-    hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit())
-}
-
 pub fn build_magnet_uri(info_hash: &str, display_name: Option<&str>, sources: &[String]) -> String {
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -569,8 +569,20 @@ pub fn stream_item_to_release(
     let stream_name_str = stream.name.as_deref().unwrap_or_default();
     let title_str = stream.title.as_deref().unwrap_or_default();
     let desc_str = stream.description.as_deref().unwrap_or_default();
+    let folder_name_str = stream
+        .behavior_hints
+        .as_ref()
+        .and_then(|h| h.folder_name.as_deref())
+        .unwrap_or_default();
+    let binge_group_str = stream
+        .behavior_hints
+        .as_ref()
+        .and_then(|h| h.binge_group.as_deref())
+        .filter(|g| g.len() <= 1024)
+        .unwrap_or_default();
 
-    let combined_text = format!("{stream_name_str} {title_str} {desc_str}");
+    let combined_text =
+        format!("{stream_name_str} {title_str} {desc_str} {folder_name_str} {binge_group_str}");
 
     if season > 0 && episode > 0 {
         // The addon's own filename hint is the most reliable statement of
@@ -589,7 +601,18 @@ pub fn stream_item_to_release(
         }
     }
 
-    let quality = parse_quality(&combined_text);
+    // Most reliable first: the real file name, then season-pack folderName,
+    // stream text, bingeGroup (AIOStreams pipe-delimited metadata), and addon name.
+    let quality = stream
+        .behavior_hints
+        .as_ref()
+        .and_then(|h| h.filename.as_deref())
+        .and_then(parse_quality)
+        .or_else(|| parse_quality(folder_name_str))
+        .or_else(|| parse_quality(title_str))
+        .or_else(|| parse_quality(desc_str))
+        .or_else(|| parse_quality(binge_group_str))
+        .or_else(|| parse_quality(stream_name_str));
     let codec = parse_codec(&combined_text);
     let language = parse_audio_tracks(&combined_text);
 

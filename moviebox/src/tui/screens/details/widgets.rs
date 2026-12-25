@@ -424,9 +424,12 @@ fn details_footer(
     }
 
     let mut secondary = Vec::new();
-    if is_streams && addon_filter_bar_visible(state) {
-        secondary.extend(footer_group("[/]", "Addon", false, theme, modal_active));
-    } else if !is_streams {
+    if is_streams {
+        if addon_filter_bar_visible(state) {
+            secondary.extend(footer_group("[/]", "Addon", false, theme, modal_active));
+        }
+        secondary.extend(footer_group("b", "Badges", false, theme, modal_active));
+    } else {
         secondary.extend(footer_group("Tab", "Streams", false, theme, modal_active));
     }
     secondary.extend(footer_group("f", fav_label, false, theme, modal_active));

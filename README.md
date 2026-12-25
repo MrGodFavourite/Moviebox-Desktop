@@ -4,7 +4,7 @@
 
 # Moviebox-Desktop
 
-**A lightweight native Linux desktop app for movies, series, and Live TV — powered by a fast Rust core, crisp native posters, and instant playback in `mpv`, VLC, or any video player.**
+**An ultra-lightweight Kitty-first Linux desktop port of MovieBox-Tv v2.0.0 — native Kitty Graphics Protocol posters (zero Cairo image drawer overhead), MX Player, Nuvio pill badges, Live TV, and instant playback in `mpv`, VLC, or any video player.**
 
 <p>
   <a href="https://github.com/MrGodFavourite/Moviebox-Desktop/releases/latest">
@@ -117,9 +117,10 @@ tar -xzf moviebox-desktop-amd64.tar.gz && cd Moviebox-Desktop-*-amd64
 
 ## Features
 
-### Lightweight Native GTK3 GUI (~30 MB RAM)
-- **Zero Electron / Zero Chromium:** Built on native GTK3 + VTE 2.91 + Cairo for instant startup and minimal memory usage on XFCE and other lightweight desktops.
-- **Crisp Native Poster Overlay:** Click-through Cairo + GdkPixbuf rounded-corner posters (`MOVIEBOX_NATIVE_POSTERS=1`) replace blocky terminal art while keeping full mouse click and scroll support.
+### Ultra-Lightweight Kitty-First Architecture (0 MB Idle Python/GTK RAM)
+- **Native Kitty Graphics Protocol Posters:** Launches `moviebox-tui` directly in **Kitty** (or **Ghostty** / **WezTerm**) via `exec` — eliminating the resident Python/GTK3/VTE process and software Cairo poster drawer overlay completely.
+- **On-Demand Desktop Helpers:** Live TV (`--livetv` / <kbd>Ctrl</kbd>+<kbd>T</kbd>), Quick Menu (`--menu` / <kbd>F10</kbd>), Player Picker (`--player` / <kbd>Ctrl</kbd>+<kbd>P</kbd>), and Addons Web UI (`--addons-web`) spawn only when opened and free 100% of their RAM when closed.
+- **Optional GTK3/VTE Fallback:** Pass `--gtk` (or switch in Quick Menu → *Terminal Backend*) if Kitty/Ghostty/WezTerm is not installed.
 - **Live Synced Themes:** Pure-black **OLED (`#000000`)**, **Catppuccin Mocha**, **Nord**, **Dracula**, **Gruvbox**, and **Tokyo Night** synced live between the Rust engine and GTK3 window.
 - **Clean Desktop UX:** Hideable top toolbar (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd>), fullscreen mode (<kbd>F11</kbd>), live text zoom (<kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd>), and non-intrusive in-app toasts.
 
@@ -134,7 +135,7 @@ tar -xzf moviebox-desktop-amd64.tar.gz && cd Moviebox-Desktop-*-amd64
 - **Fast & Resilient:** Built-in **Cloudflare DNS-over-HTTPS (`1.1.1.1`)** fallback, 6-hour disk cache, category sidebar, instant search, persistent favorites, and 1-click playback in `mpv` / VLC.
 
 ### Movies, Series, Addons & Fast Downloads
-- **Multi-provider engine:** MovieBox (with H5 web resolver, Morphe improvements, CloudFront host racing, and caption merging), 4KHDHub, Dramachi, BDIX (CircleFTP / DhakaFlix), and Stremio addons (Torrentio, Nuvio, etc.).
+- **Synced with MovieBox-Tv v2.0.0:** Includes the new **MX Player** provider, **Nuvio-style color-coded pill badges** with `b`/`B` badge-group filtering (`0` to reset), **stale-while-revalidate addon caching**, **Addons from Phone/Browser Web UI** (`--addons-web`, port `8765`), MovieBox TV session/caption/IMAX/UGC fixes, RAM-aware DASH segment caching, torrent free-space guards, and dead-code removal (no Node.js required).
 - **High-speed downloads & USB drive picker:** Multi-chunk downloader with auto-detected mounted USB/SD drives (`/media/$USER`), free-space readout, and FAT32 4 GB warnings.
 - **Built-in Maintenance Tools:** Quick Menu (<kbd>F10</kbd>), automatic Backup & Restore (`~/Documents/MovieBox-backup/`), **MovieBox Self-Test**, **Export Diagnostics**, and **In-App GitHub Releases Auto-Updater**.
 

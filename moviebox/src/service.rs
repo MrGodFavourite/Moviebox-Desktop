@@ -17,6 +17,7 @@ pub struct MovieBoxService {
     pub dhakaflix_client: DhakaFlixClient,
     pub addon_client: crate::providers::addons::AddonClient,
     pub dramachi_client: crate::providers::dramachi::DramachiClient,
+    pub mx_client: crate::providers::mxplayer::MxPlayerClient,
     pub http_client: reqwest::Client,
 }
 
@@ -28,10 +29,7 @@ impl Default for MovieBoxService {
 
 impl MovieBoxService {
     pub fn new() -> Self {
-        let http_client = crate::net::http_client_builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
+        let http_client = crate::net::shared_http_client();
 
         Self {
             client: MovieBoxClient::new(),
@@ -40,18 +38,13 @@ impl MovieBoxService {
             dhakaflix_client: DhakaFlixClient::new(),
             addon_client: crate::providers::addons::AddonClient::new(),
             dramachi_client: crate::providers::dramachi::DramachiClient::new(),
+            mx_client: Default::default(),
             http_client,
         }
     }
 
     pub fn set_moviebox_extended_compat(&self, enabled: bool) {
         self.client.set_extended_compat(enabled);
-    }
-
-    pub async fn run_moviebox_self_test(
-        &self,
-    ) -> crate::providers::moviebox::client::SelfTestReport {
-        self.client.run_self_test().await
     }
 
     pub fn capabilities(&self, provider: ProviderKind) -> crate::providers::ProviderCapabilities {
@@ -66,6 +59,7 @@ impl MovieBoxService {
             ProviderKind::BdixDhakaFlix => Provider::capabilities(&self.dhakaflix_client),
             ProviderKind::Addons => Provider::capabilities(&self.addon_client),
             ProviderKind::Dramachi => Provider::capabilities(&self.dramachi_client),
+            ProviderKind::MxPlayer => Provider::capabilities(&self.mx_client),
         }
     }
 
@@ -100,6 +94,7 @@ impl MovieBoxService {
             }
             ProviderKind::Addons => Provider::search(&self.addon_client, query, page).await,
             ProviderKind::Dramachi => Provider::search(&self.dramachi_client, query, page).await,
+            ProviderKind::MxPlayer => Provider::search(&self.mx_client, query, page).await,
         }
     }
 
@@ -123,6 +118,49 @@ impl MovieBoxService {
         .await
         {
             return Ok(cached);
+        }
+
+        let stale_manifest = manifest_url.to_string();
+        let stale_type = r#type.to_string();
+        let stale_cat = catalog_id.to_string();
+        if let Ok(Some(stale)) = tokio::task::spawn_blocking(move || {
+            crate::cache::get_addon_catalog_cache_stale(
+                &stale_manifest,
+                &stale_type,
+                &stale_cat,
+                None,
+            )
+        })
+        .await
+            && !stale.is_empty()
+        {
+            let bg_client = self.addon_client.clone();
+            let bg_manifest = manifest_url.to_string();
+            let bg_type = r#type.to_string();
+            let bg_cat = catalog_id.to_string();
+            tokio::spawn(async move {
+                let base_url = crate::providers::addons::AddonClient::base_addon_url(&bg_manifest);
+                if let Ok(metas) = bg_client
+                    .fetch_catalog(&base_url, &bg_type, &bg_cat, None)
+                    .await
+                {
+                    let items: Vec<CatalogItem> = metas
+                        .iter()
+                        .map(crate::providers::addons::adapter::meta_to_catalog_item)
+                        .collect();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::cache::set_addon_catalog_cache_typed(
+                            &bg_manifest,
+                            &bg_type,
+                            &bg_cat,
+                            None,
+                            &items,
+                        );
+                    })
+                    .await;
+                }
+            });
+            return Ok(stale);
         }
 
         let base_url = crate::providers::addons::AddonClient::base_addon_url(manifest_url);
@@ -234,6 +272,7 @@ impl MovieBoxService {
             }
             ProviderKind::Addons => Provider::details(&self.addon_client, subject_id).await,
             ProviderKind::Dramachi => Provider::details(&self.dramachi_client, subject_id).await,
+            ProviderKind::MxPlayer => Provider::details(&self.mx_client, subject_id).await,
         }
     }
 
@@ -316,11 +355,33 @@ impl MovieBoxService {
                                 if let Some(rid) = item_rid {
                                     if let Ok(res_payload) = client.get_ext_captions(sib, &rid).await
                                     {
-                                        return crate::providers::moviebox::adapt::captions_json_to_options(
+                                        let opts = crate::providers::moviebox::adapt::captions_json_to_options(
                                             &res_payload,
                                         );
+                                        if !opts.is_empty() {
+                                            return opts;
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        if let Ok(sib_play) = client.get_play_info(sib, season, episode).await {
+                            let mut sib_opts =
+                                crate::providers::moviebox::adapt::play_info_subtitles(&sib_play);
+                            for sid in crate::providers::moviebox::adapt::extract_play_info_stream_ids(&sib_play)
+                                .into_iter()
+                                .take(2)
+                            {
+                                if let Ok(cap_payload) = client.get_stream_captions(sib, &sid).await {
+                                    sib_opts.extend(
+                                        crate::providers::moviebox::adapt::captions_json_to_options(
+                                            &cap_payload,
+                                        ),
+                                    );
+                                }
+                            }
+                            if !sib_opts.is_empty() {
+                                return sib_opts;
                             }
                         }
                         Vec::new()
@@ -362,6 +423,27 @@ impl MovieBoxService {
                 &mut seen_urls,
                 crate::providers::moviebox::adapt::play_info_subtitles(&play_info),
             );
+            let stream_ids =
+                crate::providers::moviebox::adapt::extract_play_info_stream_ids(&play_info);
+            let stream_cap_futs = stream_ids.into_iter().take(3).map(|sid| {
+                let client = &self.client;
+                async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        client.get_stream_captions(subject_id, &sid),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|payload| {
+                        crate::providers::moviebox::adapt::captions_json_to_options(&payload)
+                    })
+                    .unwrap_or_default()
+                }
+            });
+            for cap_opts in futures::future::join_all(stream_cap_futs).await {
+                Self::append_unique_captions(&mut all_captions, &mut seen_urls, cap_opts);
+            }
         }
         for res in sibling_results {
             Self::append_unique_captions(&mut all_captions, &mut seen_urls, res);

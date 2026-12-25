@@ -2,11 +2,24 @@
 Type=Application
 Name=MovieBox Desktop
 GenericName=Movie & Live TV Player
-Comment=Lightweight MovieBox desktop app with native posters, Live TV, and mpv/VLC playback
+Comment=Ultra-lightweight MovieBox desktop app (Kitty native posters, MX Player, Live TV, mpv/VLC)
 Exec=/usr/bin/moviebox-desktop
 Icon=moviebox-desktop
 Terminal=false
 Categories=AudioVideo;Video;Player;TV;
-Keywords=moviebox;movies;tv;iptv;mpv;streaming;
+Keywords=moviebox;movies;tv;iptv;mpv;streaming;kitty;mxplayer;
 StartupNotify=true
 StartupWMClass=moviebox-desktop
+Actions=LiveTV;QuickMenu;AddonsWeb;
+
+[Desktop Action LiveTV]
+Name=Open Live TV
+Exec=/usr/bin/moviebox-desktop --livetv
+
+[Desktop Action QuickMenu]
+Name=Quick Menu & Settings
+Exec=/usr/bin/moviebox-desktop --menu
+
+[Desktop Action AddonsWeb]
+Name=Addons Web UI (Phone/Browser)
+Exec=/usr/bin/moviebox-desktop --addons-web

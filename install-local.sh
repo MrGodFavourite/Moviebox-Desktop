@@ -3,10 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
-echo "Installing GTK3 + VTE runtime dependencies (if missing)..."
+echo "Installing Kitty + lightweight desktop dependencies (if missing)..."
 if command -v apt-get >/dev/null 2>&1; then
   sudo apt-get update -qq
-  sudo apt-get install -y python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-vte-2.91 gir1.2-gdkpixbuf-2.0 mpv
+  sudo apt-get install -y kitty python3 python3-gi gir1.2-gtk-3.0 gir1.2-gdkpixbuf-2.0 mpv
 fi
 
 APP_DIR="$HOME/.local/share/moviebox-desktop/app"

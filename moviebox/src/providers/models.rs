@@ -16,13 +16,16 @@ pub enum ProviderKind {
     Addons,
     #[serde(rename = "dramachi")]
     Dramachi,
+    #[serde(rename = "mxplayer")]
+    MxPlayer,
 }
 
 impl ProviderKind {
-    pub const ENABLED: [Self; 5] = [
+    pub const ENABLED: [Self; 6] = [
         Self::MovieBox,
         Self::FourKHdHub,
         Self::Dramachi,
+        Self::MxPlayer,
         Self::BdixCircleFtp,
         Self::BdixDhakaFlix,
     ];
@@ -35,6 +38,7 @@ impl ProviderKind {
             Self::BdixDhakaFlix => "bdix_dhakaflix",
             Self::Addons => "addons",
             Self::Dramachi => "dramachi",
+            Self::MxPlayer => "mxplayer",
         }
     }
 
@@ -46,6 +50,7 @@ impl ProviderKind {
             Self::BdixDhakaFlix => "DhakaFlix (BDIX)",
             Self::Addons => "Addons",
             Self::Dramachi => "Dramachi",
+            Self::MxPlayer => "MX Player",
         }
     }
 
@@ -57,6 +62,7 @@ impl ProviderKind {
             "bdix_dhakaflix" | "dhakaflix (bdix)" => Some(Self::BdixDhakaFlix),
             "addons" | "addon" => Some(Self::Addons),
             "dramachi" => Some(Self::Dramachi),
+            "mxplayer" | "mx player" => Some(Self::MxPlayer),
             _ => None,
         }
     }
@@ -271,6 +277,8 @@ impl Release {
     pub fn resolution_i64(&self) -> i64 {
         if self.is_multi_resolution() {
             -1
+        } else if self.quality.is_none() && self.provider == ProviderKind::Addons {
+            0 // unknown: do not pretend it is 1080p
         } else {
             self.resolution_u64() as i64
         }
@@ -285,12 +293,25 @@ impl Release {
                 ProviderKind::BdixDhakaFlix => "DhakaFlix",
                 ProviderKind::Addons => "Addon",
                 ProviderKind::Dramachi => "Dramachi",
+                ProviderKind::MxPlayer => "MX Player",
                 ProviderKind::MovieBox => "Direct",
             })
     }
 
     pub fn direct_url(&self) -> Option<&str> {
         self.mirrors.first().map(|m| m.resolver_url.as_str())
+    }
+
+    /// Stable identity across progressive addon re-sorts so D-pad focus stays
+    /// on the exact stream the user is highlighting even when late addons
+    /// insert higher-ranked entries above it.
+    pub fn stable_key(&self) -> String {
+        let url = self
+            .mirrors
+            .first()
+            .map(|m| m.resolver_url.as_str())
+            .unwrap_or("");
+        format!("{}|{}|{}", self.source_label(), url, self.filename)
     }
 }
 
