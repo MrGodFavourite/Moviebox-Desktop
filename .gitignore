@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 *.deb
 *.tar.gz
+windows-desktop/bin/

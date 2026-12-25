@@ -11,7 +11,7 @@ on:
         options: [release, prerelease, draft, artifact-only]
         default: release
       version:
-        description: "New version, e.g. 1.1.1 (empty = keep current)"
+        description: "New version, e.g. 2.0.0 (empty = keep current)"
         type: string
         default: ""
       run_tests:
@@ -27,11 +27,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  build-linux:
+    name: Build Linux (amd64)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      RELEASE_TYPE: ${{ inputs.release_type || 'artifact-only' }}
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,7 +47,7 @@ jobs:
           if [ -n "$NEW" ]; then
             NEW="${NEW#v}"
             if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Version must look like 1.1.1"; exit 1
+              echo "::error::Version must look like 2.0.0"; exit 1
             fi
             sed -i "0,/^version *=.*/s//version = \"$NEW\"/" moviebox/Cargo.toml
             sed -i "/^name = \"moviebox-tui\"\$/{n;s/.*/version = \"$NEW\"/}" moviebox/Cargo.lock
@@ -97,19 +98,139 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
+          name: linux-packages
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+
+  build-windows:
+    name: Build Windows 11 (x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set version
+        id: ver
+        shell: pwsh
+        env:
+          NEW: ${{ inputs.version }}
+        run: |
+          $cargoToml = Get-Content -Raw "moviebox/Cargo.toml"
+          $cur = ([regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          if ($env:NEW) {
+            $new = $env:NEW.TrimStart('v')
+            if ($new -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+              Write-Error "Version must look like 2.0.0"
+              exit 1
+            }
+            $cargoToml = [regex]::Replace($cargoToml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$new`"", 1)
+            Set-Content -Path "moviebox/Cargo.toml" -Value $cargoToml -NoNewline
+            $cur = $new
+          }
+          "version=$cur" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal -t x86_64-pc-windows-msvc
+          rustup default stable
+          rustc --version
+
+      - name: Build Rust moviebox-tui.exe (Windows 11 x64, static CRT)
+        shell: pwsh
+        run: |
+          .\build-windows.ps1
+
+      - name: Build portable Windows 11 .zip bundle
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          $bundleName = "Moviebox-Desktop-$($env:VERSION)-windows-x64"
+          $stage = Join-Path "dist" $bundleName
+          New-Item -ItemType Directory -Path (Join-Path $stage "bin") -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stage "assets") -Force | Out-Null
+
+          Copy-Item "windows-desktop\bin\moviebox-tui.exe" (Join-Path $stage "bin\moviebox-tui.exe") -Force
+          Copy-Item "windows-desktop\moviebox-desktop.ps1" $stage -Force
+          Copy-Item "windows-desktop\moviebox-desktop.cmd" $stage -Force
+          Copy-Item "windows-desktop\install-windows.ps1" $stage -Force
+          Copy-Item "windows-desktop\uninstall-windows.ps1" $stage -Force
+          Copy-Item "windows-desktop\assets\icon.ico" (Join-Path $stage "assets\icon.ico") -Force
+          Copy-Item "LICENSE" $stage -Force
+          Copy-Item "README.md" $stage -Force
+
+          $versionedZip = "dist\$bundleName.zip"
+          $latestZip    = "dist\moviebox-desktop-windows-x64.zip"
+          Compress-Archive -Path $stage -DestinationPath $versionedZip -Force
+          Copy-Item $versionedZip $latestZip -Force
+          Remove-Item $stage -Recurse -Force
+
+      - name: Build Windows 11 .exe installer (Inno Setup)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=$($env:VERSION)" "windows-desktop\MovieBox-Setup.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "dist\moviebox-desktop-windows-x64-setup.exe" "dist\Moviebox-Desktop-$($env:VERSION)-windows-x64-setup.exe" -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+  release:
+    name: Package & Publish Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TYPE: ${{ inputs.release_type || 'artifact-only' }}
+      VERSION: ${{ needs.build-linux.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-packages
+          path: dist
+
+      - name: List all release artifacts
+        run: ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
           name: Moviebox-Desktop-Packages
           path: |
             dist/*.deb
             dist/*.tar.gz
+            dist/*.exe
+            dist/*.zip
 
       - name: Publish GitHub Release
         if: github.event_name == 'workflow_dispatch' && env.RELEASE_TYPE != 'artifact-only'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
-          name: Moviebox-Desktop ${{ steps.ver.outputs.version }} (build ${{ github.run_number }})
+          name: Moviebox-Desktop ${{ env.VERSION }} (build ${{ github.run_number }})
           files: |
             dist/*.deb
             dist/*.tar.gz
+            dist/*.exe
+            dist/*.zip
           prerelease: ${{ env.RELEASE_TYPE == 'prerelease' }}
           draft: ${{ env.RELEASE_TYPE == 'draft' }}
