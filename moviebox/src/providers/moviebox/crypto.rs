@@ -22,8 +22,8 @@ const REGION_INFO_KEY: &str = "region";
 const VERSION_CODE_INFO_KEY: &str = "version_code";
 
 pub const MOVIEBOX_APP_ID: &str = "4U01pxRu278GqCZKY9";
-pub const MOVIEBOX_VERSION_NAME: &str = "4.0.03.1020.03";
-pub const MOVIEBOX_PLAY_INFO_M_VERSION: &str = "4.0.03";
+pub const MOVIEBOX_VERSION_NAME: &str = "4.0.04.1127.03";
+pub const MOVIEBOX_PLAY_INFO_M_VERSION: &str = "4.0.04";
 pub const MOVIEBOX_SIGN_VERSION: &str = "2.0";
 pub const DEFAULT_REGION: &str = "US";
 pub const DEFAULT_LANG: &str = "en";
@@ -55,7 +55,7 @@ fn build_tag_for_cert(ts_ms: u64, rand_part: u32, cert_sha256_hex: &str) -> Stri
     let hash = crate::cache::md5_hex_bytes(
         format!("{}{}{}", cert_sha256_hex, BUILD_TAG_SALT, stamp).as_bytes(),
     );
-    format!("{}.{}", stamp, hash)
+    format!("{}.{}-", stamp, hash)
 }
 
 pub fn generate_x_client_build(ts_ms: u64) -> String {
@@ -363,6 +363,16 @@ pub fn build_signed_headers_with_options(
         );
         insert_header(
             &mut headers,
+            reqwest::header::HeaderName::from_static("x-family-mode"),
+            "0",
+        );
+        insert_header(
+            &mut headers,
+            reqwest::header::HeaderName::from_static("x-idle-data"),
+            "1",
+        );
+        insert_header(
+            &mut headers,
             reqwest::header::HeaderName::from_static("x-m-version"),
             m_version,
         );
@@ -429,7 +439,7 @@ pub(crate) fn generate_client_info_and_ua_for_region(region: &str) -> (String, S
         ("RMX3741", "realme"),
         ("XT2343-2", "motorola"),
     ];
-    let version_codes = [50020130, 50020131, 50020132, 50020133];
+    let version_codes = [50020139];
     let network_types = ["NETWORK_WIFI", "NETWORK_MOBILE"];
     let timezones = [
         "Asia/Kolkata",
@@ -623,12 +633,12 @@ mod tests {
 
         let parsed: serde_json::Value =
             serde_json::from_str(&client_info).expect("valid JSON client_info");
-        assert_eq!(parsed["version_name"], "4.0.03.1020.03");
+        assert_eq!(parsed["version_name"], "4.0.04.1127.03");
         assert_eq!(parsed["package_name"], "com.community.oneroom");
         let code = parsed["version_code"]
             .as_i64()
             .expect("version_code is number");
-        assert!((50020130..=50020133).contains(&code));
+        assert_eq!(code, 50020139);
         assert_eq!(parsed["sp_code"], "40401");
         assert_eq!(parsed["X-Play-Mode"], "2");
     }
@@ -645,18 +655,19 @@ mod tests {
     fn test_build_tag_matches_published_vectors() {
         assert_eq!(
             build_tag_for_cert(1700000000123, 45, &test_cert_hex()),
-            "170000000012300045.1a8f8b991f95799fba169a8a7f889ebc"
+            "170000000012300045.1a8f8b991f95799fba169a8a7f889ebc-"
         );
         assert_eq!(
             build_tag_for_cert(1700000000007, 7, &test_cert_hex()),
-            "17000000000070007.d1c4e3525f7a8bf894ffdb6fcda377b2"
+            "17000000000070007.d1c4e3525f7a8bf894ffdb6fcda377b2-"
         );
     }
 
     #[test]
     fn test_generate_x_client_build_format() {
         let tag = generate_x_client_build(1700000000123);
-        let (stamp, hash) = tag.split_once('.').expect("tag has stamp.hash shape");
+        let (stamp, hash_with_suffix) = tag.split_once('.').expect("tag has stamp.hash- shape");
+        let hash = hash_with_suffix.strip_suffix('-').expect("tag ends with trailing hyphen");
         assert!((17..=19).contains(&stamp.len()));
         assert!(stamp.chars().all(|c| c.is_ascii_digit()));
         assert!(stamp.starts_with("1700000000123"));
@@ -700,7 +711,8 @@ mod tests {
             .get("x-client-build")
             .and_then(|v| v.to_str().ok())
             .expect("x-client-build header present");
-        let (stamp, hash) = tag.split_once('.').expect("tag shape");
+        let (stamp, hash_with_suffix) = tag.split_once('.').expect("tag shape");
+        let hash = hash_with_suffix.strip_suffix('-').expect("tag ends with trailing hyphen");
         assert!((17..=19).contains(&stamp.len()));
         assert_eq!(hash.len(), 32);
 
@@ -806,6 +818,14 @@ mod tests {
         assert_eq!(
             headers.get("x-play-mode").and_then(|v| v.to_str().ok()),
             Some("2")
+        );
+        assert_eq!(
+            headers.get("x-family-mode").and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(
+            headers.get("x-idle-data").and_then(|v| v.to_str().ok()),
+            Some("1")
         );
         assert_eq!(
             headers.get("x-m-version").and_then(|v| v.to_str().ok()),

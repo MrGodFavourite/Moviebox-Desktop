@@ -495,7 +495,27 @@ pub(crate) fn extract_host_authority(url: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn should_forward_header(forward_all: bool, name: &str) -> bool {
+pub(crate) fn should_try_h5_referer_fallback(target_url: &str, auth_headers: &[(String, String)]) -> bool {
+    let lower_url = target_url.to_ascii_lowercase();
+    if lower_url.contains("aoneroom.com")
+        || lower_url.contains("hakunaymatata.com")
+        || lower_url.contains("123movienow.cc")
+        || lower_url.contains("movieboxhd.net")
+    {
+        return true;
+    }
+    auth_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("referer") && {
+            let lv = v.to_ascii_lowercase();
+            lv.contains("movieboxhd.net")
+                || lv.contains("aoneroom.com")
+                || lv.contains("123movienow.cc")
+                || lv.contains("moviebox.ph")
+        }
+    })
+}
+
+fn should_forward_header(forward_all: bool, name: &str) -> bool {
     forward_all
         || name.eq_ignore_ascii_case("user-agent")
         || name.eq_ignore_ascii_case("referer")
@@ -776,20 +796,38 @@ async fn handle_connection(
             }
         }
 
-        let mut req = match method {
-            "HEAD" => client.head(&target_url),
-            _ => client.get(&target_url),
-        };
-
-        for (name, val) in auth_headers {
-            if should_forward_header(forward_all_headers, name) {
+        let build_upstream_req = |referer_override: Option<Option<&str>>, ua_override: Option<&str>| {
+            let mut req = match method {
+                "HEAD" => client.head(&target_url),
+                _ => client.get(&target_url),
+            };
+            for (name, val) in auth_headers {
+                if !should_forward_header(forward_all_headers, name) {
+                    continue;
+                }
+                if referer_override.is_some()
+                    && (name.eq_ignore_ascii_case("referer") || name.eq_ignore_ascii_case("origin"))
+                {
+                    continue;
+                }
+                if ua_override.is_some() && name.eq_ignore_ascii_case("user-agent") {
+                    continue;
+                }
                 req = req.header(name.as_str(), val.as_str());
             }
-        }
-        if let Some(range) = range_header {
-            req = req.header("Range", range);
-        }
-        let upstream_res = match req.send().await {
+            if let Some(Some(ref_val)) = referer_override {
+                req = req.header("Referer", ref_val);
+            }
+            if let Some(ua_val) = ua_override {
+                req = req.header("User-Agent", ua_val);
+            }
+            if let Some(range) = range_header.as_deref() {
+                req = req.header("Range", range);
+            }
+            req
+        };
+
+        let mut upstream_res = match build_upstream_req(None, None).send().await {
             Ok(res) => res,
             Err(e) => {
                 proxy_log(&format!("502 {method} {target_url}: {e:?}"));
@@ -803,6 +841,44 @@ async fn handle_connection(
                 return Ok(());
             }
         };
+
+        // Match H5ProxyWorker 403/429 Referer fallback chain:
+        // https://123movienow.cc/ -> https://h5.aoneroom.com/ -> no Referer.
+        if matches!(
+            upstream_res.status(),
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+        ) && should_try_h5_referer_fallback(&target_url, auth_headers)
+        {
+            const H5_UA: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+            const FALLBACK_REFERERS: &[Option<&str>] = &[
+                Some("https://123movienow.cc/"),
+                Some("https://h5.aoneroom.com/"),
+                None,
+            ];
+            let initial_referer = auth_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.as_str());
+
+            for &candidate_ref in FALLBACK_REFERERS {
+                if candidate_ref == initial_referer {
+                    continue;
+                }
+                if let Ok(retry_res) = build_upstream_req(Some(candidate_ref), Some(H5_UA))
+                    .send()
+                    .await
+                {
+                    let retry_status = retry_res.status();
+                    upstream_res = retry_res;
+                    if !matches!(
+                        retry_status,
+                        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
 
         let status = upstream_res.status();
 

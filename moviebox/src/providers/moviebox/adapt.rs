@@ -725,6 +725,20 @@ pub fn is_deprecation_notice_url(url: &str) -> bool {
         || lower.contains("macdn.aoneroom.com")
 }
 
+/// Returns true for known deprecation/promo trap entries, including short (<=30s)
+/// and small (<10 MB) placeholder clips returned when upstream rotates CDN hashes.
+pub fn is_trap_video_entry(url: &str, duration_secs: Option<u64>, size_bytes: Option<u64>) -> bool {
+    if url.trim().is_empty() || is_deprecation_notice_url(url) {
+        return true;
+    }
+    if let (Some(dur), Some(size)) = (duration_secs, size_bytes) {
+        if (1..=30).contains(&dur) && (1..10_000_000).contains(&size) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_preview_stream_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|parsed| parsed.path().starts_with("/preview/"))
 }
@@ -760,15 +774,21 @@ pub fn play_info_max_duration_secs(payload: &serde_json::Value) -> Option<u64> {
                 .or_else(|| item.get("resourceLink"))
                 .and_then(|u| u.as_str())
                 .unwrap_or("");
-            if url.is_empty() || is_deprecation_notice_url(url) {
-                continue;
-            }
-            if let Some(dur) = item.get("duration").and_then(|d| {
+            let dur_opt = item.get("duration").and_then(|d| {
                 d.as_u64()
                     .or_else(|| d.as_i64().and_then(|n| u64::try_from(n).ok()))
                     .or_else(|| d.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
                     .or_else(|| d.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| *f > 0.0).map(|f| f as u64))
-            }) {
+            });
+            let size_opt = item.get("size").and_then(|s| {
+                s.as_u64()
+                    .or_else(|| s.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    .or_else(|| s.as_str().and_then(|raw| raw.trim().parse::<u64>().ok()))
+            });
+            if is_trap_video_entry(url, dur_opt, size_opt) {
+                continue;
+            }
+            if let Some(dur) = dur_opt {
                 if dur > 0 {
                     max_dur = Some(max_dur.map_or(dur, |cur| cur.max(dur)));
                 }
@@ -1032,10 +1052,21 @@ pub fn moviebox_play_info_json_to_releases(
             .filter(|c| !c.trim().is_empty())
             .unwrap_or(top_sign_cookie);
 
+        let duration_secs = stream.get("duration").and_then(|d| {
+            d.as_u64()
+                .or_else(|| d.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| d.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
+                .or_else(|| {
+                    d.as_str()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|f| *f > 0.0)
+                        .map(|f| f as u64)
+                })
+        });
         let stream_url = stream.get("url").or_else(|| stream.get("resourceLink")).and_then(|u| u.as_str()).unwrap_or("");
 
         let manifest_url = resolve_dash_manifest_from_policy(sign_cookie).or_else(|| {
-            if is_deprecation_notice_url(stream_url) {
+            if is_trap_video_entry(stream_url, duration_secs, size_bytes) {
                 None
             } else if stream_url.starts_with("http") && crate::proxy::is_safe_proxy_url(stream_url)
             {
@@ -1914,6 +1945,25 @@ mod tests {
         let release_str = moviebox_resource_item_to_release(&item_str);
         assert_eq!(release_str.resource_id.as_deref(), Some("1234567890"));
     }
+    #[test]
+    fn test_is_trap_video_entry_catches_short_small_clips() {
+        assert!(is_trap_video_entry(
+            "https://cdn.example.com/rotated-promo.mp4",
+            Some(15),
+            Some(2_500_000)
+        ));
+        assert!(!is_trap_video_entry(
+            "https://cdn.example.com/real-movie.mp4",
+            Some(5400),
+            Some(1_200_000_000)
+        ));
+        assert!(!is_trap_video_entry(
+            "https://cdn.example.com/high-bitrate-clip.mp4",
+            Some(20),
+            Some(15_000_000)
+        ));
+    }
+
     #[test]
     fn test_moviebox_resource_item_filters_deprecation_notice_url() {
         let notice_item = json!({
