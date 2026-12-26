@@ -58,6 +58,7 @@ pub enum EngineCommand {
         subject_id: String,
         season: usize,
         episode: usize,
+        fallback_details: MediaDetails,
     },
     FetchStreams {
         req: u64,
@@ -164,6 +165,10 @@ pub enum EngineEvent {
     DetailsFailed {
         req: u64,
         error: String,
+    },
+    StreamsPartial {
+        req: u64,
+        streams: Vec<Release>,
     },
     StreamsLoaded {
         req: u64,
@@ -284,8 +289,19 @@ async fn emit_library(tx: &Sender<EngineEvent>, ctx: &egui::Context) {
     );
 }
 
-/// Cancel flag of the running download.
-static DOWNLOAD_CANCEL: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+/// Cancel flags of all active downloads.
+static DOWNLOAD_CANCEL: std::sync::Mutex<Vec<Arc<AtomicBool>>> = std::sync::Mutex::new(Vec::new());
+/// Monotonic sequence counter for Live TV retry tasks (also incremented on VOD PlayRelease).
+static LIVE_PLAY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Prevents overlapping 15-second SyncProgress background tasks from piling up on slow disks.
+static SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct AtomicBoolResetGuard(&'static AtomicBool);
+impl Drop for AtomicBoolResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 async fn run_engine_loop(
     mut cmd_rx: UnboundedReceiver<EngineCommand>,
@@ -297,8 +313,8 @@ async fn run_engine_loop(
         Arc::new(tokio::sync::Mutex::new(None));
     let addon_server: Arc<tokio::sync::Mutex<Option<AddonWebServerHandle>>> =
         Arc::new(tokio::sync::Mutex::new(None));
-    let playback_sidecar: Arc<tokio::sync::Mutex<Option<std::process::Child>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    let playback_sidecar: Arc<tokio::sync::Mutex<Vec<std::process::Child>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
     while let Some(cmd) = cmd_rx.recv().await {
         let service = Arc::clone(&service);
@@ -314,6 +330,8 @@ async fn run_engine_loop(
             EngineCommand::SaveConfig(_)
                 | EngineCommand::ToggleAddon { .. }
                 | EngineCommand::RemoveAddon { .. }
+                | EngineCommand::ToggleFavorite { .. }
+                | EngineCommand::SaveLiveFavorites(_)
         ) {
             handle_command(cmd, service, tx, ctx, proxy_slot, server_slot, sidecar_slot).await;
             continue;
@@ -332,7 +350,7 @@ async fn handle_command(
     ctx: egui::Context,
     proxy_slot: Arc<tokio::sync::Mutex<Option<LiveTvProxy>>>,
     server_slot: Arc<tokio::sync::Mutex<Option<AddonWebServerHandle>>>,
-    sidecar_slot: Arc<tokio::sync::Mutex<Option<std::process::Child>>>,
+    sidecar_slot: Arc<tokio::sync::Mutex<Vec<std::process::Child>>>,
 ) {
     match cmd {
         EngineCommand::LoadInitial { req, provider } => {
@@ -350,14 +368,27 @@ async fn handle_command(
         }
 
         EngineCommand::CancelDownload => {
-            if let Ok(slot) = DOWNLOAD_CANCEL.lock() {
-                if let Some(flag) = slot.as_ref() {
+            if let Ok(mut flags) = DOWNLOAD_CANCEL.lock() {
+                for flag in flags.iter() {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+                flags.clear();
             }
         }
 
         EngineCommand::SyncProgress => {
+            if SYNC_IN_FLIGHT
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let _guard = AtomicBoolResetGuard(&SYNC_IN_FLIGHT);
             let _ = tokio::task::spawn_blocking(|| {
                 HistoryManager::new().reconcile_pending_playback_states();
             })
@@ -434,73 +465,101 @@ async fn handle_command(
             subject_id,
             season,
             episode,
-        } => match playback::fetch_details(&service, provider, &subject_id).await {
-            Ok(details) => {
-                let d_clone = details.clone();
-                let is_fav = tokio::task::spawn_blocking(move || {
-                    let favs = FavoritesManager::new();
-                    let item =
-                        FavoriteItem::from_details(d_clone.id.provider.cache_key(), &d_clone);
-                    favs.is_favorite(&item.identity())
-                })
-                .await
-                .unwrap_or(false);
-
-                let (eff_season, eff_ep) = if details.is_series() {
-                    let chosen = details
-                        .seasons
-                        .iter()
-                        .find(|s| s.number == season)
-                        .or_else(|| details.seasons.first());
-                    match chosen {
-                        Some(s) => (
-                            s.number,
-                            s.episodes
-                                .iter()
-                                .find(|e| e.number == episode)
-                                .or_else(|| s.episodes.first())
-                                .map(|e| e.number)
-                                .unwrap_or(1),
-                        ),
-                        None => (season.max(1), episode.max(1)),
-                    }
-                } else {
-                    (0, 0)
-                };
-                let sid = details.id.value.clone();
-                let d_for_streams = details.clone();
-
-                emit(
-                    &tx,
-                    &ctx,
-                    EngineEvent::DetailsLoaded {
-                        req,
-                        details,
-                        is_favorite: is_fav,
-                    },
-                );
-
-                match playback::fetch_streams(&service, &d_for_streams, &sid, eff_season, eff_ep)
+            fallback_details,
+        } => {
+            let details_res = match playback::fetch_details(&service, provider, &subject_id).await {
+                Ok(details) => Ok(details),
+                // For Addons, metadata lookups frequently fail on custom/non-Cinemeta catalogs even when
+                // stream addons can still resolve the ID directly — proceed with card placeholder details.
+                Err(_) if provider == ProviderKind::Addons => Ok(fallback_details),
+                Err(error) => Err(error),
+            };
+            match details_res {
+                Ok(details) => {
+                    let d_clone = details.clone();
+                    let is_fav = tokio::task::spawn_blocking(move || {
+                        let favs = FavoritesManager::new();
+                        let item =
+                            FavoriteItem::from_details(d_clone.id.provider.cache_key(), &d_clone);
+                        favs.is_favorite(&item.identity())
+                    })
                     .await
-                {
-                    Ok((streams, subtitles)) => {
-                        emit(
-                            &tx,
-                            &ctx,
-                            EngineEvent::StreamsLoaded {
-                                req,
-                                streams,
-                                subtitles,
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        emit(&tx, &ctx, EngineEvent::StreamsFailed { req, error });
+                    .unwrap_or(false);
+
+                    let (eff_season, eff_ep) = if details.is_series() {
+                        let chosen = details
+                            .seasons
+                            .iter()
+                            .find(|s| s.number == season)
+                            .or_else(|| details.seasons.first());
+                        match chosen {
+                            Some(s) => (
+                                s.number,
+                                s.episodes
+                                    .iter()
+                                    .find(|e| e.number == episode)
+                                    .or_else(|| s.episodes.first())
+                                    .map(|e| e.number)
+                                    .unwrap_or(1),
+                            ),
+                            None => (season.max(1), episode.max(1)),
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    let sid = details.id.value.clone();
+                    let d_for_streams = details.clone();
+
+                    emit(
+                        &tx,
+                        &ctx,
+                        EngineEvent::DetailsLoaded {
+                            req,
+                            details,
+                            is_favorite: is_fav,
+                        },
+                    );
+
+                    let tx_p = tx.clone();
+                    let ctx_p = ctx.clone();
+                    match playback::fetch_streams(
+                        &service,
+                        &d_for_streams,
+                        &sid,
+                        eff_season,
+                        eff_ep,
+                        move |partial| {
+                            emit(
+                                &tx_p,
+                                &ctx_p,
+                                EngineEvent::StreamsPartial {
+                                    req,
+                                    streams: partial,
+                                },
+                            );
+                        },
+                    )
+                    .await
+                    {
+                        Ok((streams, subtitles)) => {
+                            emit(
+                                &tx,
+                                &ctx,
+                                EngineEvent::StreamsLoaded {
+                                    req,
+                                    streams,
+                                    subtitles,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            emit(&tx, &ctx, EngineEvent::StreamsFailed { req, error });
+                        }
                     }
                 }
+                Err(error) => emit(&tx, &ctx, EngineEvent::DetailsFailed { req, error }),
             }
-            Err(error) => emit(&tx, &ctx, EngineEvent::DetailsFailed { req, error }),
-        },
+        }
 
         EngineCommand::FetchStreams {
             req,
@@ -509,7 +568,27 @@ async fn handle_command(
             season,
             episode,
         } => {
-            match playback::fetch_streams(&service, &details, &subject_id, season, episode).await {
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            match playback::fetch_streams(
+                &service,
+                &details,
+                &subject_id,
+                season,
+                episode,
+                move |partial| {
+                    emit(
+                        &tx_p,
+                        &ctx_p,
+                        EngineEvent::StreamsPartial {
+                            req,
+                            streams: partial,
+                        },
+                    );
+                },
+            )
+            .await
+            {
                 Ok((streams, subtitles)) => {
                     emit(
                         &tx,
@@ -533,6 +612,9 @@ async fn handle_command(
             episode,
             prefs,
         } => {
+            // Cancel any pending Live TV retry loop when starting VOD playback.
+            LIVE_PLAY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
             let resolved = playback::resolve_release(
                 &service,
                 &release,
@@ -545,19 +627,14 @@ async fn handle_command(
                 Ok(source) => {
                     let prov_key = details.id.provider.cache_key().to_string();
                     let sid = details.id.value.clone();
-                    let d_hist = details.clone();
+                    let d_lookup = details.clone();
 
-                    // Look up resume position and record playback start in history.json.
+                    // Look up resume position first; only record watch history after player spawn succeeds.
                     let resume_seconds = tokio::task::spawn_blocking(move || {
-                        let mut hist = HistoryManager::new();
-                        let resume = hist
-                            .get_item(&prov_key, &sid, season, episode, Some(&d_hist.title))
+                        let hist = HistoryManager::new();
+                        hist.get_item(&prov_key, &sid, season, episode, Some(&d_lookup.title))
                             .filter(|item| item.is_in_progress() && item.progress_seconds > 10)
-                            .map(|item| item.progress_seconds);
-                        let item =
-                            WatchHistoryItem::from_details(&prov_key, &d_hist, season, episode);
-                        hist.record_start(&item, resume.unwrap_or(0));
-                        resume
+                            .map(|item| item.progress_seconds)
                     })
                     .await
                     .ok()
@@ -584,20 +661,29 @@ async fn handle_command(
                         {
                             Ok(Ok((local_url, child))) => {
                                 let mut guard = sidecar_slot.lock().await;
-                                if let Some(mut prev) = guard.take() {
-                                    let _ = prev.kill();
-                                    let _ = prev.wait();
-                                }
-                                *guard = Some(child);
+                                // Reap already-exited sidecars without killing any active player's sidecar.
+                                guard.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+                                guard.push(child);
                                 (local_url, Vec::new())
                             }
-                            _ => (source.url.clone(), source.headers.clone()),
+                            _ => {
+                                emit(
+                                    &tx,
+                                    &ctx,
+                                    EngineEvent::Toast(
+                                        "Local stream proxy failed to start; trying direct playback."
+                                            .into(),
+                                    ),
+                                );
+                                (source.url.clone(), source.headers.clone())
+                            }
                         }
                     } else {
                         (source.url.clone(), source.headers.clone())
                     };
 
                     let vod_title = details.title.clone();
+                    let d_record = details.clone();
                     let launch_res = tokio::task::spawn_blocking(move || {
                         let prov = details.id.provider.cache_key();
                         let req = player::PlaybackLaunch {
@@ -617,6 +703,19 @@ async fn handle_command(
 
                     match launch_res {
                         Ok(spawned) => {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let mut hist = HistoryManager::new();
+                                let prov_key = d_record.id.provider.cache_key().to_string();
+                                let item = WatchHistoryItem::from_details(
+                                    &prov_key,
+                                    &d_record,
+                                    season,
+                                    episode,
+                                );
+                                hist.record_start(&item, resume_seconds.unwrap_or(0));
+                            })
+                            .await;
+
                             let msg = spawned.message.clone();
                             let tx_watch = tx.clone();
                             let ctx_watch = ctx.clone();
@@ -635,14 +734,13 @@ async fn handle_command(
                                 },
                             );
                             emit(&tx, &ctx, EngineEvent::PlaybackResult(Ok(msg)));
+                            // Refresh local Continue Watching row.
+                            emit_library(&tx, &ctx).await;
                         }
                         Err(err) => {
                             emit(&tx, &ctx, EngineEvent::PlaybackResult(Err(err)));
                         }
                     }
-
-                    // Refresh local Continue Watching row.
-                    emit_library(&tx, &ctx).await;
                 }
                 Err(err) => emit(&tx, &ctx, EngineEvent::PlaybackResult(Err(err))),
             }
@@ -661,8 +759,8 @@ async fn handle_command(
                 Some(PathBuf::from(custom_dir.trim()))
             };
             let cancel = Arc::new(AtomicBool::new(false));
-            if let Ok(mut slot) = DOWNLOAD_CANCEL.lock() {
-                *slot = Some(Arc::clone(&cancel));
+            if let Ok(mut flags) = DOWNLOAD_CANCEL.lock() {
+                flags.push(Arc::clone(&cancel));
             }
             let tx_prog = tx.clone();
             let ctx_prog = ctx.clone();
@@ -675,7 +773,7 @@ async fn handle_command(
                 season,
                 episode,
                 custom_path.as_deref(),
-                cancel,
+                Arc::clone(&cancel),
                 move |p| {
                     let pct = p
                         .total
@@ -703,6 +801,9 @@ async fn handle_command(
             )
             .await;
 
+            if let Ok(mut flags) = DOWNLOAD_CANCEL.lock() {
+                flags.retain(|f| !Arc::ptr_eq(f, &cancel));
+            }
             emit(&tx, &ctx, EngineEvent::DownloadFinished(res));
         }
 
@@ -748,9 +849,14 @@ async fn handle_command(
         }
 
         EngineCommand::LoadAddons => {
-            let addons = tokio::task::spawn_blocking(moviebox_tui::config::load_addons)
-                .await
-                .unwrap_or_default();
+            let addons = tokio::task::spawn_blocking(|| {
+                let _guard = crate::services::addons_web::ADDONS_FILE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                moviebox_tui::config::load_addons()
+            })
+            .await
+            .unwrap_or_default();
             emit(&tx, &ctx, EngineEvent::AddonsLoaded(addons));
         }
 
@@ -779,6 +885,9 @@ async fn handle_command(
 
         EngineCommand::ToggleAddon { id } => {
             let addons = tokio::task::spawn_blocking(move || {
+                let _guard = crate::services::addons_web::ADDONS_FILE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let mut list = moviebox_tui::config::load_addons();
                 for a in &mut list {
                     if a.manifest_url == id {
@@ -795,6 +904,9 @@ async fn handle_command(
 
         EngineCommand::RemoveAddon { id } => {
             let addons = tokio::task::spawn_blocking(move || {
+                let _guard = crate::services::addons_web::ADDONS_FILE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let mut list = moviebox_tui::config::load_addons();
                 list.retain(|a| a.manifest_url != id);
                 let _ = moviebox_tui::config::save_addons(&list);
@@ -826,19 +938,31 @@ async fn handle_command(
                     );
                     let tx_done = tx.clone();
                     let ctx_done = ctx.clone();
+                    let slot_done = Arc::clone(&server_slot);
                     tokio::spawn(async move {
-                        if let Some(name) = done_rx.recv().await {
-                            let addons =
-                                tokio::task::spawn_blocking(moviebox_tui::config::load_addons)
-                                    .await
-                                    .unwrap_or_default();
-                            emit(&tx_done, &ctx_done, EngineEvent::AddonsLoaded(addons));
-                            emit(&tx_done, &ctx_done, EngineEvent::AddonWebServerStopped);
-                            emit(
-                                &tx_done,
-                                &ctx_done,
-                                EngineEvent::Toast(format!("Installed from phone: {name}")),
-                            );
+                        match done_rx.recv().await {
+                            Some(name) => {
+                                let addons = tokio::task::spawn_blocking(|| {
+                                    let _guard = crate::services::addons_web::ADDONS_FILE_LOCK
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    moviebox_tui::config::load_addons()
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let _ = slot_done.lock().await.take();
+                                emit(&tx_done, &ctx_done, EngineEvent::AddonsLoaded(addons));
+                                emit(&tx_done, &ctx_done, EngineEvent::AddonWebServerStopped);
+                                emit(
+                                    &tx_done,
+                                    &ctx_done,
+                                    EngineEvent::Toast(format!("Installed from phone: {name}")),
+                                );
+                            }
+                            None => {
+                                let _ = slot_done.lock().await.take();
+                                emit(&tx_done, &ctx_done, EngineEvent::AddonWebServerStopped);
+                            }
                         }
                     });
                 }
@@ -920,8 +1044,6 @@ async fn handle_command(
         }
 
         EngineCommand::PlayLiveChannel { channel, prefs } => {
-            static LIVE_PLAY_SEQ: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
             let seq = LIVE_PLAY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let tx_live = tx.clone();
             let ctx_live = ctx.clone();
@@ -935,9 +1057,13 @@ async fn handle_command(
                     let mut ch = channel.clone();
                     let ext_hint =
                         crate::livetv::proxy::prepare_channel_for_playback(&mut ch).await;
+                    // Route all HTTP(S) channels through the local proxy by default (v4.0.6),
+                    // but if a plain channel (not requiring proxy/DRM/headers/DoH) failed twice,
+                    // allow direct playback on attempt 3 as a last-resort fallback.
                     let use_proxy = ch.needs_proxy()
-                        || ch.stream_url.starts_with("http://")
-                        || ch.stream_url.starts_with("https://");
+                        || (attempt < 3
+                            && (ch.stream_url.starts_with("http://")
+                                || ch.stream_url.starts_with("https://")));
                     let proxy_url = if use_proxy {
                         let mut guard = proxy_live.lock().await;
                         if guard.is_none() {

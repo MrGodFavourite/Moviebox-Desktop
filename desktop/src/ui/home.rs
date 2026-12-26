@@ -170,6 +170,36 @@ pub fn render(
         }
     }
 
+    // --- Mouse wheel scrolling (vertical switches rows; horizontal / Shift+wheel scrolls cards) ---
+    if !blocked {
+        let (scroll_delta, shift_held) = ctx.input(|i| (i.raw_scroll_delta, i.modifiers.shift));
+        if scroll_delta.x.abs() > 0.5 {
+            if state.home.focused_row.is_none() && !state.home.visible_rows().is_empty() {
+                state.home.move_down();
+            }
+            if scroll_delta.x < 0.0 {
+                state.home.move_right();
+            } else {
+                state.home.move_left();
+            }
+        } else if scroll_delta.y.abs() > 0.5 {
+            if shift_held {
+                if state.home.focused_row.is_none() && !state.home.visible_rows().is_empty() {
+                    state.home.move_down();
+                }
+                if scroll_delta.y < 0.0 {
+                    state.home.move_right();
+                } else {
+                    state.home.move_left();
+                }
+            } else if scroll_delta.y < 0.0 {
+                state.home.move_down();
+            } else {
+                state.home.move_up();
+            }
+        }
+    }
+
     // --- Poster rows ---
     let rows = state.home.visible_rows();
     if rows.is_empty() {
@@ -268,8 +298,9 @@ fn draw_poster_row(
     let first_card_idx = selected.saturating_sub(1);
     let scroll_x = (first_card_idx as f32) * stride;
 
-    // Clip posters strictly to the horizontal row viewport (above bottom bar).
-    let clip_rect = canvas.rect(0.0, y + 52.0, DESIGN_W, 560.0);
+    // Clip posters strictly to the horizontal row viewport (never overlapping bottom bar at y=1328).
+    let clip_h = (1328.0 - (y + 52.0)).clamp(0.0, 560.0);
+    let clip_rect = canvas.rect(0.0, y + 52.0, DESIGN_W, clip_h);
     let row_painter = painter.with_clip_rect(clip_rect);
 
     // Draw unfocused cards first, then the focused card on top so its 1.08x scale overlaps cleanly.

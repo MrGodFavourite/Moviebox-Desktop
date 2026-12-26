@@ -39,7 +39,13 @@ pub struct LiveChannel {
 
 impl LiveChannel {
     pub fn identity_key(&self) -> String {
-        format!("{}|{}|{}", self.id, self.stream_url, self.name)
+        // Strip query/fragment parameters so rotating auth tokens (e.g. __hdnea__) don't break favorites.
+        let stable_url = self
+            .stream_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&self.stream_url);
+        format!("{}|{}|{}", self.id, stable_url, self.name)
     }
 
     pub fn needs_proxy(&self) -> bool {

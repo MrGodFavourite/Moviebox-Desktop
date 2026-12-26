@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use moviebox_tui::download::{DownloadOutcome, DownloadProgress};
-use moviebox_tui::providers::addons::aggregator::aggregate_streams_detailed;
+use moviebox_tui::providers::addons::aggregator::{aggregate_streams_progressive, clean_addon_subject_id};
 use moviebox_tui::providers::models::{
     MediaDetails, PlaybackSource, ProviderError, ProviderKind, Release, ResolutionIntent,
     SubtitleOption,
@@ -24,13 +24,17 @@ pub async fn fetch_details(
         .map_err(|e| e.user_message(provider))
 }
 
-pub async fn fetch_streams(
+pub async fn fetch_streams<F>(
     service: &MovieBoxService,
     details: &MediaDetails,
     subject_id: &str,
     season: usize,
     episode: usize,
-) -> Result<(Vec<Release>, Vec<SubtitleOption>), String> {
+    mut on_partial: F,
+) -> Result<(Vec<Release>, Vec<SubtitleOption>), String>
+where
+    F: FnMut(Vec<Release>),
+{
     let provider = details.id.provider;
     let is_series = details.is_series();
 
@@ -80,16 +84,28 @@ pub async fn fetch_streams(
                         .to_string(),
                 );
             }
-            let agg = aggregate_streams_detailed(
+            let agg = aggregate_streams_progressive(
                 &service.addon_client,
                 &addons,
                 subject_id,
                 season,
                 episode,
                 is_series,
+                |partial_releases, _remaining, _statuses| {
+                    if !partial_releases.is_empty() {
+                        on_partial(partial_releases);
+                    }
+                },
             )
             .await;
             if agg.releases.is_empty() {
+                if agg.statuses.is_empty() {
+                    let clean_id = clean_addon_subject_id(subject_id);
+                    let kind = if is_series { "series" } else { "movie" };
+                    return Err(format!(
+                        "No enabled stream addon supports ID '{clean_id}' ({kind}). Use a Cinemeta/IMDb catalog or install an addon supporting this ID prefix."
+                    ));
+                }
                 // Say why, instead of an empty list the user cannot act on.
                 let mut reasons: Vec<String> = agg
                     .failed

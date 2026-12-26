@@ -157,9 +157,11 @@ fn select_best_asset(assets: Vec<ReleaseAsset>) -> Option<ReleaseAsset> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let prefer_deb = std::path::Path::new("/etc/debian_version").is_file();
+        let preferred_ext = if prefer_deb { ".deb" } else { ".tar.gz" };
         assets
             .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
+            .find(|a| a.name.to_ascii_lowercase().ends_with(preferred_ext))
             .or_else(|| assets.first())
             .cloned()
     }

@@ -22,4 +22,4 @@ Exec=/usr/bin/moviebox-desktop --menu
 
 [Desktop Action AddonsWeb]
 Name=Addons Web UI (Phone/Browser)
-Exec=/usr/bin/moviebox-desktop --addons-web
+Exec=/usr/bin/moviebox-desktop --addons-gui

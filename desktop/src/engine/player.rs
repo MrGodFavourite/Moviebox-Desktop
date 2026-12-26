@@ -316,6 +316,7 @@ pub fn launch_media_spawn(
             "--hwdec=auto-safe",
             "--framedrop=vo",
             "--demuxer-lavf-o-add=allowed_extensions=ALL",
+            "--demuxer-lavf-o-add=fflags=+discardcorrupt",
             "--alang=hi,hin,en,eng",
             "--network-timeout=25",
             "--cache=yes",
@@ -411,22 +412,8 @@ fn launch_custom(
         return Err("Invalid custom player command.".to_string());
     };
     let mut cmd = Command::new(program);
-    let mut url_injected = false;
-    for arg in rest {
-        if arg.contains("{url}") {
-            cmd.arg(arg.replace("{url}", url));
-            url_injected = true;
-        } else if arg.contains("{sub}") {
-            if let Some(sub) = subtitle {
-                cmd.arg(arg.replace("{sub}", sub));
-            }
-        } else {
-            cmd.arg(arg);
-        }
-    }
-    if !url_injected {
-        cmd.arg(url);
-    }
+    let built_args = expand_custom_args(rest, url, subtitle);
+    cmd.args(&built_args);
     player::configure_detached_process(&mut cmd);
     let log_path = attach_player_log(&mut cmd);
     let child = cmd
@@ -437,6 +424,32 @@ fn launch_custom(
         child,
         log_path,
     })
+}
+
+fn expand_custom_args(rest: &[String], url: &str, subtitle: Option<&str>) -> Vec<String> {
+    let mut built_args: Vec<String> = Vec::new();
+    let mut url_injected = false;
+    for arg in rest {
+        if arg.contains("{url}") {
+            built_args.push(arg.replace("{url}", url));
+            url_injected = true;
+        } else if arg.contains("{sub}") {
+            if let Some(sub) = subtitle {
+                built_args.push(arg.replace("{sub}", sub));
+            } else if arg == "{sub}"
+                && built_args.last().is_some_and(|prev| prev.starts_with('-'))
+            {
+                // Drop orphaned preceding subtitle flag (e.g. `--sub-file` or `-sub`).
+                built_args.pop();
+            }
+        } else {
+            built_args.push(arg.clone());
+        }
+    }
+    if !url_injected {
+        built_args.push(url.to_string());
+    }
+    built_args
 }
 
 fn split_shell_words(input: &str) -> Vec<String> {

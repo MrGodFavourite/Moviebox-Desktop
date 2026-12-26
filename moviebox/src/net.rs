@@ -146,6 +146,48 @@ fn filter_public_addrs(name: &str, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct RuntimeDohConfig {
+    mode: String,
+    custom_url: String,
+}
+
+static RUNTIME_DOH: std::sync::LazyLock<std::sync::RwLock<Option<RuntimeDohConfig>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+static SYSTEM_RESOLVER: std::sync::LazyLock<Option<Arc<TokioResolver>>> =
+    std::sync::LazyLock::new(|| {
+        let mut builder = TokioResolver::builder_tokio().ok()?;
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        builder.build().ok().map(Arc::new)
+    });
+
+/// Updates the active DoH/DNS provider at runtime (used by Desktop Settings) and clears DoH cache.
+pub fn set_runtime_doh_config(provider: &str, custom_url: &str) {
+    let mode = provider.trim().to_ascii_lowercase();
+    let custom = custom_url.trim().to_string();
+    if let Ok(mut guard) = RUNTIME_DOH.write() {
+        *guard = Some(RuntimeDohConfig {
+            mode,
+            custom_url: custom,
+        });
+    }
+    if let Ok(mut cache) = DOH_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+fn is_runtime_system_dns() -> bool {
+    RUNTIME_DOH
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .map(|c| matches!(c.mode.as_str(), "system" | "off" | "none"))
+        })
+        .unwrap_or(false)
+}
+
 static DOH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
     let cf_addrs = [
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443),
@@ -155,10 +197,20 @@ static DOH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::n
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 443),
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4)), 443),
     ];
+    let q9_addrs = [
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9)), 5053),
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(149, 112, 112, 112)), 5053),
+    ];
+    let ag_addrs = [
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(94, 140, 14, 14)), 443),
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(94, 140, 15, 15)), 443),
+    ];
     reqwest::Client::builder()
         .no_proxy()
         .resolve_to_addrs("cloudflare-dns.com", &cf_addrs)
         .resolve_to_addrs("dns.google", &gg_addrs)
+        .resolve_to_addrs("dns.quad9.net", &q9_addrs)
+        .resolve_to_addrs("dns.adguard-dns.com", &ag_addrs)
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3))
         .pool_idle_timeout(Some(Duration::from_secs(60)))
@@ -186,6 +238,11 @@ const DOH_PREFERRED_SUFFIXES: &[&str] = &[
 pub(crate) fn should_prefer_doh(host: &str) -> bool {
     if name_allows_non_public(host) || host.parse::<IpAddr>().is_ok() {
         return false;
+    }
+    if let Ok(guard) = RUNTIME_DOH.read() {
+        if let Some(cfg) = guard.as_ref() {
+            return !matches!(cfg.mode.as_str(), "system" | "off" | "none");
+        }
     }
     if let Ok(val) = std::env::var("MOVIEBOX_DOH") {
         if val == "0" || val.eq_ignore_ascii_case("false") {
@@ -252,17 +309,36 @@ async fn resolve_via_doh(host: &str) -> Vec<SocketAddr> {
     }
 
     let encoded = encode_path_segment(host);
-    let mut ips = query_doh_endpoint(
-        &format!("https://cloudflare-dns.com/dns-query?name={encoded}&type=A"),
-        host,
-    )
-    .await;
-    if ips.is_empty() {
-        ips = query_doh_endpoint(
-            &format!("https://dns.google/resolve?name={encoded}&type=A"),
-            host,
-        )
-        .await;
+    let mut endpoints: Vec<String> = Vec::with_capacity(3);
+    if let Ok(guard) = RUNTIME_DOH.read() {
+        if let Some(cfg) = guard.as_ref() {
+            match cfg.mode.as_str() {
+                "google" => endpoints.push(format!("https://dns.google/resolve?name={encoded}&type=A")),
+                "quad9" => endpoints.push(format!("https://dns.quad9.net:5053/dns-query?name={encoded}&type=A")),
+                "adguard" => endpoints.push(format!("https://dns.adguard-dns.com/resolve?name={encoded}&type=A")),
+                "custom" if cfg.custom_url.starts_with("https://") => {
+                    let sep = if cfg.custom_url.contains('?') { '&' } else { '?' };
+                    endpoints.push(format!("{}{sep}name={encoded}&type=A", cfg.custom_url));
+                }
+                _ => {}
+            }
+        }
+    }
+    let cf_url = format!("https://cloudflare-dns.com/dns-query?name={encoded}&type=A");
+    let gg_url = format!("https://dns.google/resolve?name={encoded}&type=A");
+    if !endpoints.contains(&cf_url) {
+        endpoints.push(cf_url);
+    }
+    if !endpoints.contains(&gg_url) {
+        endpoints.push(gg_url);
+    }
+
+    let mut ips = Vec::new();
+    for ep in &endpoints {
+        ips = query_doh_endpoint(ep, host).await;
+        if !ips.is_empty() {
+            break;
+        }
     }
 
     if !ips.is_empty() {
@@ -281,7 +357,15 @@ async fn resolve_via_doh(host: &str) -> Vec<SocketAddr> {
 
 impl Resolve for FallbackResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let primary = GLOBAL_RESOLVER.as_ref().map(Arc::clone);
+        let system_dns_mode = is_runtime_system_dns();
+        let primary = if system_dns_mode {
+            SYSTEM_RESOLVER
+                .as_ref()
+                .or(GLOBAL_RESOLVER.as_ref())
+                .map(Arc::clone)
+        } else {
+            GLOBAL_RESOLVER.as_ref().map(Arc::clone)
+        };
         let fallback = FALLBACK_RESOLVER.as_ref().map(Arc::clone);
         Box::pin(async move {
             let host = name.as_str().to_string();
@@ -340,7 +424,7 @@ impl Resolve for FallbackResolver {
                     }
                 }
             }
-            if !prefer_doh {
+            if !prefer_doh && !system_dns_mode {
                 let doh_addrs = resolve_via_doh(&host).await;
                 if !doh_addrs.is_empty() {
                     let addrs: Addrs = Box::new(doh_addrs.into_iter());

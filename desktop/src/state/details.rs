@@ -74,6 +74,7 @@ pub struct DetailsState {
     pub want_season: usize,
     pub want_episode: usize,
     pub scroll_to_focus: bool,
+    pub scroll_chips_to_focus: bool,
 }
 
 impl DetailsState {
@@ -99,6 +100,7 @@ impl DetailsState {
             want_season: 0,
             want_episode: 0,
             scroll_to_focus: false,
+            scroll_chips_to_focus: false,
         }
     }
 

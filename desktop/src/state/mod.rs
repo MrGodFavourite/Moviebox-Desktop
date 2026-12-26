@@ -166,6 +166,10 @@ impl AppState {
         self.modals.doh_provider = non_empty(prefs.doh_provider(), "cloudflare");
         self.modals.doh_custom_url = prefs.doh_custom_url().to_string();
         crate::livetv::doh::set_active(&self.modals.doh_provider, &self.modals.doh_custom_url);
+        moviebox_tui::net::set_runtime_doh_config(
+            &self.modals.doh_provider,
+            &self.modals.doh_custom_url,
+        );
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>) {

@@ -111,6 +111,9 @@ impl ImageCache {
                     entry.attempts = entry.attempts.saturating_add(1);
                     let backoff_secs = 2u64.saturating_pow(u32::from(entry.attempts.min(5)));
                     entry.retry_after = Instant::now() + Duration::from_secs(backoff_secs);
+                    if entry.attempts < MAX_RETRIES {
+                        ctx.request_repaint_after(Duration::from_secs(backoff_secs));
+                    }
                 }
             }
         }

@@ -28,6 +28,7 @@ fn init_desktop_network_env() {
     };
     let doh_custom = saved_prefs.doh_custom_url().trim();
     livetv::doh::set_active(doh_provider, doh_custom);
+    moviebox_tui::net::set_runtime_doh_config(doh_provider, doh_custom);
 
     // SAFETY: Called once on the main thread at process startup before spawning any threads.
     unsafe {
@@ -40,6 +41,23 @@ fn init_desktop_network_env() {
         }
     }
 }
+
+/// On Windows release builds (`windows_subsystem = "windows"`), re-attaches to the parent
+/// terminal so CLI flags (`--version`, `--self-check`, `--addons-web`) print output visibly.
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: Standard Win32 call; harmless if there is no parent console.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console() {}
 
 /// Headless phone-pairing server: prints the one-time URL and waits for one install.
 fn run_addons_web() {
@@ -89,11 +107,13 @@ fn main() -> eframe::Result<()> {
     }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
+        attach_parent_console();
         println!("moviebox-desktop {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
     if args.iter().any(|a| a == "--self-check") {
+        attach_parent_console();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
@@ -108,6 +128,7 @@ fn main() -> eframe::Result<()> {
     }
 
     if args.iter().any(|a| a == "--addons-web") {
+        attach_parent_console();
         run_addons_web();
         return Ok(());
     }
@@ -123,6 +144,9 @@ fn main() -> eframe::Result<()> {
     let opts = LaunchOptions {
         start_livetv: args.iter().any(|a| a == "--livetv" || a == "--live-tv"),
         start_menu: args.iter().any(|a| a == "--menu" || a == "--search"),
+        start_addons_web: args
+            .iter()
+            .any(|a| a == "--addons-gui" || a == "--addons-web-ui"),
     };
 
     let mut viewport = egui::ViewportBuilder::default()

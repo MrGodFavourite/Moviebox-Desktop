@@ -64,6 +64,7 @@ impl QuickMenuState {
         self.open = true;
         self.selected_side = 0;
         self.query = initial_query.to_string();
+        self.suggestions.clear();
         self.request_focus_input = true;
     }
 

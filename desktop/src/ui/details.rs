@@ -65,6 +65,11 @@ pub fn render(
         400.0,
     );
 
+    let hints_w = if state.download_status.is_some() {
+        (DESIGN_W - 980.0 - 600.0 - 24.0).max(200.0)
+    } else {
+        1380.0
+    };
     canvas.draw_text_ellipsis(
         painter,
         canvas.pos(600.0, 81.0),
@@ -72,7 +77,7 @@ pub fn render(
         "Up/Down move   Enter select   Left/Right episode   [ ] season   L language   S/Q/K filters   C clear   F fav   D download",
         theme::font_regular(canvas.s(19.0)),
         theme::TEXT_MUTED,
-        1380.0,
+        hints_w,
     );
 
     if let Some(status) = &state.download_status {
@@ -188,11 +193,17 @@ pub fn render(
     {
         let desc_rect = canvas.rect(rx, 276.0, rw, 128.0);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(desc_rect), |ui| {
-            ui.label(
-                egui::RichText::new(desc)
-                    .font(theme::font_regular(canvas.s(24.0)))
-                    .color(theme::TEXT_MUTED),
-            );
+            ui.set_clip_rect(desc_rect);
+            egui::ScrollArea::vertical()
+                .id_salt("det_desc_scroll")
+                .max_height(desc_rect.height())
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(desc)
+                            .font(theme::font_regular(canvas.s(24.0)))
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
         });
     }
 
@@ -290,7 +301,11 @@ pub fn render(
                                 theme::CHIP
                             })
                             .corner_radius(canvas.radius(12.0));
-                            if ui.add(btn).clicked() {
+                            let resp = ui.add(btn);
+                            if active && det_state.scroll_chips_to_focus {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if resp.clicked() {
                                 intent = UiIntent::SelectSeason(i);
                             }
                         }
@@ -323,7 +338,11 @@ pub fn render(
                                     theme::CHIP
                                 })
                                 .corner_radius(canvas.radius(12.0));
-                                if ui.add(btn).clicked() {
+                                let resp = ui.add(btn);
+                                if active && det_state.scroll_chips_to_focus {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if resp.clicked() {
                                     intent = UiIntent::SelectEpisode(i);
                                 }
                             }
@@ -358,7 +377,11 @@ pub fn render(
                                 theme::CHIP
                             })
                             .corner_radius(canvas.radius(12.0));
-                            if ui.add(btn).clicked() {
+                            let resp = ui.add(btn);
+                            if active && det_state.scroll_chips_to_focus {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if resp.clicked() {
                                 intent = UiIntent::SelectLanguage(i);
                             }
                         }
@@ -366,6 +389,12 @@ pub fn render(
                 });
         });
         cur_y += 62.0;
+    }
+
+    if det_state.scroll_chips_to_focus {
+        if let Some(ds) = state.details.as_mut() {
+            ds.scroll_chips_to_focus = false;
+        }
     }
 
     // --- Stream Filter Bar (Source / Quality / Language) ---
@@ -499,51 +528,49 @@ pub fn render(
             FilterKind::Quality => det_state.filter.quality.clone(),
             FilterKind::Language => det_state.filter.language.clone(),
         };
-        let strip = canvas.rect(rx, list_y, rw, 52.0);
-        let strip_painter = painter.with_clip_rect(strip.expand(canvas.s(3.0)));
+        let strip = canvas.rect(rx, list_y, rw, 58.0);
         let font = theme::font_medium(canvas.s(21.0));
-        let mut ox = rx;
-        for (oi, (val, label, count)) in opts.into_iter().enumerate() {
-            let text = format!("{label}  {count}");
-            let w = text_width(painter, canvas, &text, font.clone()) + 40.0;
-            if ox + w > rx + rw {
-                break;
-            }
-            let rect = canvas.rect(ox, list_y, w, 52.0);
-            let resp = ui.interact(rect, ui.id().with(("det_filter_opt", oi)), Sense::click());
-            let active = val == current;
-            canvas.draw_panel(
-                &strip_painter,
-                rect,
-                26.0,
-                if active {
-                    theme::FOCUS_CYAN
-                } else if resp.hovered() {
-                    theme::TAB_ACTIVE
-                } else {
-                    theme::CHIP
-                },
-                Some((1.5, if active { theme::FOCUS_CYAN } else { theme::LINE })),
-            );
-            strip_painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                &text,
-                font.clone(),
-                if active {
-                    theme::BG_BLACK
-                } else {
-                    theme::TEXT_WHITE
-                },
-            );
-            if resp.clicked() {
-                intent = UiIntent::SetStreamFilter(open_kind, val);
-                if let Some(ds) = state.details.as_mut() {
-                    ds.open_filter = None;
-                }
-            }
-            ox += w + 12.0;
-        }
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip), |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("det_filter_opts", open_kind as u8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = canvas.s(12.0);
+                        for (val, label, count) in opts {
+                            let text = format!("{label}  {count}");
+                            let active = val == current;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(text).font(font.clone()).color(if active {
+                                    theme::BG_BLACK
+                                } else {
+                                    theme::TEXT_WHITE
+                                }),
+                            )
+                            .fill(if active {
+                                theme::FOCUS_CYAN
+                            } else {
+                                theme::CHIP
+                            })
+                            .stroke(Stroke::new(
+                                1.5,
+                                if active {
+                                    theme::FOCUS_CYAN
+                                } else {
+                                    theme::LINE
+                                },
+                            ))
+                            .min_size(Vec2::new(0.0, canvas.s(46.0)))
+                            .corner_radius(canvas.radius(24.0));
+                            if ui.add(btn).clicked() {
+                                intent = UiIntent::SetStreamFilter(open_kind, val);
+                                if let Some(ds) = state.details.as_mut() {
+                                    ds.open_filter = None;
+                                }
+                            }
+                        }
+                    });
+                });
+        });
         list_y += 66.0;
     }
 
@@ -560,13 +587,21 @@ pub fn render(
 
     let inner_rect = list_rect.shrink(canvas.s(16.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-        if det_state.loading_streams {
+        if det_state.loading_streams && det_state.streams.is_empty() {
             ui.label(
                 egui::RichText::new("Loading streams...")
                     .font(theme::font_medium(canvas.s(26.0)))
                     .color(theme::TEXT_MUTED),
             );
             return;
+        }
+        if det_state.loading_streams {
+            ui.label(
+                egui::RichText::new("Loading more streams...")
+                    .font(theme::font_regular(canvas.s(20.0)))
+                    .color(theme::FOCUS_CYAN),
+            );
+            ui.add_space(canvas.s(6.0));
         }
         if let Some(err) = &det_state.error {
             ui.label(

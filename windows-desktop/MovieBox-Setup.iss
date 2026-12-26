@@ -90,3 +90,29 @@ begin
     and (not FileExists(ExpandConstant('{localappdata}\Microsoft\WinGet\Links\mpv.exe')))
     and (not FileExists('C:\Program Files\VideoLAN\VLC\vlc.exe'));
 end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  OrigPath, Target, UpperPath, UpperTarget: string;
+  P: Integer;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    if RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+    begin
+      Target := ExpandConstant('{app}');
+      UpperPath := ';' + Uppercase(OrigPath) + ';';
+      UpperTarget := ';' + Uppercase(Target) + ';';
+      P := Pos(UpperTarget, UpperPath);
+      if P > 0 then
+      begin
+        Delete(OrigPath, P, Length(Target) + 1);
+        if (Length(OrigPath) > 0) and (OrigPath[Length(OrigPath)] = ';') then
+          Delete(OrigPath, Length(OrigPath), 1);
+        if (Length(OrigPath) > 0) and (OrigPath[1] = ';') then
+          Delete(OrigPath, 1, 1);
+        RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath);
+      end;
+    end;
+  end;
+end;

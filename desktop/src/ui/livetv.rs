@@ -208,6 +208,22 @@ pub fn render(
                     .font(theme::font_medium(canvas.s(28.0)))
                     .color(theme::LIVE_RED),
             );
+            ui.add_space(canvas.s(18.0));
+            let retry_btn = egui::Button::new(
+                egui::RichText::new("Retry")
+                    .font(theme::font_bold(canvas.s(24.0)))
+                    .color(theme::TEXT_WHITE),
+            )
+            .fill(theme::LIVE_RED)
+            .min_size(Vec2::new(canvas.s(160.0), canvas.s(54.0)))
+            .corner_radius(canvas.radius(14.0));
+            if ui.add(retry_btn).clicked() {
+                intent = UiIntent::SelectLiveTvCountry(
+                    state.livetv.country_code.clone(),
+                    state.livetv.country_name.clone(),
+                    state.livetv.country_flag.clone(),
+                );
+            }
             return;
         }
         if state.livetv.loading && filtered.is_empty() {

@@ -19,6 +19,9 @@ use crate::platform::detect_lan_ipv4;
 
 const SERVER_TTL: Duration = Duration::from_secs(600);
 
+/// Serializes read-modify-write access to `addons.json` across UI toggles and web installs.
+pub static ADDONS_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct AddonWebServerHandle {
     pub url: String,
     pub token_preview: String,
@@ -266,6 +269,7 @@ pub async fn install_addon_url(raw_url: &str) -> Result<String, String> {
     let installed = InstalledAddon::from_manifest(normalized.clone(), &manifest);
 
     tokio::task::spawn_blocking(move || {
+        let _guard = ADDONS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut list = moviebox_tui::config::load_addons();
         let key = normalized.trim().trim_end_matches('/').to_ascii_lowercase();
         list.retain(|a| {

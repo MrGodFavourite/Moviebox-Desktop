@@ -49,12 +49,41 @@ impl Provider for AddonClient {
             ));
         }
 
+        let pick_catalog_id = |addon: &InstalledAddon, media_type: &str| -> String {
+            // Prefer a catalog that explicitly declares the `search` extra for this media type.
+            if let Some(cat) = addon.catalogs.iter().find(|c| {
+                c.r#type.eq_ignore_ascii_case(media_type)
+                    && c.extra
+                        .iter()
+                        .any(|e| e.name.eq_ignore_ascii_case("search"))
+            }) {
+                return cat.id.clone();
+            }
+            // Otherwise prefer "top" if declared for this type, else first catalog of this type.
+            if let Some(cat) = addon
+                .catalogs
+                .iter()
+                .find(|c| c.r#type.eq_ignore_ascii_case(media_type) && c.id == "top")
+                .or_else(|| {
+                    addon
+                        .catalogs
+                        .iter()
+                        .find(|c| c.r#type.eq_ignore_ascii_case(media_type))
+                })
+            {
+                return cat.id.clone();
+            }
+            "top".to_string()
+        };
+
         let mut combined = Vec::new();
         for addon in catalog_addons {
             let base_url = Self::base_addon_url(&addon.manifest_url);
+            let movie_cat = pick_catalog_id(addon, "movie");
+            let series_cat = pick_catalog_id(addon, "series");
             let (movies_res, series_res) = tokio::join!(
-                self.fetch_catalog_search(&base_url, "movie", "top", query),
-                self.fetch_catalog_search(&base_url, "series", "top", query),
+                self.fetch_catalog_search(&base_url, "movie", &movie_cat, query),
+                self.fetch_catalog_search(&base_url, "series", &series_cat, query),
             );
             if let Ok(movies) = movies_res {
                 combined.extend(movies);

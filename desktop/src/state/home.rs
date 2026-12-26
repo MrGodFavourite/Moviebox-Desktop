@@ -69,6 +69,8 @@ pub struct HomeState {
     pub error: Option<String>,
     /// `None` means focus is on the top bar (`top_focus`); `Some(idx)` is a row index.
     pub focused_row: Option<usize>,
+    /// Tracks which semantic row is focused so inserting/removing rows preserves focus.
+    pub focused_row_kind: Option<RowKind>,
     pub top_focus: usize,
     pub row_cols: HashMap<RowKind, usize>,
     pub row_scroll_offsets: HashMap<RowKind, f32>,
@@ -85,6 +87,7 @@ impl Default for HomeState {
             loading: true,
             error: None,
             focused_row: Some(0),
+            focused_row_kind: None,
             top_focus: TOP_SEARCH,
             row_cols: HashMap::new(),
             row_scroll_offsets: HashMap::new(),
@@ -134,8 +137,18 @@ impl HomeState {
             return;
         }
         if let Some(r) = self.focused_row {
-            if r >= rows.len() {
-                self.focused_row = Some(rows.len() - 1);
+            if let Some(kind) = self.focused_row_kind {
+                if let Some(pos) = rows.iter().position(|row| row.kind == kind) {
+                    self.focused_row = Some(pos);
+                } else {
+                    let clamped = r.min(rows.len() - 1);
+                    self.focused_row = Some(clamped);
+                    self.focused_row_kind = rows.get(clamped).map(|row| row.kind);
+                }
+            } else {
+                let clamped = r.min(rows.len() - 1);
+                self.focused_row = Some(clamped);
+                self.focused_row_kind = rows.get(clamped).map(|row| row.kind);
             }
         }
         for row in &rows {
@@ -160,6 +173,7 @@ impl HomeState {
         self.loading = false;
         self.error = None;
         self.focused_row = Some(0);
+        self.focused_row_kind = Some(RowKind::Results);
         self.row_cols.clear();
         self.row_scroll_offsets.clear();
     }
@@ -182,6 +196,7 @@ impl HomeState {
             return false;
         };
         self.focused_row = Some(pos);
+        self.focused_row_kind = Some(RowKind::Favorites);
         self.row_cols.insert(RowKind::Favorites, 0);
         true
     }
@@ -195,10 +210,18 @@ impl HomeState {
     }
 
     pub fn move_up(&mut self) {
+        let rows = self.visible_rows();
         match self.focused_row {
             None => {}
-            Some(0) => self.focused_row = None,
-            Some(r) => self.focused_row = Some(r - 1),
+            Some(0) => {
+                self.focused_row = None;
+                self.focused_row_kind = None;
+            }
+            Some(r) => {
+                let next = r - 1;
+                self.focused_row = Some(next);
+                self.focused_row_kind = rows.get(next).map(|row| row.kind);
+            }
         }
     }
 
@@ -208,8 +231,15 @@ impl HomeState {
             return;
         }
         match self.focused_row {
-            None => self.focused_row = Some(0),
-            Some(r) if r + 1 < rows.len() => self.focused_row = Some(r + 1),
+            None => {
+                self.focused_row = Some(0);
+                self.focused_row_kind = rows.first().map(|row| row.kind);
+            }
+            Some(r) if r + 1 < rows.len() => {
+                let next = r + 1;
+                self.focused_row = Some(next);
+                self.focused_row_kind = rows.get(next).map(|row| row.kind);
+            }
             _ => {}
         }
     }
@@ -251,6 +281,7 @@ impl HomeState {
 
     pub fn select_card(&mut self, row_idx: usize, kind: RowKind, col: usize) {
         self.focused_row = Some(row_idx);
+        self.focused_row_kind = Some(kind);
         self.row_cols.insert(kind, col);
     }
 }

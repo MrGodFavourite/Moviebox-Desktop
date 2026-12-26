@@ -26,6 +26,7 @@ use crate::ui::theme;
 pub struct LaunchOptions {
     pub start_livetv: bool,
     pub start_menu: bool,
+    pub start_addons_web: bool,
 }
 
 pub struct MovieBoxApp {
@@ -89,6 +90,9 @@ impl MovieBoxApp {
         if opts.start_livetv {
             app.state.screen = Screen::LiveTv;
             app.init_livetv();
+        } else if opts.start_addons_web {
+            app.state.modals.active = ActiveModal::Addons;
+            app.engine.send(EngineCommand::StartAddonWebServer);
         } else if opts.start_menu {
             app.state.menu.open_for_search("");
         }
@@ -264,6 +268,7 @@ impl MovieBoxApp {
                         ds.select_current_dub();
                         ds.select_wanted_episode();
                         ds.clamp_indices();
+                        ds.scroll_chips_to_focus = true;
                     }
                 }
                 EngineEvent::DetailsFailed { req, error } => {
@@ -274,6 +279,15 @@ impl MovieBoxApp {
                             ds.error = Some(error.clone());
                         }
                         self.state.show_toast(error);
+                    }
+                }
+                EngineEvent::StreamsPartial { req, streams } => {
+                    if req == self.details_req
+                        && let Some(ds) = self.state.details.as_mut()
+                    {
+                        ds.streams = streams;
+                        ds.error = None;
+                        ds.clamp_indices();
                     }
                 }
                 EngineEvent::StreamsLoaded {
@@ -307,7 +321,10 @@ impl MovieBoxApp {
                     }
                     match res {
                         Ok(msg) => self.state.show_toast(msg),
-                        Err(err) => self.state.show_toast(err),
+                        Err(err) => {
+                            self.last_play = None;
+                            self.state.show_toast(err);
+                        }
                     }
                 }
                 EngineEvent::DownloadProgress(msg) => {
@@ -795,21 +812,25 @@ impl MovieBoxApp {
             UiIntent::OpenLiveTv => {
                 self.state.menu.close();
                 self.state.modals.active = ActiveModal::None;
+                self.state.details = None;
                 self.state.screen = Screen::LiveTv;
                 if !self.livetv_initialized {
                     self.init_livetv();
                 }
             }
             UiIntent::OpenFavorites => {
+                if self.state.home.favorites.is_empty() {
+                    self.state
+                        .show_toast("No Favorites yet — open any title and click Favorite.");
+                    return;
+                }
+                self.state.details = None;
                 self.state.screen = Screen::Home;
                 if self.state.search_active_query.take().is_some() {
                     self.state.home.clear_results();
                     self.load_home();
                 }
-                if !self.state.home.focus_favorites() {
-                    self.state
-                        .show_toast("No Favorites yet — open any title and click Favorite.");
-                }
+                let _ = self.state.home.focus_favorites();
             }
             UiIntent::OpenModal(modal) => {
                 self.state.menu.close();
@@ -842,18 +863,21 @@ impl MovieBoxApp {
                 if let Some(ds) = self.state.details.as_mut() {
                     ds.season_index = idx;
                     ds.episode_index = 0;
+                    ds.scroll_chips_to_focus = true;
                 }
                 self.fetch_streams();
             }
             UiIntent::SelectEpisode(idx) => {
                 if let Some(ds) = self.state.details.as_mut() {
                     ds.episode_index = idx;
+                    ds.scroll_chips_to_focus = true;
                 }
                 self.fetch_streams();
             }
             UiIntent::SelectLanguage(idx) => {
                 if let Some(ds) = self.state.details.as_mut() {
                     ds.language_index = idx;
+                    ds.scroll_chips_to_focus = true;
                 }
                 self.fetch_streams();
             }
@@ -931,6 +955,7 @@ impl MovieBoxApp {
                 self.state.livetv.country_flag = flag.clone();
                 self.state.livetv.selected_category = "All".to_string();
                 self.state.livetv.focused_index = 0;
+                self.state.livetv.error = None;
                 self.state.livetv.loading = true;
 
                 let prefs = &mut self.state.prefs;
@@ -1021,6 +1046,7 @@ impl MovieBoxApp {
             }
             UiIntent::SaveDohSettings(provider, custom_url) => {
                 crate::livetv::doh::set_active(&provider, &custom_url);
+                moviebox_tui::net::set_runtime_doh_config(&provider, &custom_url);
                 self.state.prefs.set_str("doh_provider", provider);
                 self.state.prefs.set_str("doh_custom_url", custom_url);
                 self.state.modals.active = ActiveModal::None;
@@ -1085,8 +1111,21 @@ impl MovieBoxApp {
                 self.open_details_for_card(card);
             }
             UiIntent::SaveConfig => {
+                let enabled = self.state.enabled_providers();
+                let mut switched = false;
+                if !enabled.contains(&self.state.active_provider) {
+                    let fallback = enabled[0];
+                    self.state.active_provider = fallback;
+                    self.state.config.active_provider = fallback;
+                    self.state.search_active_query = None;
+                    self.state.home.clear_results();
+                    switched = true;
+                }
                 self.engine
                     .send(EngineCommand::SaveConfig(self.state.config.clone()));
+                if switched {
+                    self.load_home();
+                }
             }
         }
     }
@@ -1166,6 +1205,7 @@ impl MovieBoxApp {
         let is_series = card.media_type == MediaType::Series;
         let init_season = if is_series { card.season } else { 0 };
         let init_episode = if is_series { card.episode.max(1) } else { 0 };
+        let fallback_details = placeholder.clone();
         let mut details = DetailsState::new(placeholder, false);
         details.want_season = init_season;
         details.want_episode = init_episode;
@@ -1178,6 +1218,7 @@ impl MovieBoxApp {
             subject_id: card.id,
             season: init_season,
             episode: init_episode,
+            fallback_details,
         });
     }
 }

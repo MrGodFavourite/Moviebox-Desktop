@@ -30,6 +30,7 @@ cp "$ROOT/linux-desktop/moviebox-desktop.desktop" "$STAGE/usr/share/applications
 cp "$ROOT/linux-desktop/assets/icon.png" "$STAGE/usr/share/icons/hicolor/256x256/apps/moviebox-desktop.png"
 
 INSTALLED_SIZE="$(du -sk "$STAGE/usr" | awk '{print $1}')"
+GLIBC_VER="$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || echo '2.39')"
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
@@ -39,7 +40,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: MrGodFavourite <https://github.com/MrGodFavourite>
-Depends: libc6, libgl1 | libgl1-mesa-glx, libx11-6, libxkbcommon0
+Depends: libc6 (>= ${GLIBC_VER}), libgl1 | libgl1-mesa-glx, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
 Recommends: mpv, yt-dlp, ffmpeg
 Description: Native Rust MovieBox Desktop app for Linux
  Native egui/eframe desktop client matching MovieBox-Tv with Home poster rows,

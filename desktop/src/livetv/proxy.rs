@@ -241,7 +241,6 @@ fn build_entry_proxy_url(port: u16, sid: &str, upstream: &str, ext_hint: Option<
 }
 
 /// Checks whether a header contains credentials/cookies that must never cross plain HTTP.
-#[allow(dead_code)]
 pub fn is_sensitive_auth_header(name: &str) -> bool {
     let l = name.trim().to_ascii_lowercase();
     matches!(
@@ -810,7 +809,11 @@ async fn send_upstream_request(
             } else {
                 c.get(u)
             };
+            let is_plain_http = u.starts_with("http://");
             for (k, v) in hdrs {
+                if is_plain_http && is_sensitive_auth_header(k) {
+                    continue;
+                }
                 req = req.header(k.as_str(), v.as_str());
             }
             if let Some(range) = range {

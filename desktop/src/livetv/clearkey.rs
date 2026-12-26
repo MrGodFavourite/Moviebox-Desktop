@@ -263,8 +263,9 @@ impl Fmp4CencDecryptor {
         if let Some(k) = self.keys.get(kid) {
             return Some(*k);
         }
-        // Safe single-key fallback only when exactly one key is registered for this channel.
-        if self.keys.len() == 1 {
+        // Safe single-key fallback only when the segment had no explicit KID (all zeros).
+        // Never decrypt with a mismatched KID, which corrupts video into macroblock glitches.
+        if self.keys.len() == 1 && *kid == [0u8; 16] {
             return self.keys.values().next().copied();
         }
         None
@@ -552,17 +553,7 @@ impl Fmp4CencDecryptor {
             let iv_size = if let Some(info) = tinfo {
                 info.default_iv_size as usize
             } else if let Some(sp) = senc_payload {
-                if sp.len() >= 8 {
-                    let s_flags = u32::from_be_bytes([0, sp[1], sp[2], sp[3]]);
-                    let s_cnt = u32::from_be_bytes([sp[4], sp[5], sp[6], sp[7]]) as usize;
-                    if (s_flags & 0x02) == 0 && s_cnt > 0 && sp.len() - 8 == s_cnt * 16 {
-                        16
-                    } else {
-                        8
-                    }
-                } else {
-                    8
-                }
+                infer_senc_iv_size(sp)
             } else {
                 8
             };
@@ -581,6 +572,10 @@ impl Fmp4CencDecryptor {
                 || (tinfo.is_some_and(|t| t.is_protected != 0)
                     && iv_size == 0
                     && default_civ.is_some());
+
+            let mut saw_protected = false;
+            let mut missing_key = false;
+            let mut decrypted_in_traf = false;
 
             if can_decrypt && !truns.is_empty() {
                 let mut sample_idx = 0usize;
@@ -631,6 +626,7 @@ impl Fmp4CencDecryptor {
                         }
 
                         if is_prot != 0 {
+                            saw_protected = true;
                             if let Some(key) = self.resolve_key(&kid) {
                                 let (iv, subs): ([u8; 16], &[(u16, u32)]) =
                                     if let Some(s) = senc_samples.get(sample_idx) {
@@ -654,10 +650,15 @@ impl Fmp4CencDecryptor {
                                         if &scheme == b"cbcs" { cblk } else { 0 },
                                         if &scheme == b"cbcs" { sblk } else { 0 },
                                     );
+                                } else if &scheme == b"cens" {
+                                    decrypt_sample_cens(slice, &key, &iv, subs, cblk, sblk);
                                 } else {
                                     decrypt_sample_cenc(slice, &key, &iv, subs);
                                 }
                                 decrypted_any = true;
+                                decrypted_in_traf = true;
+                            } else {
+                                missing_key = true;
                             }
                         }
 
@@ -667,9 +668,17 @@ impl Fmp4CencDecryptor {
                 }
             }
 
+            // Never strip senc/saio/saiz if protected samples could not be decrypted.
+            if missing_key
+                || (saw_protected && !decrypted_in_traf)
+                || (tinfo.is_none() && senc_payload.is_some() && !decrypted_in_traf)
+            {
+                return None;
+            }
+
             let adjust_trun =
                 stripped_in_traf && (base_data_offset.is_none() || default_base_is_moof);
-            if stripped_in_traf {
+            if stripped_in_traf && !saw_protected {
                 decrypted_any = true;
             }
             moof_children.push(MoofChild::Traf {
@@ -1168,6 +1177,46 @@ struct SampleAux {
     subsamples: Vec<(u16, u32)>,
 }
 
+fn senc_matches_iv_size(senc: &[u8], iv_size: usize) -> bool {
+    if senc.len() < 8 {
+        return false;
+    }
+    let flags = u32::from_be_bytes([0, senc[1], senc[2], senc[3]]);
+    let use_subsamples = (flags & 0x02) != 0;
+    let count = u32::from_be_bytes([senc[4], senc[5], senc[6], senc[7]]) as usize;
+    if count == 0 {
+        return senc.len() == 8;
+    }
+    let mut off = 8usize;
+    for _ in 0..count {
+        if off + iv_size > senc.len() {
+            return false;
+        }
+        off += iv_size;
+        if use_subsamples {
+            if off + 2 > senc.len() {
+                return false;
+            }
+            let sub_count = u16::from_be_bytes([senc[off], senc[off + 1]]) as usize;
+            off += 2;
+            let bytes_needed = sub_count.saturating_mul(6);
+            if off + bytes_needed > senc.len() {
+                return false;
+            }
+            off += bytes_needed;
+        }
+    }
+    off == senc.len()
+}
+
+fn infer_senc_iv_size(senc: &[u8]) -> usize {
+    if senc_matches_iv_size(senc, 16) && !senc_matches_iv_size(senc, 8) {
+        16
+    } else {
+        8
+    }
+}
+
 fn parse_senc(senc: &[u8], iv_size: usize, constant_iv: [u8; 16]) -> Vec<SampleAux> {
     if senc.len() < 8 {
         return Vec::new();
@@ -1233,6 +1282,55 @@ pub fn decrypt_sample_cenc(
         let end = pos.saturating_add(enc as usize).min(sample.len());
         if pos < end {
             cipher.apply_keystream(&mut sample[pos..end]);
+        }
+        pos = end;
+    }
+}
+
+fn decrypt_ctr_pattern(
+    buf: &mut [u8],
+    cipher: &mut Aes128Ctr,
+    crypt_blocks: u8,
+    skip_blocks: u8,
+) {
+    if crypt_blocks == 0 || skip_blocks == 0 {
+        cipher.apply_keystream(buf);
+        return;
+    }
+    let crypt_len = (crypt_blocks as usize) * 16;
+    let skip_len = (skip_blocks as usize) * 16;
+    let mut off = 0usize;
+    // Per ISO/IEC 23001-7 §10.3 (cens), pattern applies to complete 16-byte blocks;
+    // trailing partial blocks (< 16 bytes) remain clear.
+    let full_end = buf.len() - (buf.len() % 16);
+    while off < full_end {
+        let c_end = (off + crypt_len).min(full_end);
+        if off < c_end {
+            cipher.apply_keystream(&mut buf[off..c_end]);
+        }
+        off = c_end.saturating_add(skip_len);
+    }
+}
+
+pub fn decrypt_sample_cens(
+    sample: &mut [u8],
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    subsamples: &[(u16, u32)],
+    crypt_blocks: u8,
+    skip_blocks: u8,
+) {
+    let mut cipher = Aes128Ctr::new(key.into(), iv.into());
+    if subsamples.is_empty() {
+        decrypt_ctr_pattern(sample, &mut cipher, crypt_blocks, skip_blocks);
+        return;
+    }
+    let mut pos = 0usize;
+    for &(clear, enc) in subsamples {
+        pos = pos.saturating_add(clear as usize).min(sample.len());
+        let end = pos.saturating_add(enc as usize).min(sample.len());
+        if pos < end {
+            decrypt_ctr_pattern(&mut sample[pos..end], &mut cipher, crypt_blocks, skip_blocks);
         }
         pos = end;
     }
