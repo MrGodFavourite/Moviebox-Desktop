@@ -11,11 +11,11 @@ on:
         options: [release, prerelease, draft, artifact-only]
         default: release
       version:
-        description: "New version, e.g. 2.0.0 (empty = keep current)"
+        description: "New version, e.g. 2.1.0 (empty = keep current)"
         type: string
         default: ""
       run_tests:
-        description: "Run Rust tests, clippy, and Python syntax checks"
+        description: "Run Rust tests and clippy"
         type: boolean
         default: true
 
@@ -43,54 +43,53 @@ jobs:
         env:
           NEW: ${{ inputs.version }}
         run: |
-          CUR=$(grep -m1 '^version' moviebox/Cargo.toml | cut -d'"' -f2)
+          CUR=$(grep -m1 '^version' desktop/Cargo.toml | cut -d'"' -f2)
           if [ -n "$NEW" ]; then
             NEW="${NEW#v}"
             if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Version must look like 2.0.0"; exit 1
+              echo "::error::Version must look like 2.1.0"; exit 1
             fi
-            sed -i "0,/^version *=.*/s//version = \"$NEW\"/" moviebox/Cargo.toml
-            sed -i "/^name = \"moviebox-tui\"\$/{n;s/.*/version = \"$NEW\"/}" moviebox/Cargo.lock
+            sed -i "0,/^version *=.*/s//version = \"$NEW\"/" desktop/Cargo.toml
             CUR="$NEW"
           fi
           echo "version=$CUR" >> "$GITHUB_OUTPUT"
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain & Linux GUI headers
         run: |
           rustup toolchain install stable --profile minimal --component clippy -t x86_64-unknown-linux-gnu
           rustup default stable
           rustc --version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
 
-      - name: Run Python syntax checks
+      - name: Run native desktop Rust tests and clippy
         if: inputs.run_tests != false
-        run: |
-          python3 -m py_compile linux-desktop/moviebox_desktop/*.py linux-desktop/moviebox-desktop
-
-      - name: Run Rust tests and clippy
-        if: inputs.run_tests != false
-        continue-on-error: true
-        working-directory: moviebox
+        working-directory: desktop
         run: |
           cargo test
           cargo clippy --all-targets
 
-      - name: Build Rust moviebox-tui (non-AVX x86_64)
-        run: bash build-linux.sh
+      - name: Build native moviebox-desktop (Linux non-AVX x86_64)
+        run: |
+          bash build-linux.sh
+          ./linux-desktop/bin/moviebox-desktop --version
 
-      - name: Build Debian .deb package
+      - name: Build Debian .deb package (zero Python/GTK deps)
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           bash build-deb.sh "$VERSION"
           cp "dist/moviebox-desktop_${VERSION}_amd64.deb" "dist/moviebox-desktop-amd64.deb"
 
-      - name: Build portable .tar.gz bundle
+      - name: Build portable Linux .tar.gz bundle
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          BUNDLE="Moviebox-Desktop-${VERSION}-amd64"
+          BUNDLE="Moviebox-Desktop-${VERSION}-linux-amd64"
           mkdir -p "dist/${BUNDLE}"
-          cp -r linux-desktop install-local.sh LICENSE README.md "dist/${BUNDLE}/"
+          cp linux-desktop/bin/moviebox-desktop linux-desktop/moviebox-desktop.desktop LICENSE README.md "dist/${BUNDLE}/"
+          cp -r linux-desktop/assets "dist/${BUNDLE}/"
           tar -C dist -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
           cp "dist/${BUNDLE}.tar.gz" "dist/moviebox-desktop-amd64.tar.gz"
           rm -rf "dist/${BUNDLE}"
@@ -104,7 +103,7 @@ jobs:
             dist/*.tar.gz
 
   build-windows:
-    name: Build Windows 11 (x64)
+    name: Build Windows 10/11 (x64)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -118,25 +117,16 @@ jobs:
         env:
           NEW: ${{ inputs.version }}
         run: |
-          $cargoToml = Get-Content -Raw "moviebox/Cargo.toml"
+          $cargoToml = Get-Content -Raw "desktop/Cargo.toml"
           $cur = ([regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
           if ($env:NEW) {
             $new = $env:NEW.TrimStart('v')
             if ($new -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
-              Write-Error "Version must look like 2.0.0"
+              Write-Error "Version must look like 2.1.0"
               exit 1
             }
             $cargoToml = [regex]::Replace($cargoToml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$new`"", 1)
-            Set-Content -Path "moviebox/Cargo.toml" -Value $cargoToml -NoNewline -Encoding utf8NoBOM
-
-            $cargoLock = Get-Content -Raw "moviebox/Cargo.lock"
-            $cargoLock = [regex]::Replace(
-              $cargoLock,
-              '(?m)(^name = "moviebox-tui"\r?\nversion = )"[^"]+"',
-              "`${1}`"$new`"",
-              1
-            )
-            Set-Content -Path "moviebox/Cargo.lock" -Value $cargoLock -NoNewline -Encoding utf8NoBOM
+            Set-Content -Path "desktop/Cargo.toml" -Value $cargoToml -NoNewline -Encoding utf8NoBOM
             $cur = $new
           }
           "version=$cur" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -148,74 +138,17 @@ jobs:
           rustup default stable
           rustc --version
 
-      - name: Build Rust moviebox-tui.exe (Windows 11 x64, static CRT)
+      - name: Run native desktop Rust tests (Windows)
+        if: inputs.run_tests != false
         shell: pwsh
-        run: |
-          .\build-windows.ps1
+        working-directory: desktop
+        run: cargo test
 
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-python-gobject
-            mingw-w64-ucrt-x86_64-python-cairo
-            mingw-w64-ucrt-x86_64-python-cryptography
-            mingw-w64-ucrt-x86_64-gtk3
-            mingw-w64-ucrt-x86_64-adwaita-icon-theme
-            mingw-w64-ucrt-x86_64-pyinstaller
-
-      - name: Build Windows desktop UI (GTK3)
-        shell: msys2 {0}
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-          BUILD_NUM: ${{ github.run_number }}
-        run: |
-          sed -i "s/^__version__ = .*/__version__ = \"${VERSION}\"/" linux-desktop/moviebox_desktop/__init__.py
-          sed -i "s/^__build_number__ = .*/__build_number__ = ${BUILD_NUM:-0}/" linux-desktop/moviebox_desktop/__init__.py
-          pyinstaller --noconfirm --windowed --name moviebox-desktop \
-            --icon "$PWD/windows-desktop/assets/icon.ico" --paths linux-desktop \
-            --collect-submodules moviebox_desktop \
-            --distpath build/dist --workpath build/work --specpath build \
-            windows-desktop/entry.py
-          cp -r build/dist/moviebox-desktop windows-desktop/gui
-
-      - name: Smoke-test the Windows UI
+      - name: Build native moviebox-desktop.exe
         shell: pwsh
-        run: |
-          $p = Start-Process "windows-desktop\gui\moviebox-desktop.exe" -ArgumentList "--self-check" -PassThru
-          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "UI self-check hung" }
-          if ($p.ExitCode -ne 0) { throw "UI self-check failed: $($p.ExitCode)" }
+        run: .\build-windows.ps1
 
-      - name: Build portable Windows 11 .zip bundle
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
-          $bundleName = "Moviebox-Desktop-$($env:VERSION)-windows-x64"
-          $stage = Join-Path "dist" $bundleName
-          New-Item -ItemType Directory -Path (Join-Path $stage "bin") -Force | Out-Null
-          New-Item -ItemType Directory -Path (Join-Path $stage "assets") -Force | Out-Null
-
-          Copy-Item "windows-desktop\bin\moviebox-tui.exe" (Join-Path $stage "bin\moviebox-tui.exe") -Force
-          Copy-Item "windows-desktop\gui" (Join-Path $stage "gui") -Recurse -Force
-          Copy-Item "windows-desktop\moviebox-desktop.ps1" $stage -Force
-          Copy-Item "windows-desktop\moviebox-desktop.cmd" $stage -Force
-          Copy-Item "windows-desktop\install-windows.ps1" $stage -Force
-          Copy-Item "windows-desktop\uninstall-windows.ps1" $stage -Force
-          Copy-Item "windows-desktop\assets\icon.ico" (Join-Path $stage "assets\icon.ico") -Force
-          Copy-Item "LICENSE" $stage -Force
-          Copy-Item "README.md" $stage -Force
-
-          $versionedZip = "dist\$bundleName.zip"
-          $latestZip    = "dist\moviebox-desktop-windows-x64.zip"
-          Compress-Archive -Path $stage -DestinationPath $versionedZip -Force
-          Copy-Item $versionedZip $latestZip -Force
-          Remove-Item $stage -Recurse -Force
-
-      - name: Build Windows 11 .exe installer (Inno Setup)
+      - name: Build Windows Inno Setup installer (.exe)
         shell: pwsh
         env:
           VERSION: ${{ steps.ver.outputs.version }}
@@ -224,10 +157,20 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          & $iscc "/DMyAppVersion=$($env:VERSION)" "windows-desktop\MovieBox-Setup.iss"
+          & $iscc "/DMyAppVersion=$env:VERSION" "windows-desktop\MovieBox-Setup.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "dist\moviebox-desktop-windows-x64-setup.exe" "dist\Moviebox-Desktop-$($env:VERSION)-windows-x64-setup.exe" -Force
-          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Build Windows portable .zip bundle
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $bundle = "dist\Moviebox-Desktop-$env:VERSION-windows-x64"
+          New-Item -ItemType Directory -Path $bundle -Force | Out-Null
+          Copy-Item "windows-desktop\bin\moviebox-desktop.exe" "$bundle\"
+          Copy-Item "LICENSE", "README.md" "$bundle\"
+          Compress-Archive -Path "$bundle\*" -DestinationPath "dist\moviebox-desktop-windows-x64-portable.zip" -Force
+          Remove-Item -Recurse -Force $bundle
 
       - uses: actions/upload-artifact@v4
         with:
@@ -236,46 +179,40 @@ jobs:
             dist/*.exe
             dist/*.zip
 
-  release:
-    name: Package & Publish Release
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS.txt
     needs: [build-linux, build-windows]
+    if: inputs.release_type != 'artifact-only'
     runs-on: ubuntu-24.04
-    env:
-      RELEASE_TYPE: ${{ inputs.release_type || 'artifact-only' }}
-      VERSION: ${{ needs.build-linux.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: linux-packages
-          path: dist
-
+          path: release-assets
       - uses: actions/download-artifact@v4
         with:
           name: windows-packages
-          path: dist
+          path: release-assets
 
-      - name: List all release artifacts
-        run: ls -lh dist/
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.deb *.tar.gz *.exe *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Moviebox-Desktop-Packages
-          path: |
-            dist/*.deb
-            dist/*.tar.gz
-            dist/*.exe
-            dist/*.zip
-
-      - name: Publish GitHub Release
-        if: github.event_name == 'workflow_dispatch' && env.RELEASE_TYPE != 'artifact-only'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ github.run_number }}
-          name: Moviebox-Desktop ${{ env.VERSION }} (build ${{ github.run_number }})
-          files: |
-            dist/*.deb
-            dist/*.tar.gz
-            dist/*.exe
-            dist/*.zip
-          prerelease: ${{ env.RELEASE_TYPE == 'prerelease' }}
-          draft: ${{ env.RELEASE_TYPE == 'draft' }}
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-linux.outputs.version }}
+          RELEASE_TYPE: ${{ inputs.release_type || 'release' }}
+        run: |
+          TAG="v${VERSION}"
+          FLAGS=()
+          if [ "$RELEASE_TYPE" = "prerelease" ]; then FLAGS+=(--prerelease); fi
+          if [ "$RELEASE_TYPE" = "draft" ]; then FLAGS+=(--draft); fi
+          gh release create "$TAG" release-assets/* \
+            --title "MovieBox Desktop ${TAG}" \
+            --notes "Native Rust MovieBox Desktop (Linux amd64 & Windows x64) with SHA256SUMS.txt." \
+            "${FLAGS[@]}" \
+          || gh release upload "$TAG" release-assets/* --clobber

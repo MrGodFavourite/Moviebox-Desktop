@@ -1,0 +1,232 @@
+//! Async details, stream aggregation, mirror resolution, subtitle download, and media downloads.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use moviebox_tui::download::{DownloadOutcome, DownloadProgress};
+use moviebox_tui::providers::ReleaseProvider;
+use moviebox_tui::providers::addons::aggregator::aggregate_streams;
+use moviebox_tui::providers::models::{
+    MediaDetails, PlaybackSource, ProviderKind, Release, ResolutionIntent, SubtitleOption,
+};
+use moviebox_tui::service::MovieBoxService;
+
+pub async fn fetch_details(
+    service: &MovieBoxService,
+    provider: ProviderKind,
+    subject_id: &str,
+) -> Result<MediaDetails, String> {
+    service
+        .details_typed(provider, subject_id)
+        .await
+        .map_err(|e| e.user_message(provider))
+}
+
+pub async fn fetch_streams(
+    service: &MovieBoxService,
+    details: &MediaDetails,
+    subject_id: &str,
+    season: usize,
+    episode: usize,
+) -> Result<(Vec<Release>, Vec<SubtitleOption>), String> {
+    let provider = details.id.provider;
+    let is_series = details.is_series();
+
+    let streams = match provider {
+        ProviderKind::MovieBox => service
+            .client
+            .episode_streams(subject_id, season, episode)
+            .await
+            .map_err(|e| e.user_message(provider))?,
+        ProviderKind::FourKHdHub => {
+            let fourk = service
+                .fourk_client
+                .as_ref()
+                .ok_or_else(|| "4KHDHub client unavailable".to_string())?;
+            fourk
+                .episode_streams(subject_id, season, episode)
+                .await
+                .map_err(|e| e.user_message(provider))?
+        }
+        ProviderKind::Dramachi => service
+            .dramachi_client
+            .episode_streams(subject_id, season, episode)
+            .await
+            .map_err(|e| e.user_message(provider))?,
+        ProviderKind::MxPlayer => service
+            .mx_client
+            .episode_streams(subject_id, season, episode)
+            .await
+            .map_err(|e| e.user_message(provider))?,
+        ProviderKind::BdixCircleFtp => service
+            .circleftp_client
+            .episode_streams(subject_id, season, episode)
+            .await
+            .map_err(|e| e.user_message(provider))?,
+        ProviderKind::BdixDhakaFlix => service
+            .dhakaflix_client
+            .episode_streams(subject_id, season, episode)
+            .await
+            .map_err(|e| e.user_message(provider))?,
+        ProviderKind::Addons => {
+            let addons = tokio::task::spawn_blocking(moviebox_tui::config::load_addons)
+                .await
+                .unwrap_or_default();
+            let (rels, _blocked) = aggregate_streams(
+                &service.addon_client,
+                &addons,
+                subject_id,
+                season,
+                episode,
+                is_series,
+            )
+            .await;
+            rels
+        }
+    };
+
+    // Fetch external subtitles for MovieBox releases if a resource_id is available.
+    let mut subtitles = Vec::new();
+    if provider == ProviderKind::MovieBox {
+        if let Some(res_id) = streams
+            .iter()
+            .find_map(|r| r.resource_id.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            let siblings = details.sibling_ids();
+            if let Ok(caps) = service
+                .get_ext_captions(subject_id, res_id, &siblings, season, episode)
+                .await
+            {
+                subtitles = caps;
+            }
+        }
+    }
+
+    Ok((streams, subtitles))
+}
+
+pub async fn resolve_release(
+    service: &MovieBoxService,
+    release: &Release,
+    intent: ResolutionIntent,
+    subtitles: &[SubtitleOption],
+) -> Result<PlaybackSource, String> {
+    let mut source = if release.provider == ProviderKind::FourKHdHub {
+        let needs_resolve = release.mirrors.iter().any(|m| !m.direct_file);
+        if needs_resolve {
+            let fourk = service
+                .fourk_client
+                .as_ref()
+                .ok_or_else(|| "4KHDHub resolver unavailable".to_string())?;
+            fourk
+                .resolve_release(release, intent)
+                .await
+                .map_err(|e| format!("Failed to resolve stream mirror: {e}"))?
+        } else {
+            direct_playback_source(release)?
+        }
+    } else {
+        direct_playback_source(release)?
+    };
+
+    // Download the best English (or first) subtitle to a local file for playback.
+    if intent == ResolutionIntent::Playback && source.subtitle.is_none() && !subtitles.is_empty() {
+        let preferred = subtitles
+            .iter()
+            .find(|s| {
+                let lower = s.name.to_ascii_lowercase();
+                lower.contains("english") || lower == "en" || lower.starts_with("en ")
+            })
+            .or_else(|| subtitles.first());
+
+        if let Some(sub) = preferred {
+            if let Ok(path) = service
+                .download_subtitle_file(&sub.url, &source.headers, None)
+                .await
+            {
+                source.subtitle = Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    Ok(source)
+}
+
+fn direct_playback_source(release: &Release) -> Result<PlaybackSource, String> {
+    let mirror = release
+        .mirrors
+        .first()
+        .ok_or_else(|| "Selected stream has no playable URL.".to_string())?;
+    if mirror.resolver_url.trim().is_empty() {
+        return Err("Selected stream URL is empty.".to_string());
+    }
+    Ok(PlaybackSource {
+        provider: release.provider,
+        url: mirror.resolver_url.clone(),
+        headers: mirror.headers.clone(),
+        subtitle: None,
+        source_label: release.source_label().to_string(),
+        max_height: None,
+    })
+}
+
+pub async fn download_media<F>(
+    service: &MovieBoxService,
+    details: &MediaDetails,
+    release: &Release,
+    season: usize,
+    episode: usize,
+    custom_dir: Option<&Path>,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(DownloadProgress),
+{
+    let source = resolve_release(service, release, ResolutionIntent::Download, &[]).await?;
+    let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir);
+    let safe_title = moviebox_tui::download::safe_file_stem(&details.title);
+    let (target_dir, file_stem) = moviebox_tui::download::resolve_media_target(
+        &base_dir,
+        &safe_title,
+        details.is_series(),
+        season,
+        episode,
+    );
+    tokio::fs::create_dir_all(&target_dir)
+        .await
+        .map_err(|e| format!("Cannot create download directory: {e}"))?;
+
+    let ext = guess_extension(&source.url, &release.filename);
+    let destination = target_dir.join(format!("{file_stem}.{ext}"));
+
+    let outcome = moviebox_tui::download::download(
+        &service.http_client,
+        &source.url,
+        &destination,
+        cancel,
+        |progress| on_progress(progress),
+    )
+    .await
+    .map_err(|e| e.user_message())?;
+
+    match outcome {
+        DownloadOutcome::Completed { .. } => Ok(destination),
+        DownloadOutcome::Paused { .. } => Err("Download paused.".to_string()),
+    }
+}
+
+fn guess_extension(url: &str, filename: &str) -> &'static str {
+    let combined = format!("{filename} {url}").to_ascii_lowercase();
+    if combined.contains(".mkv") {
+        "mkv"
+    } else if combined.contains(".webm") {
+        "webm"
+    } else if combined.contains(".avi") {
+        "avi"
+    } else {
+        "mp4"
+    }
+}

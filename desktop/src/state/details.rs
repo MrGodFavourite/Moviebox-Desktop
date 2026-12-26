@@ -1,0 +1,232 @@
+//! Details screen state: metadata, action buttons, season/episode/language pickers,
+//! stream filter bar (Source, Quality, Language), and stream list.
+
+use moviebox_tui::providers::models::{MediaDetails, Release, SubtitleOption};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailsZone {
+    Buttons,
+    Seasons,
+    Episodes,
+    Languages,
+    Filters,
+    Streams,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterKind {
+    Source,
+    Quality,
+    Language,
+}
+
+impl FilterKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::Quality => "Quality",
+            Self::Language => "Language",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamFilter {
+    pub source: Option<String>,
+    pub quality: Option<String>,
+    pub language: Option<String>,
+}
+
+impl StreamFilter {
+    pub fn is_active(&self) -> bool {
+        self.source.is_some() || self.quality.is_some() || self.language.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.source = None;
+        self.quality = None;
+        self.language = None;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetailsState {
+    pub details: MediaDetails,
+    pub is_favorite: bool,
+    pub loading_details: bool,
+    pub loading_streams: bool,
+    pub resolving_playback: bool,
+    pub error: Option<String>,
+    pub season_index: usize,
+    pub episode_index: usize,
+    pub language_index: usize,
+    pub streams: Vec<Release>,
+    pub subtitles: Vec<SubtitleOption>,
+    pub zone: DetailsZone,
+    pub button_index: usize,
+    pub stream_index: usize,
+    pub filter: StreamFilter,
+    pub open_filter: Option<FilterKind>,
+    pub download_status: Option<String>,
+}
+
+impl DetailsState {
+    pub fn new(details: MediaDetails, is_favorite: bool) -> Self {
+        Self {
+            details,
+            is_favorite,
+            loading_details: true,
+            loading_streams: true,
+            resolving_playback: false,
+            error: None,
+            season_index: 0,
+            episode_index: 0,
+            language_index: 0,
+            streams: Vec::new(),
+            subtitles: Vec::new(),
+            zone: DetailsZone::Buttons,
+            button_index: 0,
+            stream_index: 0,
+            filter: StreamFilter::default(),
+            open_filter: None,
+            download_status: None,
+        }
+    }
+
+    pub fn current_season_number(&self) -> usize {
+        self.details
+            .seasons
+            .get(self.season_index)
+            .map(|s| s.number)
+            .unwrap_or(if self.details.is_series() { 1 } else { 0 })
+    }
+
+    pub fn current_episode_number(&self) -> usize {
+        self.details
+            .seasons
+            .get(self.season_index)
+            .and_then(|s| s.episodes.get(self.episode_index))
+            .map(|e| e.number)
+            .unwrap_or(1)
+    }
+
+    pub fn active_subject_id(&self) -> &str {
+        self.details
+            .dubs
+            .get(self.language_index)
+            .map(|d| d.subject_id.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.details.id.value)
+    }
+
+    pub fn filtered_stream_indices(&self) -> Vec<usize> {
+        self.streams
+            .iter()
+            .enumerate()
+            .filter(|(_, rel)| self.stream_matches_filter(rel, None))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn stream_matches_filter(&self, rel: &Release, ignore: Option<FilterKind>) -> bool {
+        if ignore != Some(FilterKind::Source) {
+            if let Some(src) = &self.filter.source {
+                if !rel.source_label().eq_ignore_ascii_case(src) {
+                    return false;
+                }
+            }
+        }
+        if ignore != Some(FilterKind::Quality) {
+            if let Some(q) = &self.filter.quality {
+                if quality_bucket(rel) != *q {
+                    return false;
+                }
+            }
+        }
+        if ignore != Some(FilterKind::Language) {
+            if let Some(lang) = &self.filter.language {
+                let rel_lang = rel.language.as_deref().unwrap_or("");
+                if !rel_lang.to_lowercase().contains(&lang.to_lowercase()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn filter_options(&self, kind: FilterKind) -> Vec<(Option<String>, String, usize)> {
+        let base: Vec<&Release> = self
+            .streams
+            .iter()
+            .filter(|r| self.stream_matches_filter(r, Some(kind)))
+            .collect();
+        let mut out = vec![(None, "All".to_string(), base.len())];
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for rel in base {
+            match kind {
+                FilterKind::Source => {
+                    let s = rel.source_label().trim();
+                    if !s.is_empty() {
+                        *counts.entry(s.to_string()).or_insert(0) += 1;
+                    }
+                }
+                FilterKind::Quality => {
+                    *counts.entry(quality_bucket(rel)).or_insert(0) += 1;
+                }
+                FilterKind::Language => {
+                    if let Some(l) = rel.language.as_deref() {
+                        for part in l.split([',', '/', '|']) {
+                            let clean = part.trim();
+                            if !clean.is_empty() {
+                                *counts.entry(clean.to_string()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (val, count) in counts {
+            out.push((Some(val.clone()), val, count));
+        }
+        out
+    }
+
+    pub fn selected_release(&self) -> Option<&Release> {
+        let visible = self.filtered_stream_indices();
+        let idx = visible.get(self.stream_index).copied()?;
+        self.streams.get(idx)
+    }
+
+    pub fn clamp_indices(&mut self) {
+        if !self.details.seasons.is_empty() {
+            self.season_index = self.season_index.min(self.details.seasons.len() - 1);
+            let ep_len = self.details.seasons[self.season_index].episodes.len();
+            if ep_len > 0 {
+                self.episode_index = self.episode_index.min(ep_len - 1);
+            } else {
+                self.episode_index = 0;
+            }
+        }
+        if !self.details.dubs.is_empty() {
+            self.language_index = self.language_index.min(self.details.dubs.len() - 1);
+        }
+        let vis_len = self.filtered_stream_indices().len();
+        if vis_len > 0 {
+            self.stream_index = self.stream_index.min(vis_len - 1);
+        } else {
+            self.stream_index = 0;
+        }
+    }
+}
+
+pub fn quality_bucket(rel: &Release) -> String {
+    let r = rel.resolution_i64();
+    if r >= 2160 {
+        "4K UHD".to_string()
+    } else if r > 0 {
+        format!("{r}p")
+    } else {
+        "Auto".to_string()
+    }
+}

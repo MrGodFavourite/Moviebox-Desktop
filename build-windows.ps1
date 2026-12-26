@@ -1,16 +1,16 @@
 <#
 .SYNOPSIS
-    Build moviebox-tui.exe for Windows 11 (x86_64-pc-windows-msvc, statically linked CRT).
+    Build native moviebox-desktop.exe for Windows 10/11 (x86_64-pc-windows-msvc).
 #>
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Target = "x86_64-pc-windows-msvc"
 
-Write-Host "Building moviebox-tui.exe for $Target (statically linked CRT)..." -ForegroundColor Cyan
-Push-Location (Join-Path $Root "moviebox")
+Write-Host "Building native moviebox-desktop.exe for $Target..." -ForegroundColor Cyan
+Push-Location (Join-Path $Root "desktop")
 try {
-    cargo build --release --locked --target $Target
+    cargo build --release --target $Target
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
@@ -19,8 +19,8 @@ try {
 $BinDir = Join-Path $Root "windows-desktop\bin"
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
-$BuiltExe = Join-Path $Root "moviebox\target\$Target\release\moviebox-tui.exe"
-$OutExe   = Join-Path $BinDir "moviebox-tui.exe"
+$BuiltExe = Join-Path $Root "desktop\target\$Target\release\moviebox-desktop.exe"
+$OutExe   = Join-Path $BinDir "moviebox-desktop.exe"
 Copy-Item -LiteralPath $BuiltExe -Destination $OutExe -Force
 
 $Item = Get-Item -LiteralPath $OutExe
