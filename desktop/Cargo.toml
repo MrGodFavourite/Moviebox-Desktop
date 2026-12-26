@@ -1,6 +1,6 @@
 [package]
 name = "moviebox-desktop"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2024"
 description = "Native cross-platform desktop UI for MovieBox (Linux & Windows)."
 license = "MIT OR Apache-2.0"
