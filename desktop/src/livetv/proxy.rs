@@ -36,6 +36,7 @@ static FALLBACK_KEY_CACHE: OnceLock<Mutex<Option<(HashMap<[u8; 16], [u8; 16]>, I
 struct ProxySession {
     headers: Arc<RwLock<BTreeMap<String, String>>>,
     decryptor: Arc<RwLock<Option<Fmp4CencDecryptor>>>,
+    resolved_base_url: Arc<RwLock<String>>,
     is_jiotv: bool,
     last_used: Arc<Mutex<Instant>>,
 }
@@ -177,6 +178,7 @@ impl LiveTvProxy {
                 ProxySession {
                     headers: Arc::new(RwLock::new(ch.headers.clone())),
                     decryptor: Arc::new(RwLock::new(decryptor)),
+                    resolved_base_url: Arc::new(RwLock::new(ch.stream_url.clone())),
                     is_jiotv,
                     last_used: Arc::new(Mutex::new(Instant::now())),
                 },
@@ -1127,7 +1129,29 @@ async fn handle_connection(
         write_error(&mut stream, 405, "Method Not Allowed").await;
         return Ok(());
     }
-    let Some((sid, mut target_url)) = parse_target(path) else {
+    let (sid, mut target_url, is_relative_fallback) = if let Some((s, u)) = parse_target(path).filter(|(_, u)| u.starts_with("http://") || u.starts_with("https://")) {
+        (s, u, false)
+    } else if let Some((s, rel_tail)) = path
+        .strip_prefix("/e/")
+        .or_else(|| path.strip_prefix("/p/"))
+        .and_then(|rest| rest.split_once('/'))
+    {
+        let base_str = sessions
+            .read()
+            .ok()
+            .and_then(|map| map.get(s).cloned())
+            .and_then(|sess| sess.resolved_base_url.read().ok().map(|g| g.clone()));
+        let resolved = base_str
+            .as_deref()
+            .and_then(|b| Url::parse(b).ok())
+            .and_then(|u| u.join(rel_tail).ok())
+            .map(|u| u.to_string());
+        let Some(url) = resolved else {
+            write_error(&mut stream, 400, "Bad Request").await;
+            return Ok(());
+        };
+        (s, url, true)
+    } else {
         write_error(&mut stream, 400, "Bad Request").await;
         return Ok(());
     };
@@ -1144,12 +1168,25 @@ async fn handle_connection(
         *used = Instant::now();
     }
 
-    let range = req_str.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("range").then(|| value.trim())
-    });
-
-    let is_entry = path.starts_with("/e/");
+    let is_entry = path.starts_with("/e/") && !is_relative_fallback;
+    let target_path_lower = target_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_manifest_request = is_entry
+        || target_path_lower.ends_with(".mpd")
+        || target_path_lower.ends_with(".m3u8");
+    // Never forward FFmpeg's `Range: bytes=0-` on manifest requests; CDNs reply with
+    // `206 Partial Content` + `Content-Range` which breaks manifest rewriting.
+    let range = if is_manifest_request {
+        None
+    } else {
+        req_str.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("range").then(|| value.trim())
+        })
+    };
     let mut hdrs_snapshot = session
         .headers
         .read()
@@ -1327,6 +1364,11 @@ async fn handle_connection(
     let length = outcome.length;
     let set_cookies = outcome.set_cookies;
     let final_url = outcome.final_url;
+    if is_entry {
+        if let Ok(mut base_guard) = session.resolved_base_url.write() {
+            *base_guard = final_url.clone();
+        }
+    }
     let redirect_tok = extract_hdnea_token(&final_url).or_else(|| {
         set_cookies
             .iter()
@@ -1454,11 +1496,19 @@ async fn handle_connection(
             .and_then(|(_, v)| extract_hdnea_token(v))
             .or_else(|| extract_hdnea_token(&final_url));
 
-        let body = if status.as_u16() == 200 && is_hls {
+        let is_manifest_rewrite =
+            matches!(status.as_u16(), 200 | 206) && (is_hls || is_dash);
+        if is_manifest_rewrite && status.as_u16() == 206 {
+            header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n"
+            );
+        }
+
+        let body = if matches!(status.as_u16(), 200 | 206) && is_hls {
             let text = String::from_utf8_lossy(&bytes);
             rewrite_hls_manifest(&text, &final_url, port, sid, session_hdnea.as_deref())
                 .into_bytes()
-        } else if status.as_u16() == 200 && is_dash {
+        } else if matches!(status.as_u16(), 200 | 206) && is_dash {
             let text = String::from_utf8_lossy(&bytes);
             let mut strip_drm = has_decryptor;
             // Always check MPD default_KIDs for missing/rotated keys, even when decryptor already has keys.
