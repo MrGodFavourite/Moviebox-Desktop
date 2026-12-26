@@ -1,0 +1,86 @@
+name: Linux Fast Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - "moviebox/**"
+      - "linux-desktop/**"
+      - "build-deb.sh"
+      - ".github/workflows/linux-fast-check.yml"
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run cargo test before building"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-fast-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-fast-build:
+    name: Fast Linux Build (amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          shared-key: linux-fast-check
+
+      - name: Install Linux GUI headers and mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mold libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Run Rust tests (optional)
+        if: ${{ inputs.run_tests }}
+        working-directory: desktop
+        run: cargo test
+
+      - name: Fast build native moviebox-desktop (Linux non-AVX x86_64)
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: "true"
+          RUSTFLAGS: "-C target-cpu=x86-64 -C link-arg=-fuse-ld=mold"
+        run: |
+          cd desktop
+          cargo build --release --target x86_64-unknown-linux-gnu
+          cd ..
+          mkdir -p linux-desktop/bin
+          cp -f desktop/target/x86_64-unknown-linux-gnu/release/moviebox-desktop linux-desktop/bin/moviebox-desktop
+          chmod +x linux-desktop/bin/moviebox-desktop
+          ls -lh linux-desktop/bin/moviebox-desktop
+          ./linux-desktop/bin/moviebox-desktop --version
+
+      - name: Build Debian .deb package
+        run: |
+          VERSION=$(grep -m1 '^version' desktop/Cargo.toml | cut -d'"' -f2)
+          bash build-deb.sh "$VERSION"
+          cp "dist/moviebox-desktop_${VERSION}_amd64.deb" "dist/moviebox-desktop-check-amd64.deb"
+          ls -lh dist/
+
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moviebox-desktop-linux-check-deb
+          path: dist/moviebox-desktop-check-amd64.deb
+          retention-days: 7
