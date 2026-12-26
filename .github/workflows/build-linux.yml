@@ -15,9 +15,9 @@ on:
         type: string
         default: ""
       run_tests:
-        description: "Run Rust tests and clippy"
+        description: "Run Rust tests and clippy (pushes to main always run them)"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -35,8 +35,6 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set version
         id: ver
@@ -62,6 +60,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          shared-key: release-linux
 
       - name: Run native desktop Rust tests and clippy
         if: github.event_name == 'push' || inputs.run_tests
@@ -108,8 +112,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set version
         id: ver
@@ -137,6 +139,12 @@ jobs:
           rustup toolchain install stable --profile minimal -t x86_64-pc-windows-msvc
           rustup default stable
           rustc --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          shared-key: release-windows
 
       - name: Run native desktop Rust tests (Windows)
         if: github.event_name == 'push' || inputs.run_tests
