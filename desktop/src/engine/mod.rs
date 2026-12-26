@@ -597,6 +597,7 @@ async fn handle_command(
                         (source.url.clone(), source.headers.clone())
                     };
 
+                    let vod_title = details.title.clone();
                     let launch_res = tokio::task::spawn_blocking(move || {
                         let prov = details.id.provider.cache_key();
                         let req = player::PlaybackLaunch {
@@ -609,12 +610,36 @@ async fn handle_command(
                             title: &details.title,
                             is_live: false,
                         };
-                        player::launch_media(&prefs, &req)
+                        player::launch_media_spawn(&prefs, &req)
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("Player spawn error: {e}")));
 
-                    emit(&tx, &ctx, EngineEvent::PlaybackResult(launch_res));
+                    match launch_res {
+                        Ok(spawned) => {
+                            let msg = spawned.message.clone();
+                            let tx_watch = tx.clone();
+                            let ctx_watch = ctx.clone();
+                            spawned.watch_quick_exit(
+                                std::time::Duration::from_secs(8),
+                                move |reason| {
+                                    if let Some(reason) = reason {
+                                        emit(
+                                            &tx_watch,
+                                            &ctx_watch,
+                                            EngineEvent::PlaybackResult(Err(format!(
+                                                "Player failed ({vod_title}): {reason}"
+                                            ))),
+                                        );
+                                    }
+                                },
+                            );
+                            emit(&tx, &ctx, EngineEvent::PlaybackResult(Ok(msg)));
+                        }
+                        Err(err) => {
+                            emit(&tx, &ctx, EngineEvent::PlaybackResult(Err(err)));
+                        }
+                    }
 
                     // Refresh local Continue Watching row.
                     emit_library(&tx, &ctx).await;
@@ -894,46 +919,123 @@ async fn handle_command(
             }
         }
 
-        EngineCommand::PlayLiveChannel { mut channel, prefs } => {
-            crate::livetv::proxy::prepare_channel_for_playback(&mut channel).await;
-            let proxy_url = if channel.needs_proxy() {
-                let mut guard = proxy_slot.lock().await;
-                if guard.is_none() {
-                    match LiveTvProxy::start().await {
-                        Ok(p) => *guard = Some(p),
-                        Err(e) => {
-                            emit(&tx, &ctx, EngineEvent::PlaybackResult(Err(e)));
+        EngineCommand::PlayLiveChannel { channel, prefs } => {
+            static LIVE_PLAY_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = LIVE_PLAY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let tx_live = tx.clone();
+            let ctx_live = ctx.clone();
+            let proxy_live = Arc::clone(&proxy_slot);
+
+            tokio::spawn(async move {
+                for attempt in 1..=3usize {
+                    if LIVE_PLAY_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    let mut ch = channel.clone();
+                    let ext_hint =
+                        crate::livetv::proxy::prepare_channel_for_playback(&mut ch).await;
+                    let use_proxy = ch.needs_proxy()
+                        || ch.stream_url.starts_with("http://")
+                        || ch.stream_url.starts_with("https://");
+                    let proxy_url = if use_proxy {
+                        let mut guard = proxy_live.lock().await;
+                        if guard.is_none() {
+                            match LiveTvProxy::start().await {
+                                Ok(p) => *guard = Some(p),
+                                Err(e) => {
+                                    emit(&tx_live, &ctx_live, EngineEvent::PlaybackResult(Err(e)));
+                                    return;
+                                }
+                            }
+                        }
+                        if let Some(p) = guard.as_ref() {
+                            p.register_channel_async_with_hint(&ch, ext_hint).await
+                        } else {
+                            ch.stream_url.clone()
+                        }
+                    } else {
+                        ch.stream_url.clone()
+                    };
+
+                    let title = ch.name.clone();
+                    let prefs_attempt = prefs.clone();
+                    let launch_res = tokio::task::spawn_blocking(move || {
+                        let req = player::PlaybackLaunch {
+                            url: &proxy_url,
+                            subtitle_path: None,
+                            headers: &[],
+                            resume_seconds: None,
+                            tracker: None,
+                            max_height: None,
+                            title: &title,
+                            is_live: true,
+                        };
+                        player::launch_media_spawn(&prefs_attempt, &req)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Live TV player error: {e}")));
+
+                    match launch_res {
+                        Ok(spawned) => {
+                            let msg = if attempt > 1 {
+                                format!("{} (Attempt {attempt}/3)", spawned.message)
+                            } else {
+                                spawned.message.clone()
+                            };
+                            emit(&tx_live, &ctx_live, EngineEvent::PlaybackResult(Ok(msg)));
+
+                            let (fail_tx, fail_rx) =
+                                tokio::sync::oneshot::channel::<Option<String>>();
+                            spawned.watch_quick_exit(
+                                std::time::Duration::from_secs(8),
+                                move |reason| {
+                                    let _ = fail_tx.send(reason);
+                                },
+                            );
+
+                            match fail_rx.await {
+                                Ok(Some(reason)) => {
+                                    if LIVE_PLAY_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+                                        != seq
+                                    {
+                                        return;
+                                    }
+                                    if attempt < 3 {
+                                        let short: String = reason.chars().take(60).collect();
+                                        emit(
+                                            &tx_live,
+                                            &ctx_live,
+                                            EngineEvent::PlaybackResult(Ok(format!(
+                                                "{} dropped ({short}); re-resolving ({}/3)…",
+                                                ch.name,
+                                                attempt + 1
+                                            ))),
+                                        );
+                                        tokio::time::sleep(std::time::Duration::from_millis(3500))
+                                            .await;
+                                        continue;
+                                    }
+                                    emit(
+                                        &tx_live,
+                                        &ctx_live,
+                                        EngineEvent::PlaybackResult(Err(format!(
+                                            "Player failed ({}): {reason}",
+                                            ch.name
+                                        ))),
+                                    );
+                                    return;
+                                }
+                                _ => return,
+                            }
+                        }
+                        Err(err) => {
+                            emit(&tx_live, &ctx_live, EngineEvent::PlaybackResult(Err(err)));
                             return;
                         }
                     }
                 }
-                if let Some(p) = guard.as_ref() {
-                    p.register_channel_async(&channel).await
-                } else {
-                    channel.stream_url.clone()
-                }
-            } else {
-                channel.stream_url.clone()
-            };
-
-            let title = channel.name.clone();
-            let launch_res = tokio::task::spawn_blocking(move || {
-                let req = player::PlaybackLaunch {
-                    url: &proxy_url,
-                    subtitle_path: None,
-                    headers: &[],
-                    resume_seconds: None,
-                    tracker: None,
-                    max_height: None,
-                    title: &title,
-                    is_live: true,
-                };
-                player::launch_media(&prefs, &req)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("Live TV player error: {e}")));
-
-            emit(&tx, &ctx, EngineEvent::PlaybackResult(launch_res));
+            });
         }
 
         EngineCommand::SaveLiveFavorites(favs) => {

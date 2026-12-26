@@ -23,6 +23,8 @@ use crate::livetv::parsers::{
     get_active_dynamic_jio_cookie, replace_hdnea_param, JIO_USER_AGENT,
 };
 
+const DEFAULT_PROXY_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const FALLBACK_KEYS_URL: &str = "https://jjtvxweb.pages.dev/jstr4web.json";
 const MANISH_KEYS_URL: &str = "https://jiotv-api.manishjaiswal.workers.dev/";
 const FALLBACK_KEYS_TTL: Duration = Duration::from_secs(5 * 60);
@@ -58,16 +60,25 @@ impl LiveTvProxy {
             Arc::new(RwLock::new(HashMap::new()));
         let sessions_clone = Arc::clone(&sessions);
 
-        // No total timeout: continuous live streams never "finish".
-        let client = crate::livetv::doh::client_builder()
+        // API client follows redirects normally (cookies.json, fallback ClearKey DB).
+        let api_client = crate::livetv::doh::client_builder()
             .connect_timeout(Duration::from_secs(8))
             .build()
-            .map_err(|e| format!("Failed to build proxy HTTP client: {e}"))?;
-        let insecure_client = crate::livetv::doh::client_builder()
+            .map_err(|e| format!("Failed to build proxy API HTTP client: {e}"))?;
+        // Stream clients disable automatic redirects so we can manually follow 301/302/307/308
+        // hops while preserving Cookie headers and merging redirect Set-Cookie / __hdnea__ tokens.
+        // No total timeout: continuous live streams never "finish".
+        let stream_client = crate::livetv::doh::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("Failed to build proxy stream HTTP client: {e}"))?;
+        let stream_insecure_client = crate::livetv::doh::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(true)
             .connect_timeout(Duration::from_secs(8))
             .build()
-            .unwrap_or_else(|_| client.clone());
+            .unwrap_or_else(|_| stream_client.clone());
 
         tokio::spawn(async move {
             loop {
@@ -75,10 +86,11 @@ impl LiveTvProxy {
                     continue;
                 };
                 let sess = Arc::clone(&sessions_clone);
-                let http = client.clone();
-                let insecure_http = insecure_client.clone();
+                let api = api_client.clone();
+                let http = stream_client.clone();
+                let insecure_http = stream_insecure_client.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, port, sess, http, insecure_http).await;
+                    let _ = handle_connection(stream, port, sess, api, http, insecure_http).await;
                 });
             }
         });
@@ -90,11 +102,21 @@ impl LiveTvProxy {
     #[allow(dead_code)]
     pub fn register_channel(&self, ch: &LiveChannel) -> String {
         let initial_keys = initial_channel_keys(ch);
-        self.register_channel_with_keys(ch, initial_keys)
+        self.register_channel_with_keys(ch, initial_keys, None)
     }
 
     /// Async variant that also fetches `clearkey_license_url` when inline keys are absent.
+    #[allow(dead_code)]
     pub async fn register_channel_async(&self, ch: &LiveChannel) -> String {
+        self.register_channel_async_with_hint(ch, None).await
+    }
+
+    /// Async variant with an optional probed manifest extension hint (e.g. `.mpd`, `.m3u8`).
+    pub async fn register_channel_async_with_hint(
+        &self,
+        ch: &LiveChannel,
+        ext_hint: Option<&str>,
+    ) -> String {
         let mut keys = initial_channel_keys(ch);
         if keys.is_empty() {
             if let Some(lic_url) = ch.clearkey_license_url.as_deref() {
@@ -117,13 +139,14 @@ impl LiveTvProxy {
                 }
             }
         }
-        self.register_channel_with_keys(ch, keys)
+        self.register_channel_with_keys(ch, keys, ext_hint)
     }
 
     fn register_channel_with_keys(
         &self,
         ch: &LiveChannel,
         keys: HashMap<[u8; 16], [u8; 16]>,
+        ext_hint: Option<&str>,
     ) -> String {
         use rand::RngExt;
         let sid = format!("{:016x}", rand::rng().random::<u64>());
@@ -160,7 +183,7 @@ impl LiveTvProxy {
             );
         }
 
-        build_proxy_url(self.port, &sid, &ch.stream_url)
+        build_entry_proxy_url(self.port, &sid, &ch.stream_url, ext_hint)
     }
 }
 
@@ -202,6 +225,17 @@ pub fn build_proxy_url(port: u16, sid: &str, upstream: &str) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(upstream.as_bytes());
     let ext = url_extension_hint(upstream);
     format!("http://127.0.0.1:{port}/p/{sid}/{encoded}{ext}")
+}
+
+fn build_entry_proxy_url(port: u16, sid: &str, upstream: &str, ext_hint: Option<&str>) -> String {
+    let encoded = URL_SAFE_NO_PAD.encode(upstream.as_bytes());
+    let detected = url_extension_hint(upstream);
+    let ext = if !detected.is_empty() {
+        detected
+    } else {
+        ext_hint.unwrap_or("")
+    };
+    format!("http://127.0.0.1:{port}/e/{sid}/{encoded}{ext}")
 }
 
 /// Checks whether a header contains credentials/cookies that must never cross plain HTTP.
@@ -618,9 +652,10 @@ async fn read_request_head(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&data).into_owned())
 }
 
-/// `/p/{sid}/{url}[.ext]` is a single resource, `/d/{sid}/{dir}/{rest}` a DASH segment.
+/// `/e/{sid}/{url}[.ext]` is an entry manifest, `/p/{sid}/{url}[.ext]` a proxied resource,
+/// and `/d/{sid}/{dir}/{rest}` a DASH segment.
 fn parse_target(path: &str) -> Option<(&str, String)> {
-    if let Some(rest) = path.strip_prefix("/p/") {
+    if let Some(rest) = path.strip_prefix("/p/").or_else(|| path.strip_prefix("/e/")) {
         let (sid, encoded_raw) = rest.split_once('/')?;
         let encoded_no_q = encoded_raw.split('?').next().unwrap_or(encoded_raw);
         let encoded = encoded_no_q
@@ -751,33 +786,103 @@ async fn send_upstream_request(
     target_url: &str,
     headers: &BTreeMap<String, String>,
     range: Option<&str>,
-) -> Option<reqwest::Response> {
-    let build = |c: &reqwest::Client| {
-        let mut req = if method == "HEAD" {
-            c.head(target_url)
-        } else {
-            c.get(target_url)
-        };
-        for (k, v) in headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        if let Some(range) = range {
-            req = req.header("Range", range);
-        }
-        req
-    };
+) -> Option<(reqwest::Response, Vec<String>, String)> {
+    let mut current_url = target_url.to_string();
+    let mut req_hdrs = headers.clone();
+    if !req_hdrs
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("user-agent"))
+    {
+        req_hdrs.insert("User-Agent".to_string(), DEFAULT_PROXY_UA.to_string());
+    }
+    if !req_hdrs.keys().any(|k| k.eq_ignore_ascii_case("accept")) {
+        req_hdrs.insert("Accept".to_string(), "*/*".to_string());
+    }
 
-    match tokio::time::timeout(Duration::from_secs(20), build(client).send()).await {
-        Ok(Ok(resp)) => Some(resp),
-        Ok(Err(err)) if target_url.starts_with("https://") && !err.is_timeout() => {
-            log::debug!("Live TV proxy TLS/connect fallback for {target_url}: {err}");
-            tokio::time::timeout(Duration::from_secs(20), build(insecure_client).send())
+    let mut all_set_cookies: Vec<String> = Vec::new();
+
+    for _hop in 0..=5 {
+        let build = |c: &reqwest::Client, u: &str, hdrs: &BTreeMap<String, String>| {
+            let mut req = if method == "HEAD" {
+                c.head(u)
+            } else {
+                c.get(u)
+            };
+            for (k, v) in hdrs {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if let Some(range) = range {
+                req = req.header("Range", range);
+            }
+            req
+        };
+
+        let resp = match tokio::time::timeout(
+            Duration::from_secs(20),
+            build(client, &current_url, &req_hdrs).send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) if current_url.starts_with("https://") && !err.is_timeout() => {
+                log::debug!("Live TV proxy TLS/connect fallback for {current_url}: {err}");
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    build(insecure_client, &current_url, &req_hdrs).send(),
+                )
                 .await
                 .ok()?
-                .ok()
+                .ok()?
+            }
+            _ => return None,
+        };
+
+        let hop_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        all_set_cookies.extend(hop_cookies.iter().cloned());
+
+        let code = resp.status().as_u16();
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let next_url = Url::parse(&current_url)
+                    .ok()
+                    .and_then(|base| base.join(loc).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| loc.to_string());
+
+                // Preserve Cookie across cross-origin CDN redirects and merge redirect Set-Cookie / __hdnea__.
+                let mut extra_cookies = hop_cookies;
+                if let Some(tok) = extract_hdnea_token(&next_url) {
+                    extra_cookies.push(tok);
+                }
+                if !extra_cookies.is_empty() {
+                    let existing = req_hdrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                        .map(|(_, v)| v.clone());
+                    if let Some(merged) = merge_set_cookies(existing.as_deref(), &extra_cookies) {
+                        set_header_ci(&mut req_hdrs, "Cookie", merged);
+                    }
+                }
+                current_url = next_url;
+                continue;
+            }
         }
-        _ => None,
+
+        return Some((resp, all_set_cookies, current_url));
     }
+
+    None
 }
 
 fn is_valid_probe_body(body: &str) -> bool {
@@ -845,15 +950,36 @@ fn merge_set_cookies(existing: Option<&str>, set_cookies: &[String]) -> Option<S
     }
 }
 
+fn detect_manifest_ext(final_url: &str, body: &str) -> Option<&'static str> {
+    let head: String = body
+        .trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n'])
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let path = final_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if head.contains("<mpd") || path.ends_with(".mpd") {
+        Some(".mpd")
+    } else if head.starts_with("#extm3u") || path.ends_with(".m3u8") {
+        Some(".m3u8")
+    } else {
+        None
+    }
+}
+
 async fn probe_manifest_once(
     client: &reqwest::Client,
     insecure_client: &reqwest::Client,
     url: &str,
     headers: &BTreeMap<String, String>,
 ) -> Option<(u16, String, String)> {
-    let resp = send_upstream_request(client, insecure_client, "GET", url, headers, None).await?;
+    let (resp, _cookies, final_url) =
+        send_upstream_request(client, insecure_client, "GET", url, headers, None).await?;
     let code = resp.status().as_u16();
-    let final_url = resp.url().to_string();
     if code != 200 {
         return Some((code, final_url, String::new()));
     }
@@ -865,7 +991,8 @@ async fn probe_manifest_once(
 }
 
 /// Pre-flight manifest probe & multi-tier JioTV failover before spawning the external player.
-pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) {
+/// Returns a detected manifest extension hint (`.mpd` or `.m3u8`) when available.
+pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) -> Option<&'static str> {
     let lower = ch.stream_url.to_ascii_lowercase();
     let is_jio = ch.is_jiotv || lower.contains("jio.com") || lower.contains("bpk-tv");
     if is_jio {
@@ -878,51 +1005,64 @@ pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) {
         || ch.clearkey_raw.is_some()
         || ch.clearkey_license_url.is_some();
     if !should_probe {
-        return;
+        return None;
     }
 
-    let Ok(client) = crate::livetv::doh::client_builder()
+    let Ok(api_client) = crate::livetv::doh::client_builder()
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build()
     else {
-        return;
+        return None;
     };
-    let insecure_client = crate::livetv::doh::client_builder()
+    let probe_client = crate::livetv::doh::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .unwrap_or_else(|_| api_client.clone());
+    let probe_insecure_client = crate::livetv::doh::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(true)
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build()
-        .unwrap_or_else(|_| client.clone());
+        .unwrap_or_else(|_| probe_client.clone());
 
-    if let Some((200, _final_u, body)) =
-        probe_manifest_once(&client, &insecure_client, &ch.stream_url, &ch.headers).await
+    if let Some((200, final_u, body)) =
+        probe_manifest_once(&probe_client, &probe_insecure_client, &ch.stream_url, &ch.headers)
+            .await
     {
         if is_valid_probe_body(&body) {
-            return;
+            return detect_manifest_ext(&final_u, &body);
         }
     }
 
     if !is_jio {
-        return;
+        return None;
     }
 
     // Tier 1: force-refresh dynamic __hdnea__ cookie and re-probe current URL
-    let fresh_tok = get_active_dynamic_jio_cookie(&client, true).await;
+    let fresh_tok = get_active_dynamic_jio_cookie(&api_client, true).await;
     if let Some(tok) = &fresh_tok {
         set_header_ci(&mut ch.headers, "Cookie", tok.clone());
         ch.stream_url = replace_hdnea_param(&ch.stream_url, tok);
-        if let Some((200, _final_u, body)) =
-            probe_manifest_once(&client, &insecure_client, &ch.stream_url, &ch.headers).await
+        if let Some((200, final_u, body)) = probe_manifest_once(
+            &probe_client,
+            &probe_insecure_client,
+            &ch.stream_url,
+            &ch.headers,
+        )
+        .await
         {
             if is_valid_probe_body(&body) {
-                return;
+                return detect_manifest_ext(&final_u, &body);
             }
         }
     }
 
     // Tier 2: failover across alternate JioTV playlists & Manish Worker JSON
-    let candidates = fetch_jiotv_failover_candidates(&client, ch).await;
+    let candidates = fetch_jiotv_failover_candidates(&api_client, ch).await;
     for mut cand in candidates {
         if !cand
             .headers
@@ -938,8 +1078,13 @@ pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) {
         } else {
             ensure_jiotv_headers(&mut cand).await;
         }
-        if let Some((200, _final_u, body)) =
-            probe_manifest_once(&client, &insecure_client, &cand.stream_url, &cand.headers).await
+        if let Some((200, final_u, body)) = probe_manifest_once(
+            &probe_client,
+            &probe_insecure_client,
+            &cand.stream_url,
+            &cand.headers,
+        )
+        .await
         {
             if is_valid_probe_body(&body) {
                 ch.stream_url = cand.stream_url;
@@ -956,18 +1101,20 @@ pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) {
                 if cand.clearkey_license_url.is_some() {
                     ch.clearkey_license_url = cand.clearkey_license_url;
                 }
-                return;
+                return detect_manifest_ext(&final_u, &body);
             }
         }
     }
+    None
 }
 
 async fn handle_connection(
     mut stream: TcpStream,
     port: u16,
     sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
-    client: reqwest::Client,
-    insecure_client: reqwest::Client,
+    api_client: reqwest::Client,
+    stream_client: reqwest::Client,
+    stream_insecure_client: reqwest::Client,
 ) -> Result<(), ()> {
     let Some(req_str) = read_request_head(&mut stream).await else {
         return Ok(());
@@ -1002,7 +1149,7 @@ async fn handle_connection(
         name.eq_ignore_ascii_case("range").then(|| value.trim())
     });
 
-    let is_entry = path.starts_with("/p/");
+    let is_entry = path.starts_with("/e/");
     let mut hdrs_snapshot = session
         .headers
         .read()
@@ -1026,15 +1173,29 @@ async fn handle_connection(
         }
     }
 
-    const RETRY_DELAYS_MS: &[u64] = &[350, 500, 700, 900, 1100, 1400];
-    let max_attempts = if is_entry { 3usize } else { 6usize };
+    const RETRY_DELAYS_MS: &[u64] = &[350, 500, 700, 900, 1100, 1400, 1600, 1800];
+    const MAX_BUFFER_SEGMENT_BYTES: u64 = 24 * 1024 * 1024;
+    let max_attempts = if is_entry { 3usize } else { 8usize };
     let mut refreshed_once = false;
-    let mut resp_opt: Option<reqwest::Response> = None;
+
+    struct UpstreamOutcome {
+        status: reqwest::StatusCode,
+        content_type: String,
+        content_range: Option<String>,
+        url_path: String,
+        length: Option<u64>,
+        set_cookies: Vec<String>,
+        final_url: String,
+        resp: Option<reqwest::Response>,
+        buffered_bytes: Option<Vec<u8>>,
+    }
+
+    let mut outcome_opt: Option<UpstreamOutcome> = None;
 
     for attempt in 0..max_attempts {
-        let Some(resp) = send_upstream_request(
-            &client,
-            &insecure_client,
+        let Some((resp, hop_cookies, resolved_url)) = send_upstream_request(
+            &stream_client,
+            &stream_insecure_client,
             method,
             &target_url,
             &hdrs_snapshot,
@@ -1050,11 +1211,12 @@ async fn handle_connection(
             break;
         };
 
-        let code = resp.status().as_u16();
+        let status = resp.status();
+        let code = status.as_u16();
         // On 401/403 for JioTV streams, force-refresh the dynamic __hdnea__ token and retry.
         if (code == 401 || code == 403) && is_jio_target && !refreshed_once {
             refreshed_once = true;
-            if let Some(fresh_tok) = get_active_dynamic_jio_cookie(&client, true).await {
+            if let Some(fresh_tok) = get_active_dynamic_jio_cookie(&api_client, true).await {
                 if let Ok(mut guard) = session.headers.write() {
                     set_header_ci(&mut guard, "Cookie", fresh_tok.clone());
                     hdrs_snapshot = guard.clone();
@@ -1074,31 +1236,97 @@ async fn handle_connection(
             continue;
         }
 
-        resp_opt = Some(resp);
+        let content_type = header_text(&resp, reqwest::header::CONTENT_TYPE)
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let content_range = header_text(&resp, reqwest::header::CONTENT_RANGE);
+        let url_path = Url::parse(&resolved_url)
+            .ok()
+            .map(|u| u.path().to_ascii_lowercase())
+            .unwrap_or_else(|| resp.url().path().to_ascii_lowercase());
+        let length = resp.content_length();
+
+        let lower_type = content_type.to_ascii_lowercase();
+        let is_hls_hint = lower_type.contains("mpegurl") || url_path.ends_with(".m3u8");
+        let is_dash_hint = lower_type.contains("dash+xml") || url_path.ends_with(".mpd");
+        let has_decryptor = session
+            .decryptor
+            .read()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(Fmp4CencDecryptor::has_keys))
+            && !url_path.ends_with(".ts");
+        let is_known_media_ext = url_path.ends_with(".ts")
+            || url_path.ends_with(".aac")
+            || url_path.ends_with(".m4s")
+            || url_path.ends_with(".mp4")
+            || url_path.ends_with(".m4a")
+            || url_path.ends_with(".m4v")
+            || url_path.ends_with(".key");
+
+        // Buffer manifests and bounded segments inside the retry loop so mid-download
+        // drops or truncated responses retry cleanly instead of sending corrupt bytes to mpv.
+        let should_buffer_in_loop = method == "GET"
+            && matches!(code, 200 | 206)
+            && (is_hls_hint
+                || is_dash_hint
+                || has_decryptor
+                || (!is_entry && length.is_some_and(|l| l <= MAX_BUFFER_SEGMENT_BYTES))
+                || (!is_entry
+                    && is_known_media_ext
+                    && length.is_none_or(|l| l <= MAX_BUFFER_SEGMENT_BYTES)));
+
+        if should_buffer_in_loop {
+            match tokio::time::timeout(Duration::from_secs(25), resp.bytes()).await {
+                Ok(Ok(bytes)) if length.is_none_or(|expected| bytes.len() as u64 == expected) => {
+                    outcome_opt = Some(UpstreamOutcome {
+                        status,
+                        content_type,
+                        content_range,
+                        url_path,
+                        length,
+                        set_cookies: hop_cookies,
+                        final_url: resolved_url,
+                        resp: None,
+                        buffered_bytes: Some(bytes.to_vec()),
+                    });
+                    break;
+                }
+                _ => {
+                    if attempt + 1 < max_attempts {
+                        let d = RETRY_DELAYS_MS[attempt.min(RETRY_DELAYS_MS.len() - 1)];
+                        tokio::time::sleep(Duration::from_millis(d)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        outcome_opt = Some(UpstreamOutcome {
+            status,
+            content_type,
+            content_range,
+            url_path,
+            length,
+            set_cookies: hop_cookies,
+            final_url: resolved_url,
+            resp: Some(resp),
+            buffered_bytes: None,
+        });
         break;
     }
 
-    let Some(resp) = resp_opt else {
+    let Some(outcome) = outcome_opt else {
         write_error(&mut stream, 502, "Upstream Error").await;
         return Ok(());
     };
 
-    let status = resp.status();
-    let content_type = header_text(&resp, reqwest::header::CONTENT_TYPE)
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    let content_range = header_text(&resp, reqwest::header::CONTENT_RANGE);
-    // After redirects, relative links belong to the final address.
-    let final_url = resp.url().to_string();
-    let url_path = resp.url().path().to_ascii_lowercase();
-    let length = resp.content_length();
-
-    // Capture Set-Cookie headers and redirected __hdnea__ tokens back into the session.
-    let set_cookies: Vec<String> = resp
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok().map(str::to_string))
-        .collect();
+    let status = outcome.status;
+    let content_type = outcome.content_type;
+    let content_range = outcome.content_range;
+    let url_path = outcome.url_path;
+    let length = outcome.length;
+    let set_cookies = outcome.set_cookies;
+    let final_url = outcome.final_url;
     let redirect_tok = extract_hdnea_token(&final_url).or_else(|| {
         set_cookies
             .iter()
@@ -1141,6 +1369,7 @@ async fn handle_connection(
 
     let maybe_manifest_sniff = method == "GET"
         && status.as_u16() == 200
+        && outcome.buffered_bytes.is_none()
         && !is_hls_hint
         && !is_dash_hint
         && !is_known_media_ext
@@ -1157,21 +1386,11 @@ async fn handle_connection(
 
     // For chunked/unknown-length responses that might be manifests, peek the first chunk
     // so continuous MPEG-TS streams pass through immediately while chunked manifests still rewrite.
-    let mut resp_slot = Some(resp);
+    let mut resp_slot = outcome.resp;
     let mut peeked_chunk: Option<Vec<u8>> = None;
-    let mut buffered_bytes: Option<Vec<u8>> = None;
+    let mut buffered_bytes: Option<Vec<u8>> = outcome.buffered_bytes;
 
-    if is_hls_hint || is_dash_hint || has_decryptor {
-        let Some(r) = resp_slot.take() else {
-            write_error(&mut stream, 502, "Read Error").await;
-            return Ok(());
-        };
-        let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), r.bytes()).await else {
-            write_error(&mut stream, 502, "Read Error").await;
-            return Ok(());
-        };
-        buffered_bytes = Some(bytes.to_vec());
-    } else if maybe_manifest_sniff {
+    if buffered_bytes.is_none() && maybe_manifest_sniff {
         if let Some(r) = resp_slot.as_mut() {
             match tokio::time::timeout(Duration::from_secs(20), r.chunk()).await {
                 Ok(Ok(Some(first))) => {
@@ -1235,11 +1454,11 @@ async fn handle_connection(
             .and_then(|(_, v)| extract_hdnea_token(v))
             .or_else(|| extract_hdnea_token(&final_url));
 
-        let body = if is_hls {
+        let body = if status.as_u16() == 200 && is_hls {
             let text = String::from_utf8_lossy(&bytes);
             rewrite_hls_manifest(&text, &final_url, port, sid, session_hdnea.as_deref())
                 .into_bytes()
-        } else if is_dash {
+        } else if status.as_u16() == 200 && is_dash {
             let text = String::from_utf8_lossy(&bytes);
             let mut strip_drm = has_decryptor;
             // Always check MPD default_KIDs for missing/rotated keys, even when decryptor already has keys.
@@ -1257,7 +1476,7 @@ async fn handle_connection(
                         .collect()
                 };
                 if !missing_kids.is_empty() {
-                    let fallback = fetch_fallback_keys_for_kids(&client, &missing_kids).await;
+                    let fallback = fetch_fallback_keys_for_kids(&api_client, &missing_kids).await;
                     if !fallback.is_empty() {
                         if let Ok(mut guard) = session.decryptor.write() {
                             match guard.as_mut() {

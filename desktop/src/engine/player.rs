@@ -3,7 +3,12 @@
 //! while injecting Live TV mpv/FFmpeg flags (allowed_extensions=ALL, probe limits, reconnect, title).
 
 use std::ffi::OsString;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static PLAYER_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use moviebox_tui::player::{self, PlayerKind};
 
@@ -98,8 +103,142 @@ fn inject_args_before_url(base: &Command, extra: &[String]) -> Command {
     rebuilt
 }
 
+pub struct SpawnedPlayer {
+    pub message: String,
+    child: Child,
+    log_path: Option<PathBuf>,
+}
+
+impl SpawnedPlayer {
+    /// Watches the spawned player for up to `wait_timeout`. If it exits quickly with a
+    /// non-zero status, parses its log (skipping generic `Exiting...` lines) and passes
+    /// `Some(reason)` to `on_result`; otherwise passes `None` and reaps the child cleanly.
+    pub fn watch_quick_exit(
+        mut self,
+        wait_timeout: Duration,
+        on_result: impl FnOnce(Option<String>) + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + wait_timeout;
+            let mut quick_exit_status = None;
+            while Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => {
+                        quick_exit_status = Some(status);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+                    Err(_) => break,
+                }
+            }
+
+            if let Some(status) = quick_exit_status {
+                let reason = if status.success() {
+                    None
+                } else {
+                    Some(parse_quick_exit_reason(
+                        self.log_path.as_deref(),
+                        status.code(),
+                    ))
+                };
+                if let Some(path) = &self.log_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                on_result(reason);
+                return;
+            }
+
+            on_result(None);
+            let _ = self.child.wait();
+            if let Some(path) = &self.log_path {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+    }
+}
+
+fn attach_player_log(cmd: &mut Command) -> Option<PathBuf> {
+    let seq = PLAYER_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "moviebox-player-{}-{seq}.log",
+        std::process::id()
+    ));
+    if let Ok(out_file) = std::fs::File::create(&path) {
+        if let Ok(err_file) = out_file.try_clone() {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::from(out_file))
+                .stderr(Stdio::from(err_file));
+            return Some(path);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    None
+}
+
+fn parse_quick_exit_reason(log_path: Option<&Path>, exit_code: Option<i32>) -> String {
+    let mut reason = match exit_code {
+        Some(c) => format!("exit code {c}"),
+        None => "terminated unexpectedly".to_string(),
+    };
+    if let Some(path) = log_path {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let lines: Vec<&str> = content
+                .lines()
+                .map(str::trim)
+                .filter(|ln| !ln.is_empty() && !ln.starts_with("CMD:"))
+                .collect();
+            let mut matched: Option<&str> = None;
+            for ln in lines.iter().rev() {
+                let low = ln.to_ascii_lowercase();
+                if low.starts_with("exiting") {
+                    continue;
+                }
+                if [
+                    "error",
+                    "failed",
+                    "403",
+                    "404",
+                    "410",
+                    "427",
+                    "timed out",
+                    "denied",
+                    "invalid",
+                    "unable",
+                ]
+                .iter()
+                .any(|k| low.contains(k))
+                {
+                    matched = Some(*ln);
+                    break;
+                }
+            }
+            if let Some(ln) = matched.or_else(|| lines.last().copied()) {
+                reason = ln.chars().take(140).collect();
+            }
+        }
+    }
+    if reason.contains("427") {
+        reason.push_str(" (If Cloudflare WARP is active, run: warp-cli disconnect)");
+    }
+    reason
+}
+
 /// Launches the selected player cleanly in a detached process without blocking the UI.
+#[allow(dead_code)]
 pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<String, String> {
+    let spawned = launch_media_spawn(prefs, req)?;
+    let msg = spawned.message.clone();
+    spawned.watch_quick_exit(Duration::from_secs(1), |_| {});
+    Ok(msg)
+}
+
+/// Launches the selected player with log capture so callers can detect quick exits (e.g. HTTP 403/427).
+pub fn launch_media_spawn(
+    prefs: &DesktopPrefs,
+    req: &PlaybackLaunch<'_>,
+) -> Result<SpawnedPlayer, String> {
     let preferred = prefs.player_id().trim().to_ascii_lowercase();
 
     let warning = match (!req.headers.is_empty(), req.resume_seconds.is_some()) {
@@ -110,13 +249,17 @@ pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<St
     };
 
     if preferred == "custom" {
-        return launch_custom(prefs.custom_player_cmd(), req.url, req.subtitle_path)
-            .map(|msg| format!("{msg}{warning}"));
+        return launch_custom(prefs.custom_player_cmd(), req.url, req.subtitle_path).map(|mut sp| {
+            sp.message.push_str(warning);
+            sp
+        });
     }
 
     if preferred == "celluloid" || preferred == "smplayer" {
-        return launch_generic_binary(&preferred, req.url, req.subtitle_path)
-            .map(|msg| format!("{msg}{warning}"));
+        return launch_generic_binary(&preferred, req.url, req.subtitle_path).map(|mut sp| {
+            sp.message.push_str(warning);
+            sp
+        });
     }
 
     let kind = match preferred.as_str() {
@@ -144,70 +287,90 @@ pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<St
         req.max_height,
     );
 
-    let mut extra_args: Vec<String> = Vec::new();
-    match kind {
-        PlayerKind::Mpv => {
-            if !req.title.trim().is_empty() {
-                extra_args.push(format!("--force-media-title={}", req.title.trim()));
+    let mut cmd = if kind == PlayerKind::Mpv && req.is_live {
+        // Build a clean Live TV mpv command without VOD-only flags from moviebox_tui::player
+        // (--stream-buffer-size=4M, --demuxer-max-back-bytes=100M, --cache-pause=yes,
+        // --stream-lavf-o=..., --ytdl=yes/--force-seekable=yes, --hls-bitrate=max),
+        // while preserving the detected mpv binary and any Flatpak wrapper prefix.
+        let orig_args: Vec<OsString> = base_cmd.get_args().map(|a| a.to_os_string()).collect();
+        let wrapper_prefix_len = orig_args
+            .iter()
+            .position(|a| a == "--geometry=50%:50%")
+            .unwrap_or(0);
+        let mut live_cmd = Command::new(base_cmd.get_program());
+        for (k, v) in base_cmd.get_envs() {
+            if let Some(val) = v {
+                live_cmd.env(k, val);
+            } else {
+                live_cmd.env_remove(k);
             }
-            // Override tiny user mpv.conf probe limits so HLS/DASH/proxied streams open reliably.
-            extra_args.push("--demuxer-lavf-probesize=2097152".to_string());
-            extra_args.push(format!(
-                "--demuxer-lavf-analyzeduration={}",
-                if req.is_live { "5" } else { "3" }
-            ));
-            if req.is_live {
-                for flag in [
-                    "--ytdl=no",
-                    "--hwdec=auto-safe",
-                    "--framedrop=vo",
-                    "--demuxer-lavf-o-add=allowed_extensions=ALL",
-                    "--alang=hi,hin,en,eng",
-                    "--network-timeout=25",
-                    "--cache=yes",
-                    "--cache-secs=30",
-                    "--demuxer-readahead-secs=20",
-                    "--demuxer-max-bytes=48MiB",
-                    "--force-seekable=no",
-                    "--stream-lavf-o-add=reconnect=1",
-                    "--stream-lavf-o-add=reconnect_streamed=1",
-                    "--stream-lavf-o-add=reconnect_on_network_error=1",
-                    "--stream-lavf-o-add=reconnect_delay_max=5",
-                ] {
-                    extra_args.push(flag.to_string());
+        }
+        live_cmd.args(&orig_args[..wrapper_prefix_len]);
+        if !req.title.trim().is_empty() {
+            live_cmd.arg(format!("--force-media-title={}", req.title.trim()));
+        }
+        for flag in [
+            "--demuxer-lavf-probesize=2097152",
+            "--demuxer-lavf-analyzeduration=5",
+            "--ytdl=no",
+            "--hwdec=auto-safe",
+            "--framedrop=vo",
+            "--demuxer-lavf-o-add=allowed_extensions=ALL",
+            "--alang=hi,hin,en,eng",
+            "--network-timeout=25",
+            "--cache=yes",
+            "--cache-secs=30",
+            "--demuxer-readahead-secs=20",
+            "--demuxer-max-bytes=48MiB",
+            "--force-seekable=no",
+            "--stream-lavf-o-add=reconnect=1",
+            "--stream-lavf-o-add=reconnect_streamed=1",
+            "--stream-lavf-o-add=reconnect_on_network_error=1",
+            "--stream-lavf-o-add=reconnect_delay_max=5",
+        ] {
+            live_cmd.arg(flag);
+        }
+        live_cmd.arg("--").arg(req.url);
+        live_cmd
+    } else {
+        let mut extra_args: Vec<String> = Vec::new();
+        match kind {
+            PlayerKind::Mpv => {
+                if !req.title.trim().is_empty() {
+                    extra_args.push(format!("--force-media-title={}", req.title.trim()));
+                }
+                // Override tiny user mpv.conf probe limits so HLS/DASH/proxied streams open reliably.
+                extra_args.push("--demuxer-lavf-probesize=2097152".to_string());
+                extra_args.push("--demuxer-lavf-analyzeduration=3".to_string());
+            }
+            PlayerKind::Vlc => {
+                if !req.title.trim().is_empty() {
+                    extra_args.push(format!("--meta-title={}", req.title.trim()));
                 }
             }
+            _ => {}
         }
-        PlayerKind::Vlc => {
-            if !req.title.trim().is_empty() {
-                extra_args.push(format!("--meta-title={}", req.title.trim()));
-            }
-        }
-        _ => {}
-    }
-
-    let mut cmd = inject_args_before_url(&base_cmd, &extra_args);
+        inject_args_before_url(&base_cmd, &extra_args)
+    };
     player::configure_detached_process(&mut cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let log_path = attach_player_log(&mut cmd);
 
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start {}: {e}", kind.label()))?;
-    reap(child);
 
-    Ok(format!("Playing '{}' in {}", req.title, kind.label()))
+    Ok(SpawnedPlayer {
+        message: format!("Playing '{}' in {}", req.title, kind.label()),
+        child,
+        log_path,
+    })
 }
 
-/// Waits on the player in the background so it does not linger as a zombie.
-fn reap(mut child: std::process::Child) {
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-}
-
-fn launch_generic_binary(bin: &str, url: &str, subtitle: Option<&str>) -> Result<String, String> {
+fn launch_generic_binary(
+    bin: &str,
+    url: &str,
+    subtitle: Option<&str>,
+) -> Result<SpawnedPlayer, String> {
     let mut cmd = Command::new(bin);
     if bin == "celluloid" {
         if let Some(sub) = subtitle {
@@ -223,17 +386,22 @@ fn launch_generic_binary(bin: &str, url: &str, subtitle: Option<&str>) -> Result
         cmd.arg(url);
     }
     player::configure_detached_process(&mut cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let log_path = attach_player_log(&mut cmd);
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start {bin}: {e}"))?;
-    reap(child);
-    Ok(format!("Playing in {bin}"))
+    Ok(SpawnedPlayer {
+        message: format!("Playing in {bin}"),
+        child,
+        log_path,
+    })
 }
 
-fn launch_custom(template: &str, url: &str, subtitle: Option<&str>) -> Result<String, String> {
+fn launch_custom(
+    template: &str,
+    url: &str,
+    subtitle: Option<&str>,
+) -> Result<SpawnedPlayer, String> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return Err("Custom player command is empty. Set it in Settings -> Player.".to_string());
@@ -260,14 +428,15 @@ fn launch_custom(template: &str, url: &str, subtitle: Option<&str>) -> Result<St
         cmd.arg(url);
     }
     player::configure_detached_process(&mut cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let log_path = attach_player_log(&mut cmd);
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start custom player '{program}': {e}"))?;
-    reap(child);
-    Ok(format!("Playing in {program}"))
+    Ok(SpawnedPlayer {
+        message: format!("Playing in {program}"),
+        child,
+        log_path,
+    })
 }
 
 fn split_shell_words(input: &str) -> Vec<String> {
