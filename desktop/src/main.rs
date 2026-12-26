@@ -42,7 +42,25 @@ fn run_addons_web() {
 }
 
 fn main() -> eframe::Result<()> {
+    moviebox_tui::net::init_tls();
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if let Some(pos) = args.iter().position(|a| a == "--proxy-for-vlc") {
+        let target_url = args.get(pos + 1).cloned().unwrap_or_default();
+        let sub_url = args.get(pos + 2).cloned().filter(|s| !s.is_empty());
+        let max_height = args
+            .get(pos + 3)
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&h| h > 0);
+        if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            rt.block_on(moviebox_tui::proxy::run_sidecar(target_url, sub_url, max_height));
+        }
+        return Ok(());
+    }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("moviebox-desktop {}", env!("CARGO_PKG_VERSION"));

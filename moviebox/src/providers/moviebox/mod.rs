@@ -512,7 +512,7 @@ impl MovieBoxClient {
         subject_id: &str,
     ) -> Result<Vec<u32>, ScraperError> {
         let path = format!(
-            "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page=1&perPage=20",
+            "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page=1&perPage=20&host=moviebox.ph",
             enc_id(subject_id)
         );
         let res = self.get(&path).await?;
@@ -772,8 +772,14 @@ pub(crate) fn placeholder_stream_count(payload: &Value) -> usize {
         .map_or(0, |streams| {
             streams
                 .iter()
-                .filter_map(|stream| stream.get("url").and_then(Value::as_str))
-                .filter(|url| adapt::is_deprecation_notice_url(url))
+                .filter(|stream| {
+                    let Some(url) = stream.get("url").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let dur = row_u64(stream, "duration");
+                    let size = row_u64(stream, "size");
+                    adapt::is_trap_video_entry(url, dur, size)
+                })
                 .count()
         })
 }
@@ -828,12 +834,12 @@ pub fn resource_page_path(
 
     if season == 0 && episode == 0 {
         format!(
-            "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page={}&perPage=20{}",
+            "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page={}&perPage=20{}&host=moviebox.ph",
             enc_id(subject_id), page, res_param
         )
     } else {
         format!(
-            "/wefeed-mobile-bff/subject-api/resource?subjectId={}&se={}&ep={}&page={}&perPage=20{}",
+            "/wefeed-mobile-bff/subject-api/resource?subjectId={}&se={}&ep={}&page={}&perPage=20{}&host=moviebox.ph",
             enc_id(subject_id), season, episode, page, res_param
         )
     }
@@ -964,7 +970,7 @@ mod tests {
         let path = resource_page_path("12345", 0, 0, 0, 1);
         assert_eq!(
             path,
-            "/wefeed-mobile-bff/subject-api/resource?subjectId=12345&page=1&perPage=20"
+            "/wefeed-mobile-bff/subject-api/resource?subjectId=12345&page=1&perPage=20&host=moviebox.ph"
         );
     }
 
@@ -973,7 +979,7 @@ mod tests {
         let path = resource_page_path("67890", 2, 5, 0, 1);
         assert_eq!(
             path,
-            "/wefeed-mobile-bff/subject-api/resource?subjectId=67890&se=2&ep=5&page=1&perPage=20"
+            "/wefeed-mobile-bff/subject-api/resource?subjectId=67890&se=2&ep=5&page=1&perPage=20&host=moviebox.ph"
         );
     }
 
@@ -982,7 +988,7 @@ mod tests {
         let path = resource_page_path("67890", 1, 10, 1080, 2);
         assert_eq!(
             path,
-            "/wefeed-mobile-bff/subject-api/resource?subjectId=67890&se=1&ep=10&page=2&perPage=20&resolution=1080"
+            "/wefeed-mobile-bff/subject-api/resource?subjectId=67890&se=1&ep=10&page=2&perPage=20&resolution=1080&host=moviebox.ph"
         );
     }
 

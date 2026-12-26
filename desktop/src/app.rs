@@ -425,6 +425,21 @@ impl MovieBoxApp {
                 return;
             }
 
+            // Allow vertical arrow navigation in Quick Menu even while search input is focused.
+            if self.state.menu.open && text_focused {
+                if i.key_pressed(Key::ArrowDown) {
+                    self.state.menu.selected_side =
+                        (self.state.menu.selected_side + 1) % MenuItem::ALL.len();
+                } else if i.key_pressed(Key::ArrowUp) {
+                    self.state.menu.selected_side = if self.state.menu.selected_side == 0 {
+                        MenuItem::ALL.len() - 1
+                    } else {
+                        self.state.menu.selected_side - 1
+                    };
+                }
+                return;
+            }
+
             // Do not hijack typing keys while a text input has focus.
             if text_focused {
                 return;

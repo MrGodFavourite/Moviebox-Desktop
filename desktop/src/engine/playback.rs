@@ -132,6 +132,25 @@ pub async fn resolve_release(
         direct_playback_source(release)?
     };
 
+    // Resolve Stremio addon torrent/magnet gateway URLs via librqbit torrent engine.
+    if release.provider == ProviderKind::Addons
+        && moviebox_tui::providers::addons::torrent::is_gateway_stream_url(&source.url)
+    {
+        moviebox_tui::torrent_engine::begin_session();
+        let prepared = tokio::time::timeout(
+            std::time::Duration::from_secs(100),
+            moviebox_tui::providers::addons::torrent::prepare_playback_url(
+                &source.url,
+                release.season,
+                release.episode,
+            ),
+        )
+        .await
+        .map_err(|_| "Torrent stream preparation timed out.".to_string())?
+        .map_err(|e| format!("Torrent error: {e}"))?;
+        source.url = prepared;
+    }
+
     // Download the best English (or first) subtitle to a local file for playback.
     if intent == ResolutionIntent::Playback && source.subtitle.is_none() && !subtitles.is_empty() {
         let preferred = subtitles
@@ -169,7 +188,7 @@ fn direct_playback_source(release: &Release) -> Result<PlaybackSource, String> {
         headers: mirror.headers.clone(),
         subtitle: None,
         source_label: release.source_label().to_string(),
-        max_height: None,
+        max_height: Some(release.resolution_u64()).filter(|&h| h > 0),
     })
 }
 
@@ -203,8 +222,27 @@ where
     let ext = guess_extension(&source.url, &release.filename);
     let destination = target_dir.join(format!("{file_stem}.{ext}"));
 
+    let dl_client = if source.headers.is_empty() {
+        service.http_client.clone()
+    } else {
+        let mut hmap = reqwest::header::HeaderMap::new();
+        for (k, v) in &source.headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                hmap.insert(name, val);
+            }
+        }
+        reqwest::Client::builder()
+            .dns_resolver(Arc::new(moviebox_tui::net::FallbackResolver::new()))
+            .default_headers(hmap)
+            .build()
+            .unwrap_or_else(|_| service.http_client.clone())
+    };
+
     let outcome = moviebox_tui::download::download(
-        &service.http_client,
+        &dl_client,
         &source.url,
         &destination,
         cancel,

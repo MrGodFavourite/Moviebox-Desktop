@@ -293,6 +293,8 @@ async fn run_engine_loop(
         Arc::new(tokio::sync::Mutex::new(None));
     let addon_server: Arc<tokio::sync::Mutex<Option<AddonWebServerHandle>>> =
         Arc::new(tokio::sync::Mutex::new(None));
+    let playback_sidecar: Arc<tokio::sync::Mutex<Option<std::process::Child>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
 
     while let Some(cmd) = cmd_rx.recv().await {
         let service = Arc::clone(&service);
@@ -300,9 +302,10 @@ async fn run_engine_loop(
         let ctx = ctx.clone();
         let proxy_slot = Arc::clone(&livetv_proxy);
         let server_slot = Arc::clone(&addon_server);
+        let sidecar_slot = Arc::clone(&playback_sidecar);
 
         tokio::spawn(async move {
-            handle_command(cmd, service, tx, ctx, proxy_slot, server_slot).await;
+            handle_command(cmd, service, tx, ctx, proxy_slot, server_slot, sidecar_slot).await;
         });
     }
 }
@@ -314,6 +317,7 @@ async fn handle_command(
     ctx: egui::Context,
     proxy_slot: Arc<tokio::sync::Mutex<Option<LiveTvProxy>>>,
     server_slot: Arc<tokio::sync::Mutex<Option<AddonWebServerHandle>>>,
+    sidecar_slot: Arc<tokio::sync::Mutex<Option<std::process::Child>>>,
 ) {
     match cmd {
         EngineCommand::LoadInitial { req, provider } => {
@@ -532,12 +536,46 @@ async fn handle_command(
                     .ok()
                     .flatten();
 
+                    let is_dash = moviebox_tui::player::is_dash_url(&source.url);
+                    let pref_player = prefs.player_id().trim().to_ascii_lowercase();
+                    let player_drops_headers = matches!(
+                        pref_player.as_str(),
+                        "vlc" | "celluloid" | "smplayer" | "custom"
+                    );
+                    let needs_sidecar = is_dash
+                        || (!source.headers.is_empty()
+                            && (source.provider == ProviderKind::MovieBox || player_drops_headers));
+
+                    let (effective_url, effective_headers) = if needs_sidecar {
+                        let url_c = source.url.clone();
+                        let hdr_c = source.headers.clone();
+                        let max_h = source.max_height;
+                        match tokio::task::spawn_blocking(move || {
+                            moviebox_tui::proxy::spawn_sidecar(&url_c, &hdr_c, None, max_h)
+                        })
+                        .await
+                        {
+                            Ok(Ok((local_url, child))) => {
+                                let mut guard = sidecar_slot.lock().await;
+                                if let Some(mut prev) = guard.take() {
+                                    let _ = prev.kill();
+                                    let _ = prev.wait();
+                                }
+                                *guard = Some(child);
+                                (local_url, Vec::new())
+                            }
+                            _ => (source.url.clone(), source.headers.clone()),
+                        }
+                    } else {
+                        (source.url.clone(), source.headers.clone())
+                    };
+
                     let launch_res = tokio::task::spawn_blocking(move || {
                         let prov = details.id.provider.cache_key();
                         let req = player::PlaybackLaunch {
-                            url: &source.url,
+                            url: &effective_url,
                             subtitle_path: source.subtitle.as_deref(),
-                            headers: &source.headers,
+                            headers: &effective_headers,
                             resume_seconds,
                             tracker: Some((prov, &details.id.value, season, episode)),
                             max_height: source.max_height,
@@ -843,10 +881,11 @@ async fn handle_command(
                         }
                     }
                 }
-                guard
-                    .as_ref()
-                    .map(|p| p.register_channel(&channel))
-                    .unwrap_or_else(|| channel.stream_url.clone())
+                if let Some(p) = guard.as_ref() {
+                    p.register_channel_async(&channel).await
+                } else {
+                    channel.stream_url.clone()
+                }
             } else {
                 channel.stream_url.clone()
             };

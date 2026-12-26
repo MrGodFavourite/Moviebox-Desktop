@@ -106,7 +106,7 @@ pub struct MovieBoxClient {
     ugc_uploads_cache: Arc<Mutex<lru::LruCache<String, Value>>>,
     website_detail_urls: Arc<Mutex<lru::LruCache<String, String>>>,
     website_streams_cache: Arc<
-        Mutex<lru::LruCache<String, (Instant, Vec<crate::providers::moviebox::website::WebStream>)>>,
+        Mutex<lru::LruCache<String, (Instant, bool, Vec<crate::providers::moviebox::website::WebStream>)>>,
     >,
     website_captions_cache: Arc<
         Mutex<lru::LruCache<String, (Instant, Vec<crate::providers::models::SubtitleOption>)>>,
@@ -434,14 +434,14 @@ impl MovieBoxClient {
     pub(crate) fn cached_website_streams(
         &self,
         key: &str,
-    ) -> Option<Vec<crate::providers::moviebox::website::WebStream>> {
+    ) -> Option<(bool, Vec<crate::providers::moviebox::website::WebStream>)> {
         let mut cache = self
             .website_streams_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((stored_at, val)) = cache.get(key) {
+        if let Some((stored_at, is_h5, val)) = cache.get(key) {
             if stored_at.elapsed() < WEBSITE_STREAMS_CACHE_TTL {
-                return Some(val.clone());
+                return Some((*is_h5, val.clone()));
             }
         }
         cache.pop(key);
@@ -451,13 +451,14 @@ impl MovieBoxClient {
     pub(crate) fn cache_website_streams(
         &self,
         key: &str,
+        is_h5: bool,
         streams: Vec<crate::providers::moviebox::website::WebStream>,
     ) {
         let mut cache = self
             .website_streams_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.put(key.to_string(), (Instant::now(), streams));
+        cache.put(key.to_string(), (Instant::now(), is_h5, streams));
     }
 
     pub(crate) fn cached_website_captions(

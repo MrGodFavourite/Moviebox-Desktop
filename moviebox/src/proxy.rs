@@ -495,26 +495,6 @@ pub(crate) fn extract_host_authority(url: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn should_try_h5_referer_fallback(target_url: &str, auth_headers: &[(String, String)]) -> bool {
-    let lower_url = target_url.to_ascii_lowercase();
-    if lower_url.contains("aoneroom.com")
-        || lower_url.contains("hakunaymatata.com")
-        || lower_url.contains("123movienow.cc")
-        || lower_url.contains("movieboxhd.net")
-    {
-        return true;
-    }
-    auth_headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("referer") && {
-            let lv = v.to_ascii_lowercase();
-            lv.contains("movieboxhd.net")
-                || lv.contains("aoneroom.com")
-                || lv.contains("123movienow.cc")
-                || lv.contains("moviebox.ph")
-        }
-    })
-}
-
 pub(crate) fn should_forward_header(forward_all: bool, name: &str) -> bool {
     forward_all
         || name.eq_ignore_ascii_case("user-agent")
@@ -796,38 +776,16 @@ async fn handle_connection(
             }
         }
 
-        let build_upstream_req = |referer_override: Option<Option<&str>>, ua_override: Option<&str>| {
-            let mut req = match method {
-                "HEAD" => client.head(&target_url),
-                _ => client.get(&target_url),
-            };
-            for (name, val) in auth_headers {
-                if !should_forward_header(forward_all_headers, name) {
-                    continue;
-                }
-                if referer_override.is_some()
-                    && (name.eq_ignore_ascii_case("referer") || name.eq_ignore_ascii_case("origin"))
-                {
-                    continue;
-                }
-                if ua_override.is_some() && name.eq_ignore_ascii_case("user-agent") {
-                    continue;
-                }
-                req = req.header(name.as_str(), val.as_str());
-            }
-            if let Some(Some(ref_val)) = referer_override {
-                req = req.header("Referer", ref_val);
-            }
-            if let Some(ua_val) = ua_override {
-                req = req.header("User-Agent", ua_val);
-            }
-            if let Some(range) = range_header.as_deref() {
-                req = req.header("Range", range);
-            }
-            req
-        };
-
-        let mut upstream_res = match build_upstream_req(None, None).send().await {
+        let upstream_res = match send_upstream_with_referer_fallback(
+            client,
+            method,
+            &target_url,
+            auth_headers,
+            forward_all_headers,
+            range_header.as_deref(),
+        )
+        .await
+        {
             Ok(res) => res,
             Err(e) => {
                 proxy_log(&format!("502 {method} {target_url}: {e:?}"));
@@ -842,45 +800,10 @@ async fn handle_connection(
             }
         };
 
-        // Match H5ProxyWorker 403/429 Referer fallback chain:
-        // https://123movienow.cc/ -> https://h5.aoneroom.com/ -> no Referer.
-        if matches!(
-            upstream_res.status(),
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
-        ) && should_try_h5_referer_fallback(&target_url, auth_headers)
-        {
-            const H5_UA: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
-            const FALLBACK_REFERERS: &[Option<&str>] = &[
-                Some("https://123movienow.cc/"),
-                Some("https://h5.aoneroom.com/"),
-                None,
-            ];
-            let initial_referer = auth_headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
-                .map(|(_, v)| v.as_str());
-
-            for &candidate_ref in FALLBACK_REFERERS {
-                if candidate_ref == initial_referer {
-                    continue;
-                }
-                if let Ok(retry_res) = build_upstream_req(Some(candidate_ref), Some(H5_UA))
-                    .send()
-                    .await
-                {
-                    let retry_status = retry_res.status();
-                    upstream_res = retry_res;
-                    if !matches!(
-                        retry_status,
-                        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
-                    ) {
-                        break;
-                    }
-                }
-            }
-        }
-
         let status = upstream_res.status();
+        if !status.is_success() {
+            proxy_log(&format!("resp {} {method} {target_url}", status.as_u16()));
+        }
 
         let content_length = upstream_res
             .headers()
@@ -991,6 +914,122 @@ async fn handle_connection(
             return Ok(());
         }
     }
+}
+
+const H5_FALLBACK_REFERERS: [Option<&str>; 3] = [
+    Some("https://123movienow.cc/"),
+    Some("https://h5.aoneroom.com/"),
+    None,
+];
+const H5_PROXY_FALLBACK_UA: &str =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+
+fn build_upstream_request(
+    client: &reqwest::Client,
+    method: &str,
+    target_url: &str,
+    auth_headers: &[(String, String)],
+    forward_all_headers: bool,
+    range_header: Option<&str>,
+    referer_override: Option<Option<&str>>,
+) -> reqwest::RequestBuilder {
+    let mut req = match method {
+        "HEAD" => client.head(target_url),
+        _ => client.get(target_url),
+    };
+    let mut has_ua = false;
+    for (name, val) in auth_headers {
+        if !should_forward_header(forward_all_headers, name) {
+            continue;
+        }
+        if referer_override.is_some()
+            && (name.eq_ignore_ascii_case("referer") || name.eq_ignore_ascii_case("origin"))
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        req = req.header(name.as_str(), val.as_str());
+    }
+    if let Some(ref_opt) = referer_override {
+        if !has_ua {
+            req = req.header("User-Agent", H5_PROXY_FALLBACK_UA);
+        }
+        if let Some(referer) = ref_opt {
+            req = req.header("Referer", referer);
+        }
+    }
+    if let Some(range) = range_header {
+        req = req.header("Range", range);
+    }
+    req
+}
+
+async fn send_upstream_with_referer_fallback(
+    client: &reqwest::Client,
+    method: &str,
+    target_url: &str,
+    auth_headers: &[(String, String)],
+    forward_all_headers: bool,
+    range_header: Option<&str>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut res = build_upstream_request(
+        client,
+        method,
+        target_url,
+        auth_headers,
+        forward_all_headers,
+        range_header,
+        None,
+    )
+    .send()
+    .await?;
+
+    let status_code = res.status().as_u16();
+    let has_cookie = auth_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
+    if (status_code == 403 || status_code == 429)
+        && !has_cookie
+        && !crate::player::is_dash_url(target_url)
+    {
+        let initial_referer = auth_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .map(|(_, v)| v.as_str());
+        for candidate in H5_FALLBACK_REFERERS {
+            if candidate == initial_referer {
+                continue;
+            }
+            proxy_log(&format!(
+                "retry {status_code} {target_url} with referer={candidate:?}"
+            ));
+            match build_upstream_request(
+                client,
+                method,
+                target_url,
+                auth_headers,
+                forward_all_headers,
+                range_header,
+                Some(candidate),
+            )
+            .send()
+            .await
+            {
+                Ok(retry_res) => {
+                    let retry_code = retry_res.status().as_u16();
+                    res = retry_res;
+                    if retry_code != 403 && retry_code != 429 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    Ok(res)
 }
 
 fn is_m4s_segment(url: &str) -> bool {
@@ -2320,13 +2359,14 @@ mod tests {
         assert_eq!(status, reqwest::StatusCode::OK);
         assert_eq!(ct, "video/iso.segment");
         assert_eq!(assembled.as_ref(), payload.as_slice());
-        assert_eq!(request_count.load(Ordering::Relaxed), 3);
+        let expected_chunks = (total_size as usize).div_ceil(DASH_RANGE_CHUNK_BYTES);
+        assert_eq!(request_count.load(Ordering::Relaxed), expected_chunks);
 
         let (_, _, cached) = fetch_or_get_segment(&cache, &client, &url, &[], true)
             .await
             .unwrap();
         assert_eq!(cached.as_ref(), payload.as_slice());
-        assert_eq!(request_count.load(Ordering::Relaxed), 3);
+        assert_eq!(request_count.load(Ordering::Relaxed), expected_chunks);
         server.abort();
     }
 

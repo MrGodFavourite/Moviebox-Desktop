@@ -191,6 +191,8 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             let q = state.menu.query.trim().to_string();
             if !q.is_empty() {
                 intent = UiIntent::SubmitSearch(q);
+            } else if let Some(&item) = MenuItem::ALL.get(state.menu.selected_side) {
+                intent = UiIntent::SelectMenuItem(item);
             }
         }
     });
@@ -231,6 +233,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
 
     // Live Autocomplete Suggestions or Trending Quick Chips
     let sugg_rect = canvas.rect(center_x, 494.0, center_w, 560.0);
+    ui.interact(sugg_rect, ui.id().with("qm_sugg_block"), Sense::click());
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sugg_rect), |ui| {
         if !state.menu.suggestions.is_empty() {
             ui.label(

@@ -64,6 +64,7 @@ impl ImageCache {
         });
 
         let client = reqwest::Client::builder()
+            .dns_resolver(Arc::new(moviebox_tui::net::FallbackResolver::new()))
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(8))
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) MovieBoxDesktop/2.0")

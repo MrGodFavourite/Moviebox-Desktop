@@ -66,20 +66,61 @@ impl LiveTvProxy {
     }
 
     /// Registers a channel and returns the loopback URL to hand to mpv/VLC.
+    #[allow(dead_code)]
     pub fn register_channel(&self, ch: &LiveChannel) -> String {
+        let initial_keys = match (&ch.clearkey_kid, &ch.clearkey_key) {
+            (Some(kid), Some(key)) => parse_clearkey_map(&format!("{kid}:{key}")),
+            _ => HashMap::new(),
+        };
+        self.register_channel_with_keys(ch, initial_keys)
+    }
+
+    /// Async variant that also fetches `clearkey_license_url` when inline kid:key are absent.
+    pub async fn register_channel_async(&self, ch: &LiveChannel) -> String {
+        let mut keys = match (&ch.clearkey_kid, &ch.clearkey_key) {
+            (Some(kid), Some(key)) => parse_clearkey_map(&format!("{kid}:{key}")),
+            _ => HashMap::new(),
+        };
+        if keys.is_empty() {
+            if let Some(lic_url) = ch.clearkey_license_url.as_deref() {
+                if let Ok(client) = crate::livetv::doh::client_builder()
+                    .connect_timeout(Duration::from_secs(6))
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                {
+                    let mut req = client.get(lic_url);
+                    let is_https = lic_url.to_ascii_lowercase().starts_with("https://");
+                    for (k, v) in &ch.headers {
+                        if !is_https && is_sensitive_auth_header(k) {
+                            continue;
+                        }
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if let Ok(resp) = req.send().await {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                keys = parse_clearkey_map(&body);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.register_channel_with_keys(ch, keys)
+    }
+
+    fn register_channel_with_keys(
+        &self,
+        ch: &LiveChannel,
+        keys: HashMap<[u8; 16], [u8; 16]>,
+    ) -> String {
         use rand::RngExt;
         let sid = format!("{:016x}", rand::rng().random::<u64>());
 
-        let decryptor = match (&ch.clearkey_kid, &ch.clearkey_key) {
-            (Some(kid), Some(key)) => {
-                let map = parse_clearkey_map(&format!("{kid}:{key}"));
-                if map.is_empty() {
-                    None
-                } else {
-                    Some(Arc::new(RwLock::new(Fmp4CencDecryptor::new(map))))
-                }
-            }
-            _ => None,
+        let decryptor = if keys.is_empty() {
+            None
+        } else {
+            Some(Arc::new(RwLock::new(Fmp4CencDecryptor::new(keys))))
         };
 
         if let Ok(mut guard) = self.sessions.write() {
@@ -308,7 +349,11 @@ async fn handle_connection(
     let session = sessions.read().ok().and_then(|map| map.get(sid).cloned());
 
     let is_https = target_url.starts_with("https://");
-    let mut req = client.get(&target_url);
+    let mut req = if method == "HEAD" {
+        client.head(&target_url)
+    } else {
+        client.get(&target_url)
+    };
     if let Some(sess) = &session {
         for (k, v) in &sess.headers {
             if !is_https && is_sensitive_auth_header(k) {

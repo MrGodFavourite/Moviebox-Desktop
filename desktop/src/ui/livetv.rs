@@ -375,6 +375,14 @@ pub fn render(
             egui::CornerRadius::ZERO,
             Color32::from_rgba_premultiplied(0, 0, 0, 190),
         );
+        let bg_resp = ui.interact(
+            canvas.bounds,
+            ui.id().with("ltv_country_backdrop"),
+            Sense::click(),
+        );
+        if bg_resp.clicked() {
+            state.livetv.show_country_modal = false;
+        }
         canvas.draw_panel(
             painter,
             modal_rect,
@@ -382,6 +390,7 @@ pub fn render(
             theme::PANEL,
             Some((2.0, theme::LINE)),
         );
+        ui.interact(modal_rect, ui.id().with("ltv_country_block"), Sense::click());
 
         let inner = modal_rect.shrink(canvas.s(32.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
