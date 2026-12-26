@@ -160,7 +160,12 @@ impl AppState {
             non_empty(prefs.livetv_country_name(), &self.livetv.country_name);
         self.livetv.country_flag =
             non_empty(prefs.livetv_country_flag(), &self.livetv.country_flag);
-        self.modals.selected_player = non_empty(prefs.player_id(), "mpv");
+        let default_player = match moviebox_tui::player::detect().first() {
+            Some(moviebox_tui::player::PlayerKind::Mpv) => "mpv",
+            Some(moviebox_tui::player::PlayerKind::Vlc) => "vlc",
+            _ => "auto",
+        };
+        self.modals.selected_player = non_empty(prefs.player_id(), default_player);
         self.modals.custom_player_cmd = prefs.custom_player_cmd().to_string();
         self.modals.custom_download_dir = prefs.download_dir().to_string();
         self.modals.doh_provider = non_empty(prefs.doh_provider(), "cloudflare");

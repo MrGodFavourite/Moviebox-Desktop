@@ -41,6 +41,37 @@ pub async fn run_self_test(service: &MovieBoxService) -> Vec<String> {
         }
     ));
 
+    let prefs = crate::prefs::DesktopPrefs::load_default();
+    let cfg = moviebox_tui::config::load();
+    let addons = moviebox_tui::config::load_addons();
+    let enabled_addons = addons.iter().filter(|a| a.enabled).count();
+    lines.push(format!(
+        "Configured player: {}",
+        if prefs.player_id().trim().is_empty() {
+            "auto"
+        } else {
+            prefs.player_id()
+        }
+    ));
+    lines.push(format!(
+        "Addons provider: {} ({} enabled / {} installed)",
+        if cfg.addons_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        enabled_addons,
+        addons.len()
+    ));
+    lines.push(format!(
+        "DoH provider: {}",
+        if prefs.doh_provider().trim().is_empty() {
+            "cloudflare (default)"
+        } else {
+            prefs.doh_provider()
+        }
+    ));
+
     let report = service.client.run_self_test().await;
     lines.push(format!("MovieBox engine self-test: {report:?}"));
 

@@ -20,7 +20,7 @@ const BROWSE_PRESETS: &[(&str, &str)] = &[
     ("Drama", "Drama"),
     ("Documentary", "Documentary"),
     ("K-Drama", "Korean Drama"),
-    ("2025 Releases", "2025"),
+    ("2026 Releases", "2026"),
 ];
 
 pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
@@ -220,6 +220,23 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
 
 fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
+
+    if !state.config.addons_enabled {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Addons search is currently disabled in Settings -> Enabled Providers.",
+                )
+                .font(theme::font_medium(canvas.s(22.0)))
+                .color(theme::FOCUS_CYAN),
+            );
+            if action_btn(ui, canvas, "Enable Addons in Search", true) {
+                state.config.addons_enabled = true;
+                intent = UiIntent::SaveConfig;
+            }
+        });
+        ui.add_space(canvas.s(14.0));
+    }
 
     section_heading(ui, canvas, "Install Stremio Addon by Manifest URL");
     ui.horizontal(|ui| {

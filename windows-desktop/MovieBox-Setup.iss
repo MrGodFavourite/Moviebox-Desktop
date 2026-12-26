@@ -87,8 +87,7 @@ begin
     exit;
   end;
   Result := (not FileExists('C:\Program Files\mpv\mpv.exe'))
-    and (not FileExists(ExpandConstant('{localappdata}\Microsoft\WinGet\Links\mpv.exe')))
-    and (not FileExists('C:\Program Files\VideoLAN\VLC\vlc.exe'));
+    and (not FileExists(ExpandConstant('{localappdata}\Microsoft\WinGet\Links\mpv.exe')));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

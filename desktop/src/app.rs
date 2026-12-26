@@ -354,7 +354,13 @@ impl MovieBoxApp {
                 }
                 EngineEvent::Restored => self.reload_after_restore(),
                 EngineEvent::AddonsLoaded(addons) => {
+                    let has_enabled = addons.iter().any(|a| a.enabled);
                     self.state.modals.addons = addons;
+                    if has_enabled && !self.state.config.addons_enabled {
+                        self.state.config.addons_enabled = true;
+                        self.engine
+                            .send(EngineCommand::SaveConfig(self.state.config.clone()));
+                    }
                 }
                 EngineEvent::AddonWebServerStarted { url, token_preview } => {
                     self.state.modals.addon_server = Some(AddonServerInfo { url, token_preview });

@@ -983,17 +983,23 @@ async fn handle_command(
             saved_code,
             manually_set,
         } => {
-            let favorites = tokio::task::spawn_blocking(crate::livetv::models::load_favorites)
-                .await
-                .unwrap_or_default();
-            let countries = crate::livetv::parsers::fetch_countries().await;
-            let detected_country = if !manually_set {
-                crate::livetv::geo::detect_country_iso()
-                    .await
-                    .map(|iso| crate::livetv::geo::livetv_region_for_iso(&iso))
-            } else {
-                None
-            };
+            let (favorites, countries, detected_country) = tokio::join!(
+                async {
+                    tokio::task::spawn_blocking(crate::livetv::models::load_favorites)
+                        .await
+                        .unwrap_or_default()
+                },
+                crate::livetv::parsers::fetch_countries(),
+                async {
+                    if !manually_set {
+                        crate::livetv::geo::detect_country_iso()
+                            .await
+                            .map(|iso| crate::livetv::geo::livetv_region_for_iso(&iso))
+                    } else {
+                        None
+                    }
+                },
+            );
             let active_code = detected_country
                 .as_ref()
                 .map(|c| c.code.clone())

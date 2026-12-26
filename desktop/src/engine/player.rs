@@ -262,18 +262,38 @@ pub fn launch_media_spawn(
         });
     }
 
-    let kind = match preferred.as_str() {
-        "mpv" => PlayerKind::Mpv,
-        "vlc" => PlayerKind::Vlc,
-        _ => {
-            let detected = player::detect();
-            detected
-                .into_iter()
-                .find(|k| matches!(k, PlayerKind::Mpv | PlayerKind::Vlc | PlayerKind::Iina))
-                .ok_or_else(|| {
-                    "No supported media player (mpv or VLC) found. Install mpv or configure a custom player in Settings.".to_string()
-                })?
+    let detected = player::detect();
+    let fallback_player = || {
+        detected
+            .iter()
+            .copied()
+            .find(|k| matches!(k, PlayerKind::Mpv | PlayerKind::Vlc | PlayerKind::Iina))
+            .ok_or_else(|| {
+                "No supported media player (mpv or VLC) found. Install mpv or VLC, or configure a custom player in Settings.".to_string()
+            })
+    };
+    let (kind, fallback_note) = match preferred.as_str() {
+        "mpv" => {
+            if detected.contains(&PlayerKind::Mpv) {
+                (PlayerKind::Mpv, "")
+            } else {
+                (
+                    fallback_player()?,
+                    " (mpv not found; fell back to available player)",
+                )
+            }
         }
+        "vlc" => {
+            if detected.contains(&PlayerKind::Vlc) {
+                (PlayerKind::Vlc, "")
+            } else {
+                (
+                    fallback_player()?,
+                    " (VLC not found; fell back to available player)",
+                )
+            }
+        }
+        _ => (fallback_player()?, ""),
     };
 
     let base_cmd = player::command(
@@ -361,7 +381,7 @@ pub fn launch_media_spawn(
         .map_err(|e| format!("Failed to start {}: {e}", kind.label()))?;
 
     Ok(SpawnedPlayer {
-        message: format!("Playing '{}' in {}", req.title, kind.label()),
+        message: format!("Playing '{}' in {}{fallback_note}", req.title, kind.label()),
         child,
         log_path,
     })
