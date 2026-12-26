@@ -171,19 +171,29 @@ fn normalize_segment_stem(stem: &str) -> String {
         }
     }
 
-    // Strip trailing digits and optional separator/token before them
+    // Strip trailing sequence digits only when preceded by a separator, a known
+    // segment token (e.g. seg00042), or when purely numeric — never strip a
+    // stream identifier suffix like "stream0".
     let trimmed_digits = s.trim_end_matches(|c: char| c.is_ascii_digit());
     if trimmed_digits.len() < s.len() {
-        let mut candidate = trimmed_digits.trim_end_matches(['_', '-']);
-        for tok in TOKENS {
-            if let Some(before) = candidate.strip_suffix(tok) {
-                if before.is_empty() || before.ends_with(['_', '-']) {
-                    candidate = before.trim_end_matches(['_', '-']);
-                    break;
+        let has_sep = trimmed_digits.is_empty() || trimmed_digits.ends_with(['_', '-']);
+        let ends_with_tok = TOKENS.iter().any(|tok| {
+            trimmed_digits
+                .strip_suffix(tok)
+                .is_some_and(|before| before.is_empty() || before.ends_with(['_', '-']))
+        });
+        if has_sep || ends_with_tok {
+            let mut candidate = trimmed_digits.trim_end_matches(['_', '-']);
+            for tok in TOKENS {
+                if let Some(before) = candidate.strip_suffix(tok) {
+                    if before.is_empty() || before.ends_with(['_', '-']) {
+                        candidate = before.trim_end_matches(['_', '-']);
+                        break;
+                    }
                 }
             }
+            s = candidate;
         }
-        s = candidate;
     }
 
     // Strip trailing token (e.g. video_1080_init -> video_1080)
