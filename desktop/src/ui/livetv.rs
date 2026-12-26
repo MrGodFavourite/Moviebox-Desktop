@@ -10,7 +10,7 @@ use crate::ui::canvas::{Canvas, DESIGN_H, DESIGN_W};
 use crate::ui::icons;
 use crate::ui::theme;
 
-const GRID_COLS: usize = 5;
+const GRID_COLS: usize = 6;
 
 pub fn render(
     ui: &mut Ui,
@@ -147,8 +147,17 @@ pub fn render(
 
     // --- Category Chips Row ---
     let categories = state.livetv.categories();
-    let cats_rect = canvas.rect(44.0, 274.0, DESIGN_W - 88.0, 78.0);
+    let cats_rect = canvas.rect(44.0, 270.0, DESIGN_W - 88.0, 100.0);
+    // Let a normal mouse wheel scroll the category row sideways.
+    if ui.rect_contains_pointer(cats_rect) {
+        ui.input_mut(|i| {
+            i.smooth_scroll_delta.x += i.smooth_scroll_delta.y;
+            i.smooth_scroll_delta.y = 0.0;
+        });
+    }
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cats_rect), |ui| {
+        // A solid scrollbar takes its own space instead of covering the chips.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::horizontal()
             .id_salt("ltv_cats_scroll")
             .show(ui, |ui| {
@@ -177,7 +186,11 @@ pub fn render(
                         .min_size(Vec2::new(canvas.s(96.0), canvas.s(64.0)))
                         .corner_radius(canvas.radius(32.0));
 
-                        if ui.add(btn).clicked() {
+                        let chip = ui.add(btn);
+                        if active && state.livetv.scroll_to_focus {
+                            chip.scroll_to_me(None);
+                        }
+                        if chip.clicked() {
                             state.livetv.selected_category = cat.clone();
                             state.livetv.focused_index = 0;
                         }
@@ -187,7 +200,7 @@ pub fn render(
     });
 
     // --- 5-Column Channel Logo Grid ---
-    let grid_rect = canvas.rect(44.0, 376.0, DESIGN_W - 88.0, DESIGN_H - 404.0);
+    let grid_rect = canvas.rect(44.0, 388.0, DESIGN_W - 88.0, DESIGN_H - 416.0);
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
         if let Some(err) = &state.livetv.error {
             ui.label(
@@ -217,7 +230,7 @@ pub fn render(
         let gap = canvas.s(24.0);
         let tile_w = ((grid_rect.width() - gap * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32)
             .max(canvas.s(180.0));
-        let tile_h = canvas.s(286.0);
+        let tile_h = canvas.s(244.0);
 
         egui::ScrollArea::vertical()
             .id_salt("ltv_grid_scroll")
@@ -257,9 +270,12 @@ pub fn render(
                                     tile_rect.max.y - canvas.s(76.0),
                                 ),
                             );
+                            // Only load on-screen logos: requesting every channel overflows
+                            // the texture cache and evicts visible ones (flicker).
                             let tex = ch
                                 .logo_url
                                 .as_deref()
+                                .filter(|_| ui.is_rect_visible(tile_rect))
                                 .filter(|u| !u.is_empty())
                                 .and_then(|u| images.get_or_request(ui.ctx(), u));
 
@@ -273,10 +289,18 @@ pub fn render(
                                 );
                             } else {
                                 canvas.draw_panel(p, logo_box, 12.0, theme::BG_BLACK, None);
-                                icons::draw_tv(
-                                    p,
+                                // No logo: initials make tiles easy to tell apart.
+                                let initials: String = ch
+                                    .name
+                                    .split_whitespace()
+                                    .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
+                                    .take(3)
+                                    .collect();
+                                p.text(
                                     logo_box.center(),
-                                    canvas.s(64.0),
+                                    Align2::CENTER_CENTER,
+                                    initials.to_uppercase(),
+                                    theme::font_bold(canvas.s(56.0)),
                                     theme::TEXT_MUTED,
                                 );
                             }

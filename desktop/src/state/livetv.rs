@@ -54,9 +54,11 @@ impl LiveTvState {
             if ch.is_kids {
                 has_kids = true;
             }
-            let cat = ch.category.trim();
-            if !cat.is_empty() && !cat.eq_ignore_ascii_case("general") {
-                set.insert(cat.to_string());
+            // "Culture;News" counts as both, so the chip row stays short.
+            for cat in ch.category.split(';').map(str::trim) {
+                if !cat.is_empty() && !cat.eq_ignore_ascii_case("general") {
+                    set.insert(cat.to_string());
+                }
             }
         }
         if has_kids {
@@ -76,8 +78,11 @@ impl LiveTvState {
                 let cat_ok = match cat {
                     "All" => true,
                     "Favorites" => self.favorite_keys.contains(&ch.identity_key()),
-                    "Kids" => ch.is_kids || ch.category.eq_ignore_ascii_case("Kids"),
-                    other => ch.category.eq_ignore_ascii_case(other),
+                    "Kids" => ch.is_kids || ch.category.split(';').any(|c| c.trim().eq_ignore_ascii_case("Kids")),
+                    other => ch
+                        .category
+                        .split(';')
+                        .any(|c| c.trim().eq_ignore_ascii_case(other)),
                 };
                 if !cat_ok {
                     return false;
@@ -98,6 +103,19 @@ impl LiveTvState {
         } else {
             self.focused_index = self.focused_index.min(len - 1);
         }
+    }
+
+    pub fn cycle_category(&mut self, forward: bool) {
+        let cats = self.categories();
+        let len = cats.len();
+        let current = cats
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&self.selected_category))
+            .unwrap_or(0);
+        let next = (current + if forward { 1 } else { len - 1 }) % len;
+        self.selected_category = cats[next].clone();
+        self.focused_index = 0;
+        self.scroll_to_focus = true;
     }
 
     pub fn move_grid(&mut self, delta: isize) {

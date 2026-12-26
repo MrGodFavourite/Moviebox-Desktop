@@ -45,6 +45,10 @@ pub fn install_theme(ctx: &Context) {
     visuals.window_fill = PANEL;
     visuals.extreme_bg_color = BG_BLACK;
     visuals.override_text_color = Some(TEXT_WHITE);
+    // Clear hover and keyboard-focus feedback for mouse and keyboard users.
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0_f32, LIVE_RED);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, TEXT_WHITE);
+    visuals.widgets.hovered.weak_bg_fill = TAB_ACTIVE;
     ctx.set_visuals(visuals);
 
     let mut fonts = FontDefinitions::default();

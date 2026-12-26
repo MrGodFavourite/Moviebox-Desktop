@@ -515,6 +515,16 @@ impl MovieBoxApp {
                         } else if i.key_pressed(Key::ArrowUp) && ds.stream_index > 0 {
                             ds.stream_index -= 1;
                             ds.scroll_to_focus = true;
+                        } else if (i.key_pressed(Key::PageDown) || i.key_pressed(Key::End))
+                            && vis_len > 0
+                        {
+                            let step = if i.key_pressed(Key::End) { vis_len } else { 8 };
+                            ds.stream_index = (ds.stream_index + step).min(vis_len - 1);
+                            ds.scroll_to_focus = true;
+                        } else if i.key_pressed(Key::PageUp) || i.key_pressed(Key::Home) {
+                            let step = if i.key_pressed(Key::Home) { vis_len } else { 8 };
+                            ds.stream_index = ds.stream_index.saturating_sub(step);
+                            ds.scroll_to_focus = true;
                         } else if i.key_pressed(Key::Enter) {
                             if let Some(rel) = ds.selected_release().cloned() {
                                 intent = UiIntent::PlayRelease(rel);
@@ -531,9 +541,21 @@ impl MovieBoxApp {
                     } else if i.key_pressed(Key::ArrowRight) {
                         self.state.livetv.move_grid(1);
                     } else if i.key_pressed(Key::ArrowUp) {
-                        self.state.livetv.move_grid(-5);
+                        self.state.livetv.move_grid(-6);
                     } else if i.key_pressed(Key::ArrowDown) {
-                        self.state.livetv.move_grid(5);
+                        self.state.livetv.move_grid(6);
+                    } else if i.key_pressed(Key::PageUp) {
+                        self.state.livetv.move_grid(-18);
+                    } else if i.key_pressed(Key::PageDown) {
+                        self.state.livetv.move_grid(18);
+                    } else if i.key_pressed(Key::Home) {
+                        self.state.livetv.move_grid(-(i32::MAX as isize));
+                    } else if i.key_pressed(Key::End) {
+                        self.state.livetv.move_grid(i32::MAX as isize);
+                    } else if i.key_pressed(Key::OpenBracket) {
+                        self.state.livetv.cycle_category(false);
+                    } else if i.key_pressed(Key::CloseBracket) {
+                        self.state.livetv.cycle_category(true);
                     } else if i.key_pressed(Key::Enter) {
                         let filtered = self.state.livetv.filtered_indices();
                         if let Some(&idx) = filtered.get(self.state.livetv.focused_index) {

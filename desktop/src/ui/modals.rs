@@ -47,8 +47,8 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         intent = UiIntent::CloseModal;
     }
 
-    let modal_w = 1180.0;
-    let modal_h = 1040.0;
+    let modal_w = 1440.0;
+    let modal_h = 1200.0;
     let modal_rect = canvas.rect(
         (DESIGN_W - modal_w) * 0.5,
         (DESIGN_H - modal_h) * 0.5,
@@ -155,6 +155,9 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
 
     ui.add_space(canvas.s(22.0));
     section_heading(ui, canvas, "Enabled Providers");
+    ui.spacing_mut().icon_width = canvas.s(36.0);
+    ui.spacing_mut().interact_size.y = canvas.s(52.0);
+    ui.style_mut().override_font_id = Some(theme::font_medium(canvas.s(28.0)));
     let mut changed = false;
     changed |= ui
         .checkbox(&mut state.config.moviebox_enabled, "MovieBox")
@@ -180,6 +183,7 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
     if changed {
         intent = UiIntent::SaveConfig;
     }
+    ui.style_mut().override_font_id = None;
 
     ui.add_space(canvas.s(22.0));
     section_heading(ui, canvas, "Network, Addons & Maintenance");
@@ -204,7 +208,7 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
         if action_btn(ui, canvas, "Diagnostics / Self-Test", false) {
             intent = UiIntent::RunDiagnostics;
         }
-        if action_btn(ui, canvas, "Check for Updates", true) {
+        if action_btn(ui, canvas, "Check for Updates", false) {
             intent = UiIntent::CheckForUpdates;
         }
     });
@@ -619,7 +623,7 @@ fn render_updater(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInten
 fn section_heading(ui: &mut Ui, canvas: &Canvas, text: &str) {
     ui.label(
         egui::RichText::new(text)
-            .font(theme::font_bold(canvas.s(24.0)))
+            .font(theme::font_bold(canvas.s(30.0)))
             .color(theme::TEXT_MUTED),
     );
     ui.add_space(canvas.s(8.0));
@@ -628,7 +632,7 @@ fn section_heading(ui: &mut Ui, canvas: &Canvas, text: &str) {
 fn action_btn(ui: &mut Ui, canvas: &Canvas, label: &str, primary: bool) -> bool {
     let btn = egui::Button::new(
         egui::RichText::new(label)
-            .font(theme::font_bold(canvas.s(22.0)))
+            .font(theme::font_bold(canvas.s(28.0)))
             .color(if primary {
                 theme::BG_BLACK
             } else {
@@ -641,7 +645,7 @@ fn action_btn(ui: &mut Ui, canvas: &Canvas, label: &str, primary: bool) -> bool 
         theme::CHIP
     })
     .stroke(egui::Stroke::new(1.5_f32, theme::LINE))
-    .min_size(Vec2::new(canvas.s(120.0), canvas.s(48.0)))
+    .min_size(Vec2::new(canvas.s(160.0), canvas.s(68.0)))
     .corner_radius(canvas.radius(12.0));
     ui.add(btn).clicked()
 }
