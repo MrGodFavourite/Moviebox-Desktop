@@ -11,6 +11,11 @@ use crate::livetv::models::{default_countries, CountryItem, LiveChannel};
 
 pub const JIO_USER_AGENT: &str = "PlayTV/7.1.5 (Linux;Android 8.1.0) ExoPlayerLib/2.11.7";
 const JIO_COOKIE_TTL: Duration = Duration::from_secs(15 * 60);
+const MANISH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const JIO_PLAYLIST_URLS: &[&str] = &[
+    "https://master.ranasufyan5205007.workers.dev/jiotvplus.m3u?token=jiotvplus",
+    "https://master.ranasufyan5205007.workers.dev/jiotv.m3u?token=jiotv",
+];
 
 const DEAD_EVENT_WORDS: &[&str] = &[
     "no live",
@@ -22,6 +27,7 @@ const DEAD_EVENT_WORDS: &[&str] = &[
 ];
 
 static JIO_COOKIE_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static MANISH_CHANNEL_CACHE: OnceLock<Mutex<Option<(Vec<LiveChannel>, Instant)>>> = OnceLock::new();
 
 pub fn is_kids_channel(name: &str, category: &str) -> bool {
     let cat_l = category.to_ascii_lowercase();
@@ -85,16 +91,26 @@ pub fn is_hdnea_expired(token: &str) -> bool {
     now_secs.saturating_add(60) >= exp_secs
 }
 
-/// Replaces an existing `__hdnea__=...` query parameter in `url` with `token`.
+/// Replaces an existing `__hdnea__=...` query parameter in `url` with `token`,
+/// or appends it when absent.
 pub fn replace_hdnea_param(url: &str, token: &str) -> String {
-    if !url.contains("__hdnea__=") {
-        return url.to_string();
-    }
     let stripped = strip_hdnea_param(url);
     if stripped.contains('?') {
         format!("{stripped}&{token}")
     } else {
         format!("{stripped}?{token}")
+    }
+}
+
+/// Appends `__hdnea__=...` to `url` only when not already present.
+pub fn append_hdnea_param(url: &str, token: &str) -> String {
+    if url.contains("__hdnea__=") {
+        return url.to_string();
+    }
+    if url.contains('?') {
+        format!("{url}&{token}")
+    } else {
+        format!("{url}?{token}")
     }
 }
 
@@ -203,57 +219,63 @@ pub async fn ensure_jiotv_headers(channel: &mut LiveChannel) {
         (None, None) => existing_cookie.is_none(),
     };
 
-    if needs_refresh {
-        if let Ok(client) = crate::livetv::doh::client_builder()
+    let active_tok = if needs_refresh {
+        let fetched = if let Ok(client) = crate::livetv::doh::client_builder()
             .timeout(Duration::from_secs(8))
             .build()
         {
-            if let Some(tok) = get_active_dynamic_jio_cookie(&client, false).await {
-                // Remove any case-variant Cookie key before inserting fresh token
-                let old_keys: Vec<String> = channel
-                    .headers
-                    .keys()
-                    .filter(|k| k.eq_ignore_ascii_case("cookie"))
-                    .cloned()
-                    .collect();
-                for k in old_keys {
-                    channel.headers.remove(&k);
-                }
-                channel.headers.insert("Cookie".to_string(), tok.clone());
-                if channel.stream_url.contains("__hdnea__=") {
-                    channel.stream_url = replace_hdnea_param(&channel.stream_url, &tok);
+            get_active_dynamic_jio_cookie(&client, true).await
+        } else {
+            None
+        };
+        fetched.or(existing_cookie_tok).or(existing_url_tok)
+    } else {
+        existing_cookie_tok.or(existing_url_tok)
+    };
+
+    if let Some(tok) = active_tok {
+        let old_keys: Vec<String> = channel
+            .headers
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("cookie"))
+            .cloned()
+            .collect();
+        for k in old_keys {
+            channel.headers.remove(&k);
+        }
+        channel.headers.insert("Cookie".to_string(), tok.clone());
+        channel.stream_url = replace_hdnea_param(&channel.stream_url, &tok);
+    }
+}
+
+fn parse_kv_headers(raw_hdr: &str) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for chunk in raw_hdr.split('|') {
+        for pair in chunk.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = percent_encoding::percent_decode_str(k.trim())
+                    .decode_utf8_lossy()
+                    .trim()
+                    .to_string();
+                let val = percent_encoding::percent_decode_str(v.trim())
+                    .decode_utf8_lossy()
+                    .trim()
+                    .to_string();
+                if !key.is_empty() && !val.is_empty() {
+                    headers.insert(key, val);
                 }
             }
         }
-    } else if existing_cookie.is_none() {
-        if let Some(ut) = existing_url_tok {
-            channel.headers.insert("Cookie".to_string(), ut);
-        }
     }
+    headers
 }
 
 /// Splits pipe-delimited stream headers: `https://host/a.m3u8|User-Agent=Foo&Referer=Bar`.
 pub fn split_pipe_headers(raw_url: &str) -> (String, BTreeMap<String, String>) {
-    let mut headers = BTreeMap::new();
     let Some((url_part, hdr_part)) = raw_url.split_once('|') else {
-        return (raw_url.trim().to_string(), headers);
+        return (raw_url.trim().to_string(), BTreeMap::new());
     };
-    for pair in hdr_part.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let key = percent_encoding::percent_decode_str(k.trim())
-                .decode_utf8_lossy()
-                .trim()
-                .to_string();
-            let val = percent_encoding::percent_decode_str(v.trim())
-                .decode_utf8_lossy()
-                .trim()
-                .to_string();
-            if !key.is_empty() && !val.is_empty() {
-                headers.insert(key, val);
-            }
-        }
-    }
-    (url_part.trim().to_string(), headers)
+    (url_part.trim().to_string(), parse_kv_headers(hdr_part))
 }
 
 fn parse_license_key_spec(
@@ -264,7 +286,12 @@ fn parse_license_key_spec(
         return (None, None, None, None);
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return (None, None, None, Some(trimmed.to_string()));
+        let clean = trimmed
+            .split_once('|')
+            .map(|(u, _)| u)
+            .unwrap_or(trimmed)
+            .trim();
+        return (None, None, None, Some(clean.to_string()));
     }
     if trimmed.starts_with('{') || trimmed.contains(',') || trimmed.contains(';') {
         let map = parse_clearkey_map(trimmed);
@@ -319,6 +346,13 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
             continue;
         }
         if line.starts_with("#EXTINF:") {
+            if !cur_name.is_empty() {
+                cur_headers.clear();
+                cur_kid = None;
+                cur_key = None;
+                cur_ck_raw = None;
+                cur_lic_url = None;
+            }
             cur_id = extract_attr(line, "tvg-id").unwrap_or_default();
             cur_logo = extract_attr(line, "tvg-logo").filter(|s| !s.is_empty());
             cur_cat = extract_attr(line, "group-title")
@@ -369,15 +403,11 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                     if lic_url.is_some() {
                         cur_lic_url = lic_url;
                     }
-                } else if kl == "inputstream.adaptive.stream_headers" {
-                    for pair in val.split('&') {
-                        if let Some((hk, hv)) = pair.split_once('=') {
-                            let hkey = hk.trim();
-                            let hval = hv.trim();
-                            if !hkey.is_empty() && !hval.is_empty() {
-                                cur_headers.insert(hkey.to_string(), hval.to_string());
-                            }
-                        }
+                } else if kl == "inputstream.adaptive.stream_headers"
+                    || kl == "inputstream.adaptive.manifest_headers"
+                {
+                    for (hkey, hval) in parse_kv_headers(val) {
+                        cur_headers.insert(hkey, hval);
                     }
                 }
             }
@@ -504,9 +534,15 @@ fn is_dead_event(ch: &LiveChannel) -> bool {
 }
 
 async fn fetch_text_ok(client: &reqwest::Client, url: &str) -> Option<String> {
-    let resp = match client.get(url).send().await {
+    let resp = match client
+        .get(url)
+        .header("Cache-Control", "no-cache, no-store, must-revalidate")
+        .header("Pragma", "no-cache")
+        .send()
+        .await
+    {
         Ok(r) => r,
-        Err(err) if url.starts_with("https://") && err.is_connect() => {
+        Err(err) if url.starts_with("https://") && !err.is_timeout() => {
             let insecure = crate::livetv::doh::client_builder()
                 .danger_accept_invalid_certs(true)
                 .timeout(Duration::from_secs(15))
@@ -514,7 +550,13 @@ async fn fetch_text_ok(client: &reqwest::Client, url: &str) -> Option<String> {
                 .user_agent("Mozilla/5.0 (X11; Linux x86_64) MovieBoxDesktop/2.0")
                 .build()
                 .ok()?;
-            insecure.get(url).send().await.ok()?
+            insecure
+                .get(url)
+                .header("Cache-Control", "no-cache, no-store, must-revalidate")
+                .header("Pragma", "no-cache")
+                .send()
+                .await
+                .ok()?
         }
         Err(_) => return None,
     };
@@ -524,24 +566,26 @@ async fn fetch_text_ok(client: &reqwest::Client, url: &str) -> Option<String> {
     resp.text().await.ok()
 }
 
-/// Fetches JioTV channels: primary multi-worker M3U playlists, falling back to Manish Worker JSON.
-async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
-    const JIO_URLS: &[&str] = &[
-        "https://master.ranasufyan5205007.workers.dev/jiotvplus.m3u?token=jiotvplus",
-        "https://master.ranasufyan5205007.workers.dev/jiotv.m3u?token=jiotv",
-    ];
-    for &u in JIO_URLS {
-        if let Some(txt) = fetch_text_ok(client, u).await {
-            if txt.contains("#EXTM3U") || txt.contains("#EXTINF") {
-                let parsed = parse_m3u(&txt, "JioTV", "jiotv");
-                if !parsed.is_empty() {
-                    return parsed;
+fn norm_channel_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Fetches Manish Worker JSON channels (cached for 10 min) with full `keyId`/`key` parsing.
+pub async fn fetch_manish_channels(client: &reqwest::Client, force: bool) -> Vec<LiveChannel> {
+    let cache = MANISH_CHANNEL_CACHE.get_or_init(|| Mutex::new(None));
+    if !force {
+        if let Ok(guard) = cache.lock() {
+            if let Some((list, ts)) = guard.as_ref() {
+                if ts.elapsed() < MANISH_CACHE_TTL && !list.is_empty() {
+                    return list.clone();
                 }
             }
         }
     }
 
-    // Secondary fallback: Manish Worker JSON
     let ms = unix_millis();
     let manish_url = format!("https://jiotv-api.manishjaiswal.workers.dev/?t={ms}");
     let Some(raw) = fetch_text_ok(client, &manish_url).await else {
@@ -576,6 +620,7 @@ async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
             .to_string();
         let cat = it
             .get("category")
+            .or_else(|| it.get("cat"))
             .or_else(|| it.get("group"))
             .and_then(|v| v.as_str())
             .map(str::trim)
@@ -607,12 +652,26 @@ async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
             headers.insert("Cookie".to_string(), cookie.to_string());
         }
 
-        let (kid, key, ck_raw, lic_url) = it
-            .get("drm")
-            .or_else(|| it.get("clearkey"))
-            .and_then(|v| v.as_str())
-            .map(parse_license_key_spec)
-            .unwrap_or((None, None, None, None));
+        let (kid, key, ck_raw, lic_url) = if let (Some(kid_s), Some(key_s)) = (
+            it.get("keyId")
+                .or_else(|| it.get("kid"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            it.get("key")
+                .or_else(|| it.get("k"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            parse_license_key_spec(&format!("{kid_s}:{key_s}"))
+        } else {
+            it.get("drm")
+                .or_else(|| it.get("clearkey"))
+                .and_then(|v| v.as_str())
+                .map(parse_license_key_spec)
+                .unwrap_or((None, None, None, None))
+        };
 
         let kids = is_kids_channel(&name, &cat);
         out.push(LiveChannel {
@@ -630,6 +689,58 @@ async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
             is_jiotv: true,
             source_tag: "jiotv_manish".to_string(),
         });
+    }
+
+    if !out.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((out.clone(), Instant::now()));
+        }
+    }
+    out
+}
+
+/// Fetches JioTV channels: primary multi-worker M3U playlists, falling back to Manish Worker JSON.
+async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
+    for &u in JIO_PLAYLIST_URLS {
+        if let Some(txt) = fetch_text_ok(client, u).await {
+            if txt.contains("#EXTM3U") || txt.contains("#EXTINF") {
+                let parsed = parse_m3u(&txt, "JioTV", "jiotv");
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    fetch_manish_channels(client, false).await
+}
+
+/// Returns alternate JioTV stream candidates from all JioTV playlists and Manish Worker
+/// matching `channel` by ID or normalized name.
+pub async fn fetch_jiotv_failover_candidates(
+    client: &reqwest::Client,
+    channel: &LiveChannel,
+) -> Vec<LiveChannel> {
+    let target_norm = norm_channel_name(&channel.name);
+    let matches_ch = |cand: &LiveChannel| -> bool {
+        (!channel.id.is_empty() && cand.id == channel.id)
+            || (!target_norm.is_empty() && norm_channel_name(&cand.name) == target_norm)
+    };
+
+    let mut out = Vec::new();
+    for &u in JIO_PLAYLIST_URLS {
+        if let Some(txt) = fetch_text_ok(client, u).await {
+            if txt.contains("#EXTM3U") || txt.contains("#EXTINF") {
+                let parsed = parse_m3u(&txt, "JioTV", "jiotv");
+                if let Some(m) = parsed.into_iter().find(|c| matches_ch(c)) {
+                    out.push(m);
+                }
+            }
+        }
+    }
+
+    let manish = fetch_manish_channels(client, false).await;
+    if let Some(m) = manish.into_iter().find(|c| matches_ch(c)) {
+        out.push(m);
     }
     out
 }
@@ -773,7 +884,23 @@ pub async fn fetch_channels_for_country(country_code: &str) -> Result<Vec<LiveCh
             "https://raw.githubusercontent.com/dhasap/dhanytv/main/dhanytv.m3u".to_string(),
             "https://tv-api.isplay.my.id/api/v1/playlist.m3u".to_string(),
         ];
-        fetch_first_playlist(&client, &af_urls, "Global", "anyfilm", false, false).await
+        let localnow_urls = vec!["https://www.apsattv.com/localnow.m3u".to_string()];
+        let vizio_urls = vec!["https://www.apsattv.com/vizio.m3u".to_string()];
+        let firetv_urls = vec!["https://www.apsattv.com/firetv.m3u".to_string()];
+        let tdt_urls = vec!["https://www.tdtchannels.com/lists/tv.m3u".to_string()];
+
+        let (primary, localnow, vizio, firetv, tdt) = tokio::join!(
+            fetch_first_playlist(&client, &af_urls, "Global", "anyfilm", false, false),
+            fetch_first_playlist(&client, &localnow_urls, "Local Now", "anyfilm_localnow", true, false),
+            fetch_first_playlist(&client, &vizio_urls, "Vizio TV", "anyfilm_vizio", true, false),
+            fetch_first_playlist(&client, &firetv_urls, "Fire TV", "anyfilm_firetv", true, false),
+            fetch_first_playlist(&client, &tdt_urls, "TDT Global", "anyfilm_tdt", true, false),
+        );
+        let mut all = Vec::new();
+        for batch in [primary, localnow, vizio, firetv, tdt] {
+            all.extend(batch);
+        }
+        all
     } else {
         let code_l = country_code.trim().to_ascii_lowercase();
         let urls = vec![format!(

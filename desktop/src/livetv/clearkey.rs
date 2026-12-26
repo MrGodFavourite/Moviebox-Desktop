@@ -251,6 +251,10 @@ impl Fmp4CencDecryptor {
         !self.keys.is_empty()
     }
 
+    pub fn has_key_for(&self, kid: &[u8; 16]) -> bool {
+        self.keys.contains_key(kid)
+    }
+
     pub fn add_keys(&mut self, keys: HashMap<[u8; 16], [u8; 16]>) {
         self.keys.extend(keys);
     }

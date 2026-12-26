@@ -895,12 +895,7 @@ async fn handle_command(
         }
 
         EngineCommand::PlayLiveChannel { mut channel, prefs } => {
-            if channel.is_jiotv
-                || channel.stream_url.to_ascii_lowercase().contains("jio.com")
-                || channel.stream_url.to_ascii_lowercase().contains("bpk-tv")
-            {
-                crate::livetv::parsers::ensure_jiotv_headers(&mut channel).await;
-            }
+            crate::livetv::proxy::prepare_channel_for_playback(&mut channel).await;
             let proxy_url = if channel.needs_proxy() {
                 let mut guard = proxy_slot.lock().await;
                 if guard.is_none() {
