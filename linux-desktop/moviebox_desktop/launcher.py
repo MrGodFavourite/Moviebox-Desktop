@@ -18,7 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, winsupport
 from .backup import BackupManager
 from .prefs import Prefs
 
@@ -34,6 +34,8 @@ THEME_BG_HEX: dict[str, str] = {
 
 
 def xdg_paths() -> tuple[Path, Path, Path, Path]:
+    if winsupport.IS_WINDOWS:
+        return winsupport.app_dirs()
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
     xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
@@ -48,6 +50,8 @@ def xdg_paths() -> tuple[Path, Path, Path, Path]:
 
 def find_moviebox_binary() -> str | None:
     """Locate the compiled Rust moviebox-tui binary."""
+    if winsupport.IS_WINDOWS:
+        return winsupport.engine_binary()
     env_bin = os.environ.get("MOVIEBOX_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
@@ -164,6 +168,11 @@ def build_engine_env(
     elif pid == "vlc":
         env["MOVIEBOX_PLAYER"] = "vlc"
         env.pop("MOVIEBOX_ANDROID_PLAYER_PATH", None)
+    elif winsupport.IS_WINDOWS and not getattr(sys, "frozen", False):
+        env["MOVIEBOX_PLAYER"] = "mpv"  # custom/ask handoff needs the packaged .exe
+    elif winsupport.IS_WINDOWS:
+        env["MOVIEBOX_PLAYER"] = "android"  # engine's "external opener" hook
+        env["MOVIEBOX_ANDROID_PLAYER_PATH"] = sys.executable
     else:
         open_script = _write_standalone_open_script(runtime_dir, find_self_executable())
         env["MOVIEBOX_PLAYER"] = "android"
@@ -286,6 +295,76 @@ def _launch_in_alt_terminal(
     else:  # wezterm
         cmd = ["wezterm", "start", "--class", "moviebox-desktop", "--", str(runner)]
     os.execvpe(term, cmd, env)
+    return 0
+
+
+def _launch_windows(
+    bin_path: str | None,
+    prefs: Prefs,
+    config_dir: Path,
+    data_dir: Path,
+    cache_dir: Path,
+    runtime_dir: Path,
+) -> int:
+    if not bin_path:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, "moviebox-tui.exe was not found. Please reinstall.", "MovieBox Desktop", 0x10)
+        return 1
+    env = build_engine_env(prefs, config_dir, data_dir, cache_dir, runtime_dir)
+    rc = winsupport.run_engine(
+        bin_path,
+        env,
+        runtime_dir,
+        background=THEME_BG_HEX.get(str(prefs.get("ui_theme") or "Mocha"), "#1e1e2e"),
+        font_size=int(prefs.get("font_size", 12)),
+        maximized=bool(prefs.get("start_maximized", True)),
+        use_wezterm=str(prefs.get("terminal_backend") or "auto").lower() in ("auto", "wezterm"),
+    )
+    BackupManager(config_dir, data_dir, prefs).backup_sync()
+    return rc
+
+
+def _launch_tv(
+    bin_path: str,
+    prefs: Prefs,
+    config_dir: Path,
+    data_dir: Path,
+    cache_dir: Path,
+    runtime_dir: Path,
+) -> int:
+    """MovieBox TV style window with the engine hidden behind it."""
+    import subprocess
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    from .enginehost import Engine
+    from .livetv import LiveTvWindow
+    from .player import PlayerBridge
+    from .tvui import TvWindow
+
+    env = build_engine_env(prefs, config_dir, data_dir, cache_dir, runtime_dir)
+    engine = Engine(bin_path, env, runtime_dir / "native")
+
+    def make_livetv(parent):
+        # Never shown: it loads channels and handles playback for the TV screen.
+        return LiveTvWindow(parent, cache_dir, data_dir, PlayerBridge(prefs, runtime_dir), lambda _m: None, prefs)
+
+    def open_dialog(mode: str) -> None:
+        cmd = winsupport.self_command() if winsupport.IS_WINDOWS else [find_self_executable()]
+        subprocess.Popen(cmd + [f"--{mode}"])
+
+    window = TvWindow(engine, cache_dir, make_livetv, open_dialog)
+    window.connect("destroy", Gtk.main_quit)
+    if prefs.get("start_maximized", True):
+        window.maximize()
+    window.show_all()
+    Gtk.main()
+    engine.close()
+    BackupManager(config_dir, data_dir, prefs).backup_sync()
     return 0
 
 
@@ -420,7 +499,8 @@ def _run_standalone_dialog(mode: str) -> int:
 
     def _open_livetv_detached() -> None:
         subprocess.Popen(
-            [find_self_executable(), "--livetv"],
+            (winsupport.self_command() if winsupport.IS_WINDOWS else [find_self_executable()])
+            + ["--livetv"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -545,6 +625,11 @@ def _run_open_player(url: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if winsupport.IS_WINDOWS:
+        winsupport.extend_path()
+        # The engine calls its external opener as: <exe> --chooser ... <url>
+        if "--chooser" in args:
+            return _run_open_player(args[-1])
 
     if "--version" in args or "-v" in args:
         print(f"MovieBox Desktop {__version__}")
@@ -599,6 +684,13 @@ def main(argv: list[str] | None = None) -> int:
         BackupManager(config_dir, data_dir, prefs).restore_sync(force=False)
 
     bin_path = find_moviebox_binary()
+
+    # TV-style interface by default; --terminal keeps the old terminal screens.
+    if bin_path and "--terminal" not in args and "--gtk" not in args:
+        return _launch_tv(bin_path, prefs, config_dir, data_dir, cache_dir, runtime_dir)
+
+    if winsupport.IS_WINDOWS:
+        return _launch_windows(bin_path, prefs, config_dir, data_dir, cache_dir, runtime_dir)
 
     # Default ultra-lightweight path: launch directly in Kitty (or Ghostty / WezTerm)
     if not force_gtk and bin_path:

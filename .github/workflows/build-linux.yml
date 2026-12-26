@@ -153,6 +153,41 @@ jobs:
         run: |
           .\build-windows.ps1
 
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-gobject
+            mingw-w64-ucrt-x86_64-python-cairo
+            mingw-w64-ucrt-x86_64-python-cryptography
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-pyinstaller
+
+      - name: Build Windows desktop UI (GTK3)
+        shell: msys2 {0}
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          sed -i "s/^__version__ = .*/__version__ = \"${VERSION}\"/" linux-desktop/moviebox_desktop/__init__.py
+          sed -i "s/^__build_number__ = .*/__build_number__ = ${BUILD_NUM:-0}/" linux-desktop/moviebox_desktop/__init__.py
+          pyinstaller --noconfirm --windowed --name moviebox-desktop \
+            --icon "$PWD/windows-desktop/assets/icon.ico" --paths linux-desktop \
+            --collect-submodules moviebox_desktop \
+            --distpath build/dist --workpath build/work --specpath build \
+            windows-desktop/entry.py
+          cp -r build/dist/moviebox-desktop windows-desktop/gui
+
+      - name: Smoke-test the Windows UI
+        shell: pwsh
+        run: |
+          $p = Start-Process "windows-desktop\gui\moviebox-desktop.exe" -ArgumentList "--self-check" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "UI self-check hung" }
+          if ($p.ExitCode -ne 0) { throw "UI self-check failed: $($p.ExitCode)" }
+
       - name: Build portable Windows 11 .zip bundle
         shell: pwsh
         env:
@@ -165,6 +200,7 @@ jobs:
           New-Item -ItemType Directory -Path (Join-Path $stage "assets") -Force | Out-Null
 
           Copy-Item "windows-desktop\bin\moviebox-tui.exe" (Join-Path $stage "bin\moviebox-tui.exe") -Force
+          Copy-Item "windows-desktop\gui" (Join-Path $stage "gui") -Recurse -Force
           Copy-Item "windows-desktop\moviebox-desktop.ps1" $stage -Force
           Copy-Item "windows-desktop\moviebox-desktop.cmd" $stage -Force
           Copy-Item "windows-desktop\install-windows.ps1" $stage -Force

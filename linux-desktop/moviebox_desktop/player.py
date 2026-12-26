@@ -21,6 +21,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, Gtk
 
+from . import winsupport
 from .prefs import Prefs
 
 
@@ -242,7 +243,10 @@ class PlayerBridge:
     ) -> list[str]:
         if player_id == "custom":
             raw = (self.prefs.get("custom_player_cmd") or "mpv").strip()
-            parts = shlex.split(raw) if raw else ["mpv"]
+            if winsupport.IS_WINDOWS:  # keep backslashes in Windows paths
+                parts = [p.strip('"') for p in shlex.split(raw, posix=False)] or ["mpv"]
+            else:
+                parts = shlex.split(raw) if raw else ["mpv"]
             if "{url}" in parts:
                 return [url if p == "{url}" else p for p in parts]
             return parts + [url]
@@ -368,6 +372,9 @@ class PlayerBridge:
                 f"mb-mpv-{os.getpid()}-{int(time.time() * 1000)}.sock",
             )
 
+        if ipc_socket and winsupport.IS_WINDOWS:
+            ipc_socket = rf"\\.\pipe\mb-mpv-{os.getpid()}-{int(time.time() * 1000)}"
+
         cmd = self._build_command(
             player_id=player_id,
             url=url,
@@ -427,6 +434,8 @@ class PlayerBridge:
 
     @staticmethod
     def _mpv_get_props(sock_path: str) -> tuple[float | None, float | None]:
+        if winsupport.IS_WINDOWS:
+            return winsupport.mpv_get_props(sock_path)
         pos: float | None = None
         dur: float | None = None
         try:
@@ -469,7 +478,7 @@ class PlayerBridge:
         last_pos = -1.0
         last_dur = -1.0
         while proc.poll() is None and not self._shutdown:
-            if os.path.exists(ipc_socket):
+            if winsupport.IS_WINDOWS or os.path.exists(ipc_socket):
                 pos, dur = self._mpv_get_props(ipc_socket)
                 if pos is not None and pos >= 0:
                     last_pos = pos
@@ -632,7 +641,7 @@ class PlayerBridge:
         for p in installed:
             add_row(p.id, p.label)
         if not installed:
-            add_row("mpv", "mpv (not installed — sudo apt install mpv)")
+            add_row("mpv", "mpv (not installed — winget install shinchiro.mpv)" if winsupport.IS_WINDOWS else "mpv (not installed — sudo apt install mpv)")
         add_row("custom", f"Custom command ({self.prefs.get('custom_player_cmd') or 'set command...'})")
         if url is None:
             add_row("ask", "Ask every time")

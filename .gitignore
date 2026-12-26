@@ -6,3 +6,6 @@ __pycache__/
 *.deb
 *.tar.gz
 windows-desktop/bin/
+
+windows-desktop/gui/
+build/

@@ -21,6 +21,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
 from . import __build_number__, __default_update_repo__, __version__
+from . import winsupport
 from .prefs import Prefs
 
 
@@ -136,7 +137,8 @@ class UpdateManager:
             name = str(item.get("name") or "")
             dl = str(item.get("browser_download_url") or "")
             size = int(item.get("size") or 0)
-            if dl and (name.endswith(".deb") or name.endswith(".tar.gz")):
+            wanted = ("windows-x64-setup.exe",) if winsupport.IS_WINDOWS else (".deb", ".tar.gz")
+            if dl and name.endswith(wanted):
                 assets.append(ReleaseAsset(name, dl, size))
 
         chosen = self._select_best_asset(assets)
@@ -277,6 +279,10 @@ class UpdateManager:
                     name="mb-upd-install",
                 ).start()
                 return False
+        if winsupport.IS_WINDOWS:
+            winsupport.open_path(str(pkg_path))
+            self.show_toast("Installer opened. Close MovieBox to finish updating.")
+            return False
         # Fallback: copy to ~/Downloads and open folder
         dl = Path.home() / "Downloads"
         dl.mkdir(parents=True, exist_ok=True)

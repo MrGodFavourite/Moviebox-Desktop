@@ -44,6 +44,7 @@ Name: "installmpv"; Description: "Install &mpv video player via winget (if not a
 
 [Files]
 Source: "bin\moviebox-tui.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "gui\*"; DestDir: "{app}\gui"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "moviebox-desktop.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "moviebox-desktop.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall-windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -52,8 +53,10 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\moviebox-desktop.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\assets\icon.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\moviebox-desktop.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\assets\icon.ico"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\gui\moviebox-desktop.exe"; IconFilename: "{app}\assets\icon.ico"
+Name: "{autoprograms}\MovieBox Live TV"; Filename: "{app}\gui\moviebox-desktop.exe"; Parameters: "--livetv"; IconFilename: "{app}\assets\icon.ico"
+Name: "{autoprograms}\MovieBox Settings"; Filename: "{app}\gui\moviebox-desktop.exe"; Parameters: "--menu"; IconFilename: "{app}\assets\icon.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\gui\moviebox-desktop.exe"; IconFilename: "{app}\assets\icon.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
@@ -61,7 +64,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 [Run]
 Filename: "winget.exe"; Parameters: "install --id wez.wezterm -e --accept-source-agreements --accept-package-agreements"; StatusMsg: "Installing WezTerm for crisp terminal posters..."; Tasks: installwezterm; Check: ShouldInstallWezTerm; Flags: waituntilterminated
 Filename: "winget.exe"; Parameters: "install --id shinchiro.mpv -e --accept-source-agreements --accept-package-agreements"; StatusMsg: "Installing mpv video player..."; Tasks: installmpv; Check: ShouldInstallMpv; Flags: waituntilterminated
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\moviebox-desktop.ps1"""; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\gui\moviebox-desktop.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function NeedsAddPath(Param: string): boolean;

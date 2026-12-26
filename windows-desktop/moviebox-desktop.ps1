@@ -94,6 +94,13 @@ function Find-WezTerm {
     return $null
 }
 
+# Prefer the full desktop UI when it is installed.
+$gui = Join-Path $PSScriptRoot "gui\moviebox-desktop.exe"
+if ((Test-Path -LiteralPath $gui) -and $Player -eq "auto" -and $Protocol -eq "auto" -and -not $NoTerminal) {
+    Start-Process -FilePath $gui
+    exit 0
+}
+
 $binPath = Find-MovieBoxBinary
 if (-not $binPath) {
     Write-Host "ERROR: moviebox-tui.exe was not found." -ForegroundColor Red

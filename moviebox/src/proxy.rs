@@ -515,7 +515,7 @@ pub(crate) fn should_try_h5_referer_fallback(target_url: &str, auth_headers: &[(
     })
 }
 
-fn should_forward_header(forward_all: bool, name: &str) -> bool {
+pub(crate) fn should_forward_header(forward_all: bool, name: &str) -> bool {
     forward_all
         || name.eq_ignore_ascii_case("user-agent")
         || name.eq_ignore_ascii_case("referer")

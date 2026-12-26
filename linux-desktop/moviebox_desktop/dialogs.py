@@ -27,6 +27,7 @@ from .doh import (
     get_doh_config,
     get_doh_provider,
 )
+from . import winsupport
 from .prefs import Prefs
 
 
@@ -72,6 +73,8 @@ def _probe_writable(directory: Path) -> bool:
 
 
 def _detect_removable_drives() -> list[tuple[str, Path]]:
+    if winsupport.IS_WINDOWS:
+        return winsupport.removable_drives()
     user = getpass.getuser()
     roots: list[tuple[str, Path]] = []
     seen: set[str] = set()
@@ -186,6 +189,9 @@ class DialogManager:
             while True:
                 resp = dlg.run()
                 if resp == Gtk.ResponseType.APPLY:
+                    if winsupport.IS_WINDOWS:
+                        winsupport.open_path(url)
+                        continue
                     subprocess.Popen(
                         ["xdg-open", url],
                         stdin=subprocess.DEVNULL,
@@ -701,6 +707,7 @@ def run_self_test_async(
                 stderr=subprocess.STDOUT,
                 text=True,
                 timeout=45,
+                creationflags=winsupport.NO_WINDOW if winsupport.IS_WINDOWS else 0,
             )
             text = (proc.stdout or "").strip()
             if not text:

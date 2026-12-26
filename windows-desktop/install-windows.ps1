@@ -85,6 +85,14 @@ try {
         }
     }
 
+    # Copy the desktop UI (Live TV, menus, player picker)
+    $guiSrc = Join-Path $sourceRoot "gui"
+    if (Test-Path -LiteralPath $guiSrc) {
+        $guiDst = Join-Path $InstallDir "gui"
+        if (Test-Path -LiteralPath $guiDst) { Remove-Item -LiteralPath $guiDst -Recurse -Force }
+        Copy-Item -LiteralPath $guiSrc -Destination $guiDst -Recurse -Force
+    }
+
     # Copy icon if present
     $iconSrc = Join-Path $sourceRoot "assets\icon.ico"
     $iconDst = Join-Path $assetsDir "icon.ico"
@@ -114,6 +122,7 @@ try {
 
     # Create Start Menu & Desktop shortcuts
     $wsh = New-Object -ComObject WScript.Shell
+    $guiExe = Join-Path $InstallDir "gui\moviebox-desktop.exe"
     $launcherPs1 = Join-Path $InstallDir "moviebox-desktop.ps1"
     $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     $shortcutArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcherPs1`""
@@ -125,6 +134,7 @@ try {
     $startShortcut.WorkingDirectory = $InstallDir
     $startShortcut.Description = "MovieBox Desktop - Stream movies, TV shows, and live TV"
     if (Test-Path -LiteralPath $iconDst) { $startShortcut.IconLocation = "$iconDst,0" }
+    if (Test-Path -LiteralPath $guiExe) { $startShortcut.TargetPath = $guiExe; $startShortcut.Arguments = "" }
     $startShortcut.Save()
     Write-Host "Created Start Menu shortcut: MovieBox Desktop" -ForegroundColor Green
 
@@ -137,7 +147,8 @@ try {
             $deskShortcut.WorkingDirectory = $InstallDir
             $deskShortcut.Description = "MovieBox Desktop - Stream movies, TV shows, and live TV"
             if (Test-Path -LiteralPath $iconDst) { $deskShortcut.IconLocation = "$iconDst,0" }
-            $deskShortcut.Save()
+            if (Test-Path -LiteralPath $guiExe) { $deskShortcut.TargetPath = $guiExe; $deskShortcut.Arguments = "" }
+    $deskShortcut.Save()
             Write-Host "Created Desktop shortcut: MovieBox Desktop" -ForegroundColor Green
         }
     }
