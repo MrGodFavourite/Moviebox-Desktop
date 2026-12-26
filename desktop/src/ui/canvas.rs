@@ -137,12 +137,9 @@ impl Canvas {
             Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
         };
 
-        let shape = egui::epaint::RectShape::filled(
-            rect,
-            self.radius(radius_design),
-            Color32::WHITE,
-        )
-        .with_texture(tex.id(), uv);
+        let shape =
+            egui::epaint::RectShape::filled(rect, self.radius(radius_design), Color32::WHITE)
+                .with_texture(tex.id(), uv);
         painter.add(egui::Shape::Rect(shape));
     }
 }

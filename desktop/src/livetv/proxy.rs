@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
-use crate::livetv::clearkey::{Fmp4CencDecryptor, parse_clearkey_map};
+use crate::livetv::clearkey::{has_top_level_box, parse_clearkey_map, Fmp4CencDecryptor};
 use crate::livetv::models::LiveChannel;
 
 #[derive(Clone)]
@@ -43,8 +43,8 @@ impl LiveTvProxy {
             Arc::new(RwLock::new(HashMap::new()));
         let sessions_clone = Arc::clone(&sessions);
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+        // No total timeout: continuous live streams never "finish".
+        let client = crate::livetv::doh::client_builder()
             .connect_timeout(Duration::from_secs(8))
             .build()
             .map_err(|e| format!("Failed to build proxy HTTP client: {e}"))?;
@@ -107,7 +107,10 @@ pub fn build_proxy_url(port: u16, sid: &str, upstream: &str) -> String {
 /// Checks whether a header contains credentials/cookies that must never cross plain HTTP.
 pub fn is_sensitive_auth_header(name: &str) -> bool {
     let l = name.trim().to_ascii_lowercase();
-    matches!(l.as_str(), "cookie" | "authorization" | "proxy-authorization")
+    matches!(
+        l.as_str(),
+        "cookie" | "authorization" | "proxy-authorization"
+    )
 }
 
 /// Rewrites relative/absolute segment and sub-playlist URIs inside an HLS m3u8 manifest
@@ -156,20 +159,136 @@ fn rewrite_uri_attribute(line: &str, base: &Url, port: u16, sid: &str) -> Option
     Some(out)
 }
 
+fn xml_unescape(v: &str) -> String {
+    v.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Proxy address for a DASH base URL; relative segment paths append to it.
+fn build_dash_base(port: u16, sid: &str, url: &Url) -> Option<String> {
+    let dir = url.join("./").ok()?;
+    let tail = url.as_str().strip_prefix(dir.as_str()).unwrap_or("");
+    let encoded = URL_SAFE_NO_PAD.encode(dir.as_str().as_bytes());
+    Some(format!("http://127.0.0.1:{port}/d/{sid}/{encoded}/{tail}"))
+}
+
+/// Rewrites `<BaseURL>` values; returns the text and whether any element was seen.
+fn rewrite_base_urls(
+    part: &str,
+    base: &Url,
+    port: u16,
+    sid: &str,
+    include_relative: bool,
+) -> (String, bool) {
+    let mut out = String::with_capacity(part.len());
+    let mut rest = part;
+    let mut seen = false;
+    while let Some(start) = rest.find("<BaseURL") {
+        let Some(open_end) = rest[start..].find('>').map(|i| start + i + 1) else {
+            break;
+        };
+        let Some(close) = rest[open_end..].find("</BaseURL>").map(|i| open_end + i) else {
+            break;
+        };
+        seen = true;
+        let value = xml_unescape(rest[open_end..close].trim());
+        let needs = include_relative || value.contains("://") || value.starts_with('/');
+        let proxied = needs
+            .then(|| base.join(&value).ok())
+            .flatten()
+            .and_then(|u| build_dash_base(port, sid, &u));
+        out.push_str(&rest[..open_end]);
+        match proxied {
+            Some(p) => out.push_str(&p.replace('&', "&amp;")),
+            None => out.push_str(&rest[open_end..close]),
+        }
+        rest = &rest[close..];
+    }
+    out.push_str(rest);
+    (out, seen)
+}
+
+/// Routes a DASH manifest's relative and absolute base URLs through the proxy.
+pub fn rewrite_mpd(manifest: &str, mpd_url: &str, port: u16, sid: &str) -> String {
+    let (Ok(base), Some(split)) = (Url::parse(mpd_url), manifest.find("<Period")) else {
+        return manifest.to_string();
+    };
+    let (head, tail) = manifest.split_at(split);
+    let (mut out, has_top) = rewrite_base_urls(head, &base, port, sid, true);
+    if !has_top {
+        if let Some(top) = base
+            .join("./")
+            .ok()
+            .and_then(|u| build_dash_base(port, sid, &u))
+        {
+            out.push_str("<BaseURL>");
+            out.push_str(&top);
+            out.push_str("</BaseURL>");
+        }
+    }
+    out.push_str(&rewrite_base_urls(tail, &base, port, sid, false).0);
+    out
+}
+
+/// Reads until the end of the request headers, however many packets that takes.
+async fn read_request_head(stream: &mut TcpStream) -> Option<String> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+        if data.len() > 64 * 1024 {
+            return None;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    Some(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// `/p/{sid}/{url}` is a single resource, `/d/{sid}/{dir}/{rest}` a DASH segment.
+fn parse_target(path: &str) -> Option<(&str, String)> {
+    if let Some(rest) = path.strip_prefix("/p/") {
+        let (sid, encoded) = rest.split_once('/')?;
+        let url = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+        return Some((sid, url));
+    }
+    let rest = path.strip_prefix("/d/")?;
+    let (sid, rest) = rest.split_once('/')?;
+    let (encoded, tail) = rest.split_once('/')?;
+    let dir = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+    let url = if tail.is_empty() {
+        dir
+    } else {
+        Url::parse(&dir).ok()?.join(tail).ok()?.to_string()
+    };
+    Some((sid, url))
+}
+
+fn header_text(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     port: u16,
     sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
     client: reqwest::Client,
 ) -> Result<(), ()> {
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await.map_err(|_| ())?;
-    if n == 0 {
+    let Some(req_str) = read_request_head(&mut stream).await else {
         return Ok(());
-    }
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
+    };
+    let mut parts = req_str.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
@@ -177,21 +296,8 @@ async fn handle_connection(
         write_error(&mut stream, 405, "Method Not Allowed").await;
         return Ok(());
     }
-
-    let Some(rest) = path.strip_prefix("/p/") else {
-        write_error(&mut stream, 404, "Not Found").await;
-        return Ok(());
-    };
-    let Some((sid, b64_url)) = rest.split_once('/') else {
+    let Some((sid, target_url)) = parse_target(path) else {
         write_error(&mut stream, 400, "Bad Request").await;
-        return Ok(());
-    };
-    let Ok(url_bytes) = URL_SAFE_NO_PAD.decode(b64_url) else {
-        write_error(&mut stream, 400, "Bad Target").await;
-        return Ok(());
-    };
-    let Ok(target_url) = String::from_utf8(url_bytes) else {
-        write_error(&mut stream, 400, "Invalid UTF-8 URL").await;
         return Ok(());
     };
     if !target_url.starts_with("http://") && !target_url.starts_with("https://") {
@@ -199,10 +305,7 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let session = sessions
-        .read()
-        .ok()
-        .and_then(|map| map.get(sid).cloned());
+    let session = sessions.read().ok().and_then(|map| map.get(sid).cloned());
 
     let is_https = target_url.starts_with("https://");
     let mut req = client.get(&target_url);
@@ -215,54 +318,95 @@ async fn handle_connection(
             req = req.header(k.as_str(), v.as_str());
         }
     }
+    let range = req_str.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("range").then(|| value.trim())
+    });
+    if let Some(range) = range {
+        req = req.header("Range", range);
+    }
 
-    let Ok(resp) = req.send().await else {
+    let Ok(Ok(mut resp)) = tokio::time::timeout(Duration::from_secs(20), req.send()).await else {
         write_error(&mut stream, 502, "Upstream Error").await;
         return Ok(());
     };
-    let status = resp.status().as_u16();
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    let status = resp.status();
+    let content_type = header_text(&resp, reqwest::header::CONTENT_TYPE)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let content_range = header_text(&resp, reqwest::header::CONTENT_RANGE);
+    // After redirects, relative links belong to the final address.
+    let final_url = resp.url().to_string();
+    let url_path = resp.url().path().to_ascii_lowercase();
+    let length = resp.content_length();
 
-    let Ok(bytes) = resp.bytes().await else {
-        write_error(&mut stream, 502, "Read Error").await;
-        return Ok(());
-    };
+    let lower_type = content_type.to_ascii_lowercase();
+    let is_hls = lower_type.contains("mpegurl") || url_path.ends_with(".m3u8");
+    let is_dash = lower_type.contains("dash+xml") || url_path.ends_with(".mpd");
+    let decryptor = session
+        .as_ref()
+        .and_then(|s| s.decryptor.as_ref())
+        .filter(|_| !url_path.ends_with(".ts"));
 
-    let body = if content_type.contains("mpegurl") || target_url.contains(".m3u8") {
-        let text = String::from_utf8_lossy(&bytes);
-        rewrite_hls_manifest(&text, &target_url, port, sid).into_bytes()
-    } else if let Some(dec_lock) = session.as_ref().and_then(|s| s.decryptor.as_ref()) {
-        if bytes.windows(4).any(|w| w == b"moov") {
-            if let Ok(mut dec) = dec_lock.write() {
-                dec.process_init_segment(&bytes)
-            } else {
-                bytes.to_vec()
-            }
-        } else if bytes.windows(4).any(|w| w == b"moof") {
-            if let Ok(dec) = dec_lock.read() {
-                dec.decrypt_media_segment(&bytes)
+    let mut header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("OK")
+    );
+    if let Some(cr) = &content_range {
+        header.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+
+    if is_hls || is_dash || decryptor.is_some() {
+        let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), resp.bytes()).await
+        else {
+            write_error(&mut stream, 502, "Read Error").await;
+            return Ok(());
+        };
+        let body = if is_hls {
+            let text = String::from_utf8_lossy(&bytes);
+            rewrite_hls_manifest(&text, &final_url, port, sid).into_bytes()
+        } else if is_dash {
+            let text = String::from_utf8_lossy(&bytes);
+            rewrite_mpd(&text, &final_url, port, sid).into_bytes()
+        } else if let Some(dec_lock) = decryptor {
+            if has_top_level_box(&bytes, b"moov") {
+                match dec_lock.write() {
+                    Ok(mut dec) => dec.process_init_segment(&bytes),
+                    Err(_) => bytes.to_vec(),
+                }
+            } else if has_top_level_box(&bytes, b"moof") {
+                match dec_lock.read() {
+                    Ok(dec) => dec.decrypt_media_segment(&bytes),
+                    Err(_) => bytes.to_vec(),
+                }
             } else {
                 bytes.to_vec()
             }
         } else {
             bytes.to_vec()
+        };
+        header.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let _ = stream.write_all(header.as_bytes()).await;
+        if method != "HEAD" {
+            let _ = stream.write_all(&body).await;
         }
-    } else {
-        bytes.to_vec()
-    };
+        return Ok(());
+    }
 
-    let header = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(header.as_bytes()).await;
-    if method != "HEAD" {
-        let _ = stream.write_all(&body).await;
+    if let Some(len) = length {
+        header.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    header.push_str("\r\n");
+    if stream.write_all(header.as_bytes()).await.is_err() || method == "HEAD" {
+        return Ok(());
+    }
+    // Pass the body through as it arrives, so endless .ts streams work.
+    while let Ok(Ok(Some(chunk))) =
+        tokio::time::timeout(Duration::from_secs(30), resp.chunk()).await
+    {
+        if stream.write_all(&chunk).await.is_err() {
+            break;
+        }
     }
     Ok(())
 }
@@ -282,11 +426,28 @@ mod tests {
     #[test]
     fn rewrites_hls_segments_and_key_uri() {
         let m3u8 = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:6.0,\nseg01.ts\n";
-        let out = rewrite_hls_manifest(m3u8, "https://cdn.example.com/live/index.m3u8", 18080, "abc");
+        let out = rewrite_hls_manifest(
+            m3u8,
+            "https://cdn.example.com/live/index.m3u8",
+            18080,
+            "abc",
+        );
         let expected_key = build_proxy_url(18080, "abc", "https://cdn.example.com/live/key.bin");
         let expected_seg = build_proxy_url(18080, "abc", "https://cdn.example.com/live/seg01.ts");
         assert!(out.contains(&expected_key));
         assert!(out.contains(&expected_seg));
+    }
+
+    #[test]
+    fn routes_dash_segments_through_proxy() {
+        let mpd = "<MPD><Period></Period></MPD>";
+        let out = rewrite_mpd(mpd, "https://cdn.example.com/live/a.mpd", 18080, "abc");
+        let dir = URL_SAFE_NO_PAD.encode("https://cdn.example.com/live/");
+        assert!(out.contains(&format!("/d/abc/{dir}/</BaseURL><Period>")));
+        let path = format!("/d/abc/{dir}/video/1.m4s");
+        let (sid, url) = parse_target(&path).expect("dash target");
+        assert_eq!(sid, "abc");
+        assert_eq!(url, "https://cdn.example.com/live/video/1.m4s");
     }
 
     #[test]

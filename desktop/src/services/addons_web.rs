@@ -5,12 +5,12 @@
 //! - Rejects requests missing or failing constant-time token verification.
 //! - Consumes the token on successful POST install and expires automatically after 10 minutes.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use moviebox_tui::providers::addons::AddonClient;
 use moviebox_tui::providers::addons::models::InstalledAddon;
+use moviebox_tui::providers::addons::AddonClient;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedSender;
@@ -99,19 +99,21 @@ async fn handle_client(
     consumed: &Arc<AtomicBool>,
     on_installed: UnboundedSender<String>,
 ) -> Result<(), ()> {
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await.map_err(|_| ())?;
-    if n == 0 {
+    let Some(req) = read_request(&mut stream).await else {
         return Ok(());
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    };
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
 
     if consumed.load(Ordering::SeqCst) {
-        write_html(&mut stream, 410, "<h1>Token Already Used</h1><p>Start a new phone session in MovieBox Desktop.</p>").await;
+        write_html(
+            &mut stream,
+            410,
+            "<h1>Token Already Used</h1><p>Start a new phone session in MovieBox Desktop.</p>",
+        )
+        .await;
         return Ok(());
     }
 
@@ -184,7 +186,10 @@ async fn handle_client(
                 write_html(
                     &mut stream,
                     200,
-                    &format!("<h1>Installed</h1><p>Added <b>{name}</b>. You can close this tab.</p>"),
+                    &format!(
+                        "<h1>Installed</h1><p>Added <b>{}</b>. You can close this tab.</p>",
+                        html_escape(&name)
+                    ),
                 )
                 .await;
             }
@@ -192,7 +197,10 @@ async fn handle_client(
                 write_html(
                     &mut stream,
                     400,
-                    &format!("<h1>Install Failed</h1><p>{err}</p>"),
+                    &format!(
+                        "<h1>Install Failed</h1><p>{}</p>",
+                        html_escape(&err.to_string())
+                    ),
                 )
                 .await;
             }
@@ -202,6 +210,49 @@ async fn handle_client(
 
     write_html(&mut stream, 404, "<h1>Not Found</h1>").await;
     Ok(())
+}
+
+/// Reads headers plus the full `Content-Length` body; phones often send them separately.
+async fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..end]);
+            let body_len = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if data.len() >= end.saturating_add(4).saturating_add(body_len) {
+                return Some(String::from_utf8_lossy(&data).into_owned());
+            }
+        }
+        if data.len() > 64 * 1024 {
+            return None;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 pub async fn install_addon_url(raw_url: &str) -> Result<String, String> {
@@ -217,7 +268,13 @@ pub async fn install_addon_url(raw_url: &str) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let mut list = moviebox_tui::config::load_addons();
         let key = normalized.trim().trim_end_matches('/').to_ascii_lowercase();
-        list.retain(|a| a.manifest_url.trim().trim_end_matches('/').to_ascii_lowercase() != key);
+        list.retain(|a| {
+            a.manifest_url
+                .trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+                != key
+        });
         list.push(installed);
         moviebox_tui::config::save_addons(&list);
     })

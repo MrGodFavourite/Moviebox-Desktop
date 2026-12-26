@@ -12,9 +12,14 @@ use crate::ui::theme;
 
 const GRID_COLS: usize = 5;
 
-pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &ImageCache) -> UiIntent {
+pub fn render(
+    ui: &mut Ui,
+    canvas: &Canvas,
+    state: &mut AppState,
+    images: &mut ImageCache,
+) -> UiIntent {
     let mut intent = UiIntent::None;
-    let painter = ui.painter();
+    let painter = &ui.painter().clone();
 
     painter.rect_filled(canvas.bounds, egui::CornerRadius::ZERO, theme::BG_BLACK);
 
@@ -32,7 +37,12 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
         },
         Some((1.5, theme::LINE)),
     );
-    icons::draw_back_arrow(painter, back_rect.center(), canvas.s(38.0), theme::TEXT_WHITE);
+    icons::draw_back_arrow(
+        painter,
+        back_rect.center(),
+        canvas.s(38.0),
+        theme::TEXT_WHITE,
+    );
     if back_resp.clicked() {
         intent = UiIntent::Back;
     }
@@ -70,7 +80,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
         state.livetv.country_code.replace('_', " ")
     );
     let country_rect = canvas.rect(DESIGN_W - 356.0, 50.0, 312.0, 76.0);
-    let country_resp = ui.interact(country_rect, ui.id().with("ltv_country_btn"), Sense::click());
+    let country_resp = ui.interact(
+        country_rect,
+        ui.id().with("ltv_country_btn"),
+        Sense::click(),
+    );
     canvas.draw_panel(
         painter,
         country_rect,
@@ -111,8 +125,14 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
         theme::TEXT_MUTED,
     );
     let input_rect = Rect::from_min_max(
-        Pos2::new(search_rect.min.x + canvas.s(92.0), search_rect.min.y + canvas.s(18.0)),
-        Pos2::new(search_rect.max.x - canvas.s(24.0), search_rect.max.y - canvas.s(18.0)),
+        Pos2::new(
+            search_rect.min.x + canvas.s(92.0),
+            search_rect.min.y + canvas.s(18.0),
+        ),
+        Pos2::new(
+            search_rect.max.x - canvas.s(24.0),
+            search_rect.max.y - canvas.s(18.0),
+        ),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(input_rect), |ui| {
         let edit = egui::TextEdit::singleline(&mut state.livetv.search_query)
@@ -148,7 +168,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                         .fill(if active { theme::LIVE_RED } else { theme::CHIP })
                         .stroke(egui::Stroke::new(
                             if active { 2.5 } else { 1.5 },
-                            if active { theme::TEXT_WHITE } else { theme::LINE },
+                            if active {
+                                theme::TEXT_WHITE
+                            } else {
+                                theme::LINE
+                            },
                         ))
                         .min_size(Vec2::new(canvas.s(96.0), canvas.s(64.0)))
                         .corner_radius(canvas.radius(32.0));
@@ -213,7 +237,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
 
                             let (tile_rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
-                            let p = ui.painter();
+                            let p = &ui.painter().clone();
 
                             let border = if focused || resp.hovered() {
                                 Some((4.0, theme::LIVE_RED))
@@ -224,26 +248,45 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
 
                             // Logo box inside tile
                             let logo_box = Rect::from_min_max(
-                                Pos2::new(tile_rect.min.x + canvas.s(28.0), tile_rect.min.y + canvas.s(22.0)),
-                                Pos2::new(tile_rect.max.x - canvas.s(28.0), tile_rect.max.y - canvas.s(76.0)),
+                                Pos2::new(
+                                    tile_rect.min.x + canvas.s(28.0),
+                                    tile_rect.min.y + canvas.s(22.0),
+                                ),
+                                Pos2::new(
+                                    tile_rect.max.x - canvas.s(28.0),
+                                    tile_rect.max.y - canvas.s(76.0),
+                                ),
                             );
                             let tex = ch
                                 .logo_url
                                 .as_deref()
                                 .filter(|u| !u.is_empty())
-                                .and_then(|u| images.get_or_request(u));
+                                .and_then(|u| images.get_or_request(ui.ctx(), u));
 
                             if let Some(tex) = tex {
                                 canvas.draw_panel(p, logo_box, 12.0, Color32::WHITE, None);
-                                canvas.draw_texture_rounded(p, logo_box.shrink(canvas.s(6.0)), 8.0, &tex);
+                                canvas.draw_image_cover(
+                                    p,
+                                    &tex,
+                                    logo_box.shrink(canvas.s(6.0)),
+                                    8.0,
+                                );
                             } else {
                                 canvas.draw_panel(p, logo_box, 12.0, theme::BG_BLACK, None);
-                                icons::draw_tv(p, logo_box.center(), canvas.s(64.0), theme::TEXT_MUTED);
+                                icons::draw_tv(
+                                    p,
+                                    logo_box.center(),
+                                    canvas.s(64.0),
+                                    theme::TEXT_MUTED,
+                                );
                             }
 
                             // Favorite star button in top-right of tile
                             let star_rect = Rect::from_min_size(
-                                Pos2::new(tile_rect.max.x - canvas.s(44.0), tile_rect.min.y + canvas.s(12.0)),
+                                Pos2::new(
+                                    tile_rect.max.x - canvas.s(44.0),
+                                    tile_rect.min.y + canvas.s(12.0),
+                                ),
                                 Vec2::splat(canvas.s(32.0)),
                             );
                             let star_resp = ui.interact(
@@ -256,7 +299,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                                     p,
                                     star_rect.center(),
                                     canvas.s(13.0),
-                                    if is_fav { theme::LIVE_RED } else { theme::TEXT_MUTED },
+                                    if is_fav {
+                                        theme::LIVE_RED
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    },
                                 );
                             }
 
@@ -270,6 +317,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                                 theme::TEXT_WHITE,
                                 (tile_w / canvas.scale) - 36.0,
                             );
+
+                            if focused && state.livetv.scroll_to_focus {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                                state.livetv.scroll_to_focus = false;
+                            }
 
                             if star_resp.clicked() {
                                 intent = UiIntent::ToggleLiveFavorite(ch.clone());

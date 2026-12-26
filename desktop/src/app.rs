@@ -2,6 +2,9 @@
 //! Connects UI state, async EngineBridge, background ImageCache, keyboard/mouse input,
 //! and all screen/overlay renderers (Home, Details, Quick Menu, Live TV, Modals).
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use eframe::egui;
 use egui::{Key, Modifiers, ViewportCommand};
 use moviebox_tui::providers::models::{MediaDetails, MediaType, ProviderKind, ProviderMediaId};
@@ -10,7 +13,9 @@ use crate::engine::{EngineBridge, EngineCommand, EngineEvent};
 use crate::media::images::ImageCache;
 use crate::prefs::DesktopPrefs;
 use crate::state::details::DetailsState;
-use crate::state::home::{HomeCard, HomeRow, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SETTINGS};
+use crate::state::home::{
+    HomeCard, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SEARCH, TOP_SETTINGS,
+};
 use crate::state::menu::MenuItem;
 use crate::state::settings::{ActiveModal, AddonServerInfo};
 use crate::state::{AppState, Screen, UiIntent};
@@ -28,44 +33,140 @@ pub struct MovieBoxApp {
     engine: EngineBridge,
     images: ImageCache,
     livetv_initialized: bool,
+    /// Latest request ids; replies carrying an older id are ignored.
+    next_req: u64,
+    home_req: u64,
+    details_req: u64,
+    live_req: u64,
+    last_sync: Instant,
 }
 
+const SYNC_EVERY: Duration = Duration::from_secs(15);
+
 impl MovieBoxApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, opts: LaunchOptions) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: LaunchOptions) -> std::io::Result<Self> {
         theme::install_theme(&cc.egui_ctx);
 
         let config = moviebox_tui::config::load();
-        let prefs = DesktopPrefs::load();
+        let prefs = DesktopPrefs::load_default();
         let mut state = AppState::new(config, prefs);
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?,
+        );
+        let images = ImageCache::new(runtime);
         let engine = EngineBridge::start(cc.egui_ctx.clone());
-        let images = ImageCache::new(cc.egui_ctx.clone());
 
         state.home.loading = true;
-        engine.send(EngineCommand::LoadInitial {
-            provider: state.active_provider,
-        });
-        engine.send(EngineCommand::LoadStorageAndPlayers);
-        engine.send(EngineCommand::LoadAddons);
 
-        let mut livetv_initialized = false;
-        if opts.start_livetv {
-            state.screen = Screen::LiveTv;
-            state.livetv.loading = true;
-            livetv_initialized = true;
-            engine.send(EngineCommand::InitLiveTv {
-                saved_code: state.livetv.country_code.clone(),
-                manually_set: state.prefs.livetv_user_manually_set,
-            });
-        } else if opts.start_menu {
-            state.menu.open_for_search("");
-        }
-
-        Self {
+        let mut app = Self {
             state,
             engine,
             images,
-            livetv_initialized,
+            livetv_initialized: false,
+            next_req: 0,
+            home_req: 0,
+            details_req: 0,
+            live_req: 0,
+            last_sync: Instant::now(),
+        };
+
+        let req = app.new_home_req();
+        app.engine.send(EngineCommand::LoadInitial {
+            req,
+            provider: app.state.active_provider,
+        });
+        app.engine.send(EngineCommand::LoadStorageAndPlayers);
+        app.engine.send(EngineCommand::LoadAddons);
+
+        if opts.start_livetv {
+            app.state.screen = Screen::LiveTv;
+            app.init_livetv();
+        } else if opts.start_menu {
+            app.state.menu.open_for_search("");
         }
+
+        Ok(app)
+    }
+
+    fn new_req(&mut self) -> u64 {
+        self.next_req += 1;
+        self.next_req
+    }
+
+    fn new_home_req(&mut self) -> u64 {
+        self.home_req = self.new_req();
+        self.home_req
+    }
+
+    fn init_livetv(&mut self) {
+        self.livetv_initialized = true;
+        self.state.livetv.loading = true;
+        self.live_req = self.new_req();
+        self.engine.send(EngineCommand::InitLiveTv {
+            req: self.live_req,
+            saved_code: self.state.livetv.country_code.clone(),
+            manually_set: self.state.prefs.livetv_user_manually_set(),
+        });
+    }
+
+    fn load_home(&mut self) {
+        self.state.home.loading = true;
+        self.state.home.error = None;
+        let req = self.new_home_req();
+        self.engine.send(EngineCommand::LoadHome {
+            req,
+            provider: self.state.active_provider,
+        });
+    }
+
+    fn search(&mut self, query: String) {
+        self.state.menu.close();
+        self.state.modals.active = ActiveModal::None;
+        self.state.screen = Screen::Home;
+        self.state.details = None;
+        self.state.home.loading = true;
+        let req = self.new_home_req();
+        self.engine.send(EngineCommand::Search {
+            req,
+            provider: self.state.active_provider,
+            query,
+        });
+    }
+
+    fn fetch_streams(&mut self) {
+        self.details_req = self.new_req();
+        let req = self.details_req;
+        if let Some(ds) = self.state.details.as_mut() {
+            ds.clamp_indices();
+            ds.loading_streams = true;
+            ds.error = None;
+            ds.streams.clear();
+            ds.subtitles.clear();
+            ds.stream_index = 0;
+            self.engine.send(EngineCommand::FetchStreams {
+                req,
+                details: ds.details.clone(),
+                subject_id: ds.active_subject_id().to_string(),
+                season: ds.current_season_number(),
+                episode: ds.current_episode_number(),
+            });
+        }
+    }
+
+    /// Reloads everything that a backup restore may have replaced on disk.
+    fn reload_after_restore(&mut self) {
+        self.state.config = moviebox_tui::config::load();
+        self.state.prefs = DesktopPrefs::load_default();
+        self.state.apply_prefs();
+        self.state.active_provider = self.state.config.active_provider;
+        self.state.search_active_query = None;
+        self.state.home.clear_results();
+        self.livetv_initialized = false;
+        self.engine.send(EngineCommand::LoadAddons);
+        self.load_home();
     }
 
     fn process_engine_events(&mut self) {
@@ -79,87 +180,105 @@ impl MovieBoxApp {
                     self.state.home.continue_watching = continue_watching;
                     self.state.home.favorites = favorites;
                     self.state.history_items = history;
-                    self.state.home.rebuild_rows();
+                    self.state.home.settle();
                 }
-                EngineEvent::HomeLoaded { provider, cards } => {
-                    if provider == self.state.active_provider {
+                EngineEvent::HomeLoaded {
+                    req,
+                    provider,
+                    title,
+                    cards,
+                } => {
+                    if req == self.home_req && provider == self.state.active_provider {
                         self.state.search_active_query = None;
-                        self.state.home.trending = cards;
+                        self.state.home.query.clear();
+                        self.state.home.results_title = title;
+                        self.state.home.results = cards;
                         self.state.home.loading = false;
                         self.state.home.error = None;
-                        self.state.home.rebuild_rows();
+                        self.state.home.settle();
                     }
                 }
-                EngineEvent::HomeFailed { provider, error } => {
-                    if provider == self.state.active_provider {
+                EngineEvent::HomeFailed {
+                    req,
+                    provider,
+                    error,
+                } => {
+                    if req == self.home_req && provider == self.state.active_provider {
+                        self.state.home.clear_results();
                         self.state.home.loading = false;
                         self.state.home.error = Some(error);
-                        self.state.home.rebuild_rows();
+                        self.state.home.settle();
                     }
                 }
                 EngineEvent::SearchLoaded {
+                    req,
                     provider,
                     query,
                     cards,
                 } => {
-                    self.state.active_provider = provider;
-                    self.state.search_active_query = Some(query.clone());
-                    self.state.home.loading = false;
-                    self.state.home.error = None;
-                    self.state.home.rows = vec![HomeRow {
-                        title: format!("Search: \"{query}\" ({})", cards.len()),
-                        cards,
-                    }];
-                    self.state.home.focused_row = 0;
-                    self.state.home.focused_col = 0;
-                    self.state.home.row_scroll_x = vec![0.0];
-                    self.state.screen = Screen::Home;
+                    if req == self.home_req {
+                        self.state.active_provider = provider;
+                        self.state.search_active_query = Some(query.clone());
+                        self.state.home.show_search(query, cards);
+                    }
                 }
-                EngineEvent::SearchFailed { error } => {
-                    self.state.home.loading = false;
-                    self.state.show_toast(error);
+                EngineEvent::SearchFailed { req, error } => {
+                    if req == self.home_req {
+                        self.state.home.loading = false;
+                        self.state.show_toast(error);
+                    }
                 }
                 EngineEvent::SuggestionsLoaded(list) => {
                     self.state.menu.suggestions = list;
                 }
                 EngineEvent::DetailsLoaded {
+                    req,
                     details,
                     is_favorite,
                 } => {
-                    if let Some(ds) = self.state.details.as_mut() {
-                        ds.details = details;
-                        ds.is_favorite = is_favorite;
-                        ds.loading_details = false;
-                        ds.clamp_indices();
-                    } else {
-                        let mut ds = DetailsState::new(details, is_favorite);
-                        ds.loading_details = false;
-                        self.state.details = Some(ds);
+                    if req == self.details_req {
+                        if let Some(ds) = self.state.details.as_mut() {
+                            ds.details = details;
+                            ds.is_favorite = is_favorite;
+                            ds.loading_details = false;
+                            ds.select_wanted_episode();
+                            ds.clamp_indices();
+                        }
                     }
                 }
-                EngineEvent::DetailsFailed { error } => {
-                    if let Some(ds) = self.state.details.as_mut() {
-                        ds.loading_details = false;
-                        ds.loading_streams = false;
-                        ds.error = Some(error.clone());
-                    }
-                    self.state.show_toast(error);
-                }
-                EngineEvent::StreamsLoaded { streams, subtitles } => {
-                    if let Some(ds) = self.state.details.as_mut() {
-                        ds.streams = streams;
-                        ds.subtitles = subtitles;
-                        ds.loading_streams = false;
-                        ds.error = None;
-                        ds.clamp_indices();
+                EngineEvent::DetailsFailed { req, error } => {
+                    if req == self.details_req {
+                        if let Some(ds) = self.state.details.as_mut() {
+                            ds.loading_details = false;
+                            ds.loading_streams = false;
+                            ds.error = Some(error.clone());
+                        }
+                        self.state.show_toast(error);
                     }
                 }
-                EngineEvent::StreamsFailed { error } => {
-                    if let Some(ds) = self.state.details.as_mut() {
-                        ds.loading_streams = false;
-                        ds.error = Some(error.clone());
+                EngineEvent::StreamsLoaded {
+                    req,
+                    streams,
+                    subtitles,
+                } => {
+                    if req == self.details_req {
+                        if let Some(ds) = self.state.details.as_mut() {
+                            ds.streams = streams;
+                            ds.subtitles = subtitles;
+                            ds.loading_streams = false;
+                            ds.error = None;
+                            ds.clamp_indices();
+                        }
                     }
-                    self.state.show_toast(error);
+                }
+                EngineEvent::StreamsFailed { req, error } => {
+                    if req == self.details_req {
+                        if let Some(ds) = self.state.details.as_mut() {
+                            ds.loading_streams = false;
+                            ds.error = Some(error.clone());
+                        }
+                        self.state.show_toast(error);
+                    }
                 }
                 EngineEvent::PlaybackResult(res) => {
                     if let Some(ds) = self.state.details.as_mut() {
@@ -196,6 +315,7 @@ impl MovieBoxApp {
                         "Removed from Favorites"
                     });
                 }
+                EngineEvent::Restored => self.reload_after_restore(),
                 EngineEvent::AddonsLoaded(addons) => {
                     self.state.modals.addons = addons;
                 }
@@ -206,31 +326,37 @@ impl MovieBoxApp {
                     self.state.modals.addon_server = None;
                 }
                 EngineEvent::LiveTvInitialized {
+                    req,
                     countries,
                     favorites,
                     detected_country,
                 } => {
                     self.state.livetv.countries = countries;
                     self.state.livetv.favorite_keys = favorites;
-                    if let Some(c) = detected_country {
-                        self.state.livetv.country_code = c.code.clone();
-                        self.state.livetv.country_name = c.name.clone();
-                        self.state.livetv.country_flag = c.flag.clone();
+                    if let Some(c) = detected_country.filter(|_| req == self.live_req) {
+                        self.state.livetv.country_code = c.code;
+                        self.state.livetv.country_name = c.name;
+                        self.state.livetv.country_flag = c.flag;
                     }
                 }
                 EngineEvent::LiveChannelsLoaded {
+                    req,
                     country_code,
                     channels,
                 } => {
-                    self.state.livetv.country_code = country_code;
-                    self.state.livetv.channels = channels;
-                    self.state.livetv.loading = false;
-                    self.state.livetv.error = None;
-                    self.state.livetv.clamp_focus();
+                    if req == self.live_req {
+                        self.state.livetv.country_code = country_code;
+                        self.state.livetv.channels = channels;
+                        self.state.livetv.loading = false;
+                        self.state.livetv.error = None;
+                        self.state.livetv.clamp_focus();
+                    }
                 }
-                EngineEvent::LiveChannelsFailed { error } => {
-                    self.state.livetv.loading = false;
-                    self.state.livetv.error = Some(error);
+                EngineEvent::LiveChannelsFailed { req, error } => {
+                    if req == self.live_req {
+                        self.state.livetv.loading = false;
+                        self.state.livetv.error = Some(error);
+                    }
                 }
                 EngineEvent::StorageAndPlayersLoaded { players, storage } => {
                     self.state.modals.detected_players = players;
@@ -287,7 +413,13 @@ impl MovieBoxApp {
                     intent = UiIntent::CloseModal;
                 } else if self.state.menu.open {
                     intent = UiIntent::CloseQuickMenu;
-                } else if self.state.screen != Screen::Home {
+                } else if self.state.screen == Screen::LiveTv
+                    && self.state.livetv.show_country_modal
+                {
+                    self.state.livetv.show_country_modal = false;
+                } else if self.state.screen != Screen::Home
+                    || self.state.search_active_query.is_some()
+                {
                     intent = UiIntent::Back;
                 }
                 return;
@@ -303,7 +435,9 @@ impl MovieBoxApp {
                     intent = UiIntent::CloseModal;
                 } else if self.state.menu.open {
                     intent = UiIntent::CloseQuickMenu;
-                } else if self.state.screen != Screen::Home {
+                } else if self.state.screen != Screen::Home
+                    || self.state.search_active_query.is_some()
+                {
                     intent = UiIntent::Back;
                 }
                 return;
@@ -354,8 +488,9 @@ impl MovieBoxApp {
                     } else if i.key_pressed(Key::ArrowDown) {
                         self.state.home.move_down();
                     } else if i.key_pressed(Key::Enter) {
-                        if self.state.home.in_top_bar {
-                            intent = match self.state.home.top_bar_index {
+                        if self.state.home.focused_row.is_none() {
+                            intent = match self.state.home.top_focus {
+                                TOP_SEARCH => UiIntent::OpenQuickMenu,
                                 TOP_PROVIDER => {
                                     UiIntent::SwitchProvider(self.state.next_provider())
                                 }
@@ -364,7 +499,7 @@ impl MovieBoxApp {
                                 TOP_SETTINGS => UiIntent::OpenModal(ActiveModal::Settings),
                                 _ => UiIntent::None,
                             };
-                        } else if let Some(card) = self.state.home.focused_card().cloned() {
+                        } else if let Some(card) = self.state.home.focused_card() {
                             intent = UiIntent::OpenCard(card);
                         }
                     } else if i.key_pressed(Key::F5) {
@@ -376,8 +511,10 @@ impl MovieBoxApp {
                         let vis_len = ds.filtered_stream_indices().len();
                         if i.key_pressed(Key::ArrowDown) && vis_len > 0 {
                             ds.stream_index = (ds.stream_index + 1).min(vis_len - 1);
+                            ds.scroll_to_focus = true;
                         } else if i.key_pressed(Key::ArrowUp) && ds.stream_index > 0 {
                             ds.stream_index -= 1;
+                            ds.scroll_to_focus = true;
                         } else if i.key_pressed(Key::Enter) {
                             if let Some(rel) = ds.selected_release().cloned() {
                                 intent = UiIntent::PlayRelease(rel);
@@ -423,24 +560,22 @@ impl MovieBoxApp {
                     self.state.screen = Screen::Home;
                 } else if self.state.search_active_query.is_some() {
                     self.state.search_active_query = None;
-                    self.state.home.rebuild_rows();
+                    self.state.home.clear_results();
+                    self.load_home();
                 }
             }
             UiIntent::ReloadHome => {
-                self.state.home.loading = true;
-                self.state.home.error = None;
-                self.engine.send(EngineCommand::LoadHome {
-                    provider: self.state.active_provider,
-                });
+                self.state.search_active_query = None;
+                self.load_home();
             }
             UiIntent::SwitchProvider(next) => {
                 self.state.active_provider = next;
                 self.state.config.active_provider = next;
-                self.state.home.loading = true;
-                self.state.home.error = None;
+                self.state.search_active_query = None;
+                self.state.home.clear_results();
                 self.engine
                     .send(EngineCommand::SaveConfig(self.state.config.clone()));
-                self.engine.send(EngineCommand::LoadHome { provider: next });
+                self.load_home();
             }
             UiIntent::OpenCard(card) => {
                 self.open_details_for_card(card);
@@ -497,50 +632,23 @@ impl MovieBoxApp {
                     self.state.menu.suggestions.clear();
                 }
             }
-            UiIntent::SubmitSearch(q) => {
-                self.state.menu.close();
-                self.state.modals.active = ActiveModal::None;
-                self.state.home.loading = true;
-                self.engine.send(EngineCommand::Search {
-                    provider: self.state.active_provider,
-                    query: q,
-                });
-            }
-            UiIntent::BrowsePreset(query) => {
-                self.state.menu.close();
-                self.state.modals.active = ActiveModal::None;
-                self.state.home.loading = true;
-                self.engine.send(EngineCommand::Search {
-                    provider: self.state.active_provider,
-                    query,
-                });
-            }
+            UiIntent::SubmitSearch(q) => self.search(q),
+            UiIntent::BrowsePreset(query) => self.search(query),
             UiIntent::OpenLiveTv => {
                 self.state.menu.close();
                 self.state.modals.active = ActiveModal::None;
                 self.state.screen = Screen::LiveTv;
                 if !self.livetv_initialized {
-                    self.livetv_initialized = true;
-                    self.state.livetv.loading = true;
-                    self.engine.send(EngineCommand::InitLiveTv {
-                        saved_code: self.state.livetv.country_code.clone(),
-                        manually_set: self.state.prefs.livetv_user_manually_set,
-                    });
+                    self.init_livetv();
                 }
             }
             UiIntent::OpenFavorites => {
                 self.state.screen = Screen::Home;
-                if let Some(pos) = self
-                    .state
-                    .home
-                    .rows
-                    .iter()
-                    .position(|r| r.title == "Favorites")
-                {
-                    self.state.home.in_top_bar = false;
-                    self.state.home.focused_row = pos;
-                    self.state.home.focused_col = 0;
-                } else {
+                if self.state.search_active_query.take().is_some() {
+                    self.state.home.clear_results();
+                    self.load_home();
+                }
+                if !self.state.home.focus_favorites() {
                     self.state
                         .show_toast("No Favorites yet — open any title and click Favorite.");
                 }
@@ -550,7 +658,10 @@ impl MovieBoxApp {
                 self.state.modals.active = modal;
                 if modal == ActiveModal::Addons {
                     self.engine.send(EngineCommand::LoadAddons);
-                } else if matches!(modal, ActiveModal::PlayerPicker | ActiveModal::DownloadFolder) {
+                } else if matches!(
+                    modal,
+                    ActiveModal::PlayerPicker | ActiveModal::DownloadFolder
+                ) {
                     self.engine.send(EngineCommand::LoadStorageAndPlayers);
                 }
             }
@@ -570,53 +681,20 @@ impl MovieBoxApp {
                 if let Some(ds) = self.state.details.as_mut() {
                     ds.season_index = idx;
                     ds.episode_index = 0;
-                    ds.loading_streams = true;
-                    ds.clamp_indices();
-                    let details = ds.details.clone();
-                    let sid = ds.active_subject_id().to_string();
-                    let s = ds.current_season_number();
-                    let e = ds.current_episode_number();
-                    self.engine.send(EngineCommand::FetchStreams {
-                        details,
-                        subject_id: sid,
-                        season: s,
-                        episode: e,
-                    });
                 }
+                self.fetch_streams();
             }
             UiIntent::SelectEpisode(idx) => {
                 if let Some(ds) = self.state.details.as_mut() {
                     ds.episode_index = idx;
-                    ds.loading_streams = true;
-                    ds.clamp_indices();
-                    let details = ds.details.clone();
-                    let sid = ds.active_subject_id().to_string();
-                    let s = ds.current_season_number();
-                    let e = ds.current_episode_number();
-                    self.engine.send(EngineCommand::FetchStreams {
-                        details,
-                        subject_id: sid,
-                        season: s,
-                        episode: e,
-                    });
                 }
+                self.fetch_streams();
             }
             UiIntent::SelectLanguage(idx) => {
                 if let Some(ds) = self.state.details.as_mut() {
                     ds.language_index = idx;
-                    ds.loading_streams = true;
-                    ds.clamp_indices();
-                    let details = ds.details.clone();
-                    let sid = ds.active_subject_id().to_string();
-                    let s = ds.current_season_number();
-                    let e = ds.current_episode_number();
-                    self.engine.send(EngineCommand::FetchStreams {
-                        details,
-                        subject_id: sid,
-                        season: s,
-                        episode: e,
-                    });
                 }
+                self.fetch_streams();
             }
             UiIntent::SetStreamFilter(kind, val) => {
                 if let Some(ds) = self.state.details.as_mut() {
@@ -649,7 +727,8 @@ impl MovieBoxApp {
                     let subs = ds.subtitles.clone();
                     let s = ds.current_season_number();
                     let e = ds.current_episode_number();
-                    self.state.show_toast("Resolving stream & starting player...");
+                    self.state
+                        .show_toast("Resolving stream & starting player...");
                     self.engine.send(EngineCommand::PlayRelease {
                         details,
                         release,
@@ -671,7 +750,7 @@ impl MovieBoxApp {
                         release,
                         season: s,
                         episode: e,
-                        custom_dir: self.state.prefs.download_dir.clone(),
+                        custom_dir: self.state.prefs.download_dir().to_string(),
                     });
                 }
             }
@@ -683,14 +762,16 @@ impl MovieBoxApp {
                 self.state.livetv.focused_index = 0;
                 self.state.livetv.loading = true;
 
-                self.state.prefs.livetv_country_code = code.clone();
-                self.state.prefs.livetv_country_name = name;
-                self.state.prefs.livetv_country_flag = flag;
-                self.state.prefs.livetv_user_manually_set = true;
-                self.engine
-                    .send(EngineCommand::SavePrefs(self.state.prefs.clone()));
-                self.engine
-                    .send(EngineCommand::FetchLiveChannels { country_code: code });
+                let prefs = &mut self.state.prefs;
+                prefs.set_str("livetv_country_code", code.clone());
+                prefs.set_str("livetv_country_name", name);
+                prefs.set_str("livetv_country_flag", flag);
+                prefs.set_bool("livetv_user_manually_set", true);
+                self.live_req = self.new_req();
+                self.engine.send(EngineCommand::FetchLiveChannels {
+                    req: self.live_req,
+                    country_code: code,
+                });
             }
             UiIntent::PlayLiveChannel(channel) => {
                 self.state
@@ -713,34 +794,29 @@ impl MovieBoxApp {
             }
             UiIntent::RefreshLiveChannels => {
                 self.state.livetv.loading = true;
+                self.live_req = self.new_req();
                 self.engine.send(EngineCommand::FetchLiveChannels {
+                    req: self.live_req,
                     country_code: self.state.livetv.country_code.clone(),
                 });
             }
             UiIntent::SavePlayerChoice(player_id, custom_cmd) => {
-                self.state.prefs.player_id = player_id;
-                self.state.prefs.custom_player_cmd = custom_cmd;
-                self.engine
-                    .send(EngineCommand::SavePrefs(self.state.prefs.clone()));
+                self.state.prefs.set_str("player_id", player_id);
+                self.state.prefs.set_str("custom_player_cmd", custom_cmd);
                 self.state.modals.active = ActiveModal::None;
                 self.state.show_toast("Player preference saved.");
             }
             UiIntent::SaveDownloadDir(dir) => {
-                self.state.prefs.download_dir = dir;
-                self.engine
-                    .send(EngineCommand::SavePrefs(self.state.prefs.clone()));
+                self.state.prefs.set_str("download_dir", dir);
                 self.state.modals.active = ActiveModal::None;
                 self.state.show_toast("Download folder saved.");
             }
             UiIntent::OpenDownloadFolder => {
-                let custom = if self.state.prefs.download_dir.trim().is_empty() {
-                    None
-                } else {
-                    Some(std::path::PathBuf::from(self.state.prefs.download_dir.trim()))
-                };
+                let saved = self.state.prefs.download_dir().trim();
+                let custom = (!saved.is_empty()).then(|| std::path::PathBuf::from(saved));
                 let dir = moviebox_tui::service::resolve_download_dir(custom.as_deref());
                 let _ = std::fs::create_dir_all(&dir);
-                if let Err(e) = crate::platform::open_path(&dir) {
+                if let Err(e) = crate::platform::open_path(&dir.to_string_lossy()) {
                     self.state.show_toast(e);
                 }
             }
@@ -762,10 +838,9 @@ impl MovieBoxApp {
                 self.engine.send(EngineCommand::StopAddonWebServer);
             }
             UiIntent::SaveDohSettings(provider, custom_url) => {
-                self.state.prefs.doh_provider = provider;
-                self.state.prefs.doh_custom_url = custom_url;
-                self.engine
-                    .send(EngineCommand::SavePrefs(self.state.prefs.clone()));
+                crate::livetv::doh::set_active(&provider, &custom_url);
+                self.state.prefs.set_str("doh_provider", provider);
+                self.state.prefs.set_str("doh_custom_url", custom_url);
                 self.state.modals.active = ActiveModal::None;
                 self.state.show_toast("DNS-over-HTTPS settings saved.");
             }
@@ -793,7 +868,7 @@ impl MovieBoxApp {
                 self.state.modals.active = ActiveModal::UpdatePrompt;
                 self.state.modals.update_status = Some("Checking GitHub Releases...".into());
                 self.engine.send(EngineCommand::CheckUpdates {
-                    repo: self.state.prefs.update_repo.clone(),
+                    repo: self.state.prefs.update_repo().to_string(),
                 });
             }
             UiIntent::InstallPendingUpdate => {
@@ -806,7 +881,8 @@ impl MovieBoxApp {
             }
             UiIntent::OpenHistoryItem(item) => {
                 self.state.modals.active = ActiveModal::None;
-                let provider = ProviderKind::parse(&item.provider).unwrap_or(ProviderKind::MovieBox);
+                let provider =
+                    ProviderKind::parse(&item.provider).unwrap_or(ProviderKind::MovieBox);
                 let card = HomeCard {
                     id: item.subject_id,
                     provider,
@@ -859,10 +935,17 @@ impl MovieBoxApp {
             seasons: Vec::new(),
             dubs: Vec::new(),
         };
-        self.state.previous_screen = self.state.screen;
-        self.state.details = Some(DetailsState::new(placeholder, false));
+        if self.state.screen != Screen::Details {
+            self.state.previous_screen = self.state.screen;
+        }
+        let mut details = DetailsState::new(placeholder, false);
+        details.want_season = card.season;
+        details.want_episode = card.episode.max(1);
+        self.state.details = Some(details);
         self.state.screen = Screen::Details;
+        self.details_req = self.new_req();
         self.engine.send(EngineCommand::FetchDetails {
+            req: self.details_req,
             provider: card.provider,
             subject_id: card.id,
             season: card.season,
@@ -874,8 +957,13 @@ impl MovieBoxApp {
 impl eframe::App for MovieBoxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_engine_events();
-        self.images.poll_decoded(ctx);
+        self.images.poll(ctx);
         self.state.clear_expired_toast();
+        if self.last_sync.elapsed() >= SYNC_EVERY {
+            self.last_sync = Instant::now();
+            self.engine.send(EngineCommand::SyncProgress);
+        }
+        ctx.request_repaint_after(SYNC_EVERY);
 
         let kb_intent = self.handle_keyboard(ctx);
         if !matches!(kb_intent, UiIntent::None) {
@@ -892,12 +980,14 @@ impl eframe::App for MovieBoxApp {
 
                 // Base screen
                 let screen_intent = match self.state.screen {
-                    Screen::Home => crate::ui::home::render(ui, &canvas, &mut self.state, &self.images),
+                    Screen::Home => {
+                        crate::ui::home::render(ui, &canvas, &mut self.state, &mut self.images)
+                    }
                     Screen::Details => {
-                        crate::ui::details::render(ui, &canvas, &mut self.state, &self.images)
+                        crate::ui::details::render(ui, &canvas, &mut self.state, &mut self.images)
                     }
                     Screen::LiveTv => {
-                        crate::ui::livetv::render(ui, &canvas, &mut self.state, &self.images)
+                        crate::ui::livetv::render(ui, &canvas, &mut self.state, &mut self.images)
                     }
                 };
                 if !matches!(screen_intent, UiIntent::None) {

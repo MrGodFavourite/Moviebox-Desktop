@@ -121,33 +121,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config, prefs: DesktopPrefs) -> Self {
         let active_provider = config.active_provider;
-        let mut livetv = LiveTvState::default();
-        if !prefs.livetv_country_code.trim().is_empty() {
-            livetv.country_code = prefs.livetv_country_code.clone();
-        }
-        if !prefs.livetv_country_name.trim().is_empty() {
-            livetv.country_name = prefs.livetv_country_name.clone();
-        }
-        if !prefs.livetv_country_flag.trim().is_empty() {
-            livetv.country_flag = prefs.livetv_country_flag.clone();
-        }
-
-        let mut modals = ModalsState::default();
-        modals.selected_player = if prefs.player_id.trim().is_empty() {
-            "mpv".to_string()
-        } else {
-            prefs.player_id.clone()
-        };
-        modals.custom_player_cmd = prefs.custom_player_cmd.clone();
-        modals.custom_download_dir = prefs.download_dir.clone();
-        modals.doh_provider = if prefs.doh_provider.trim().is_empty() {
-            "system".to_string()
-        } else {
-            prefs.doh_provider.clone()
-        };
-        modals.doh_custom_url = prefs.doh_custom_url.clone();
-
-        Self {
+        let mut state = Self {
             screen: Screen::Home,
             previous_screen: Screen::Home,
             config,
@@ -156,13 +130,39 @@ impl AppState {
             home: HomeState::default(),
             details: None,
             menu: QuickMenuState::default(),
-            livetv,
-            modals,
+            livetv: LiveTvState::default(),
+            modals: ModalsState::default(),
             history_items: Vec::new(),
             toast: None,
             is_fullscreen: false,
             search_active_query: None,
-        }
+        };
+        state.apply_prefs();
+        state
+    }
+
+    /// Copies saved preferences into the Live TV and modal state.
+    pub fn apply_prefs(&mut self) {
+        let prefs = &self.prefs;
+        let non_empty = |v: &str, fallback: &str| {
+            if v.trim().is_empty() {
+                fallback.to_string()
+            } else {
+                v.to_string()
+            }
+        };
+        self.livetv.country_code =
+            non_empty(prefs.livetv_country_code(), &self.livetv.country_code);
+        self.livetv.country_name =
+            non_empty(prefs.livetv_country_name(), &self.livetv.country_name);
+        self.livetv.country_flag =
+            non_empty(prefs.livetv_country_flag(), &self.livetv.country_flag);
+        self.modals.selected_player = non_empty(prefs.player_id(), "mpv");
+        self.modals.custom_player_cmd = prefs.custom_player_cmd().to_string();
+        self.modals.custom_download_dir = prefs.download_dir().to_string();
+        self.modals.doh_provider = non_empty(prefs.doh_provider(), "system");
+        self.modals.doh_custom_url = prefs.doh_custom_url().to_string();
+        crate::livetv::doh::set_active(&self.modals.doh_provider, &self.modals.doh_custom_url);
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>) {

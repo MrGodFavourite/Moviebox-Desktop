@@ -1,15 +1,16 @@
 //! Async details, stream aggregation, mirror resolution, subtitle download, and media downloads.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use moviebox_tui::download::{DownloadOutcome, DownloadProgress};
-use moviebox_tui::providers::ReleaseProvider;
 use moviebox_tui::providers::addons::aggregator::aggregate_streams;
 use moviebox_tui::providers::models::{
-    MediaDetails, PlaybackSource, ProviderKind, Release, ResolutionIntent, SubtitleOption,
+    MediaDetails, PlaybackSource, ProviderError, ProviderKind, Release, ResolutionIntent,
+    SubtitleOption,
 };
+use moviebox_tui::providers::ReleaseProvider;
 use moviebox_tui::service::MovieBoxService;
 
 pub async fn fetch_details(
@@ -53,7 +54,7 @@ pub async fn fetch_streams(
             .dramachi_client
             .episode_streams(subject_id, season, episode)
             .await
-            .map_err(|e| e.user_message(provider))?,
+            .map_err(|e| ProviderError::from(e).user_message(provider))?,
         ProviderKind::MxPlayer => service
             .mx_client
             .episode_streams(subject_id, season, episode)

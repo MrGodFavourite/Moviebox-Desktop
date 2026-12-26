@@ -1,54 +1,82 @@
-# MovieBox Desktop
+<p align="center">
+  <img src="assets/readme/banner.svg" alt="MovieBox Desktop" width="100%">
+</p>
 
-**Movies, series and Live TV on Linux and Windows, in the style of MovieBox TV.**
+<h3 align="center">A native movie, series and Live TV app for Linux and Windows</h3>
 
-A fast Rust engine finds titles and streams. A lightweight GTK interface puts them on a clean black screen you can drive with a keyboard or mouse. Videos play in mpv or VLC.
+<p align="center">
+  <a href="../../releases/latest"><b>⬇ Download</b></a> •
+  <a href="#-features">Features</a> •
+  <a href="#-controls">Controls</a> •
+  <a href="#-build">Build</a>
+</p>
 
-## Features
+<p align="center">
+  <img alt="Build" src="https://github.com/MrGodFavourite/Moviebox-Desktop/actions/workflows/build-linux.yml/badge.svg">
+</p>
 
-- **Home:** Trending Now, Continue Watching and Favorites as poster rows.
-- **Details:** seasons, episodes, audio languages and a stream list with quality and size.
-- **Live TV:** channel grid with categories, country picker and type-to-search.
-- **Quick Menu:** search, browse, history, downloads, addons and settings.
-- **Sources:** MovieBox and the other providers built into the engine, plus Stremio-compatible addons.
+---
 
-## Install
+## 🖼 Preview
 
-**Windows 10 (1809+) / 11:** run the `windows-x64-setup.exe` from [Releases](../../releases/latest). Install a player with `winget install shinchiro.mpv`.
+<p align="center"><img src="assets/readme/home.svg" alt="Home layout illustration" width="100%"></p>
+<p align="center"><img src="assets/readme/livetv.svg" alt="Live TV layout illustration" width="100%"></p>
+<p align="center"><sub>Layout illustrations with placeholder artwork, not screenshots.</sub></p>
+
+## ✨ Features
+
+| | |
+| --- | --- |
+| 🏠 **Home** | Trending, Continue Watching and Favorites as poster rows |
+| 🎬 **Details** | Seasons, episodes, audio languages, stream filters and downloads |
+| 📺 **Live TV** | Country picker, categories, Kids, favorites and search |
+| 🧩 **Addons** | Stremio-compatible addons, with one-time phone pairing |
+| ▶️ **Players** | mpv, VLC, Celluloid, SMPlayer or your own command |
+| 🔒 **Extras** | Backup and restore, checksum-verified updates, DNS-over-HTTPS for Live TV |
+
+## 📦 Install
+
+**Windows 10 / 11:** run `moviebox-desktop-windows-x64-setup.exe` from [Releases](../../releases/latest).
 
 **Debian / Ubuntu:**
 
 ```bash
-sudo apt install ./moviebox-desktop_*.deb mpv
+sudo apt install ./moviebox-desktop-amd64.deb mpv
 ```
 
-## Controls
+## 🎮 Controls
 
 | Key | Action |
 | --- | --- |
-| Arrows / scroll wheel | Move |
-| Enter / click | Open or play |
+| Arrows | Move |
+| `Enter` / click | Open or play |
 | `M` or `/` | Quick Menu and search |
-| `Esc` | Back |
+| `Esc` | Close or go back |
+| `F5` | Reload Home |
 | `Ctrl+T` | Live TV |
 | `Ctrl+P` | Choose player |
-| `F10` | Desktop settings |
+| `F10` | Settings |
 | `F11` | Full screen |
 
-Run `moviebox-desktop --terminal` for the classic terminal interface.
+Launch options: `--livetv`, `--menu`, `--addons-web`, `--self-check`, `--version`.
 
-## Build
+## 🛠 Build
 
-GitHub Actions builds the Linux and Windows packages on every push to `main`. To build the engine yourself (Rust 1.90+):
+GitHub Actions builds Linux and Windows packages on every push to `main`. A release is published only when you run the workflow manually.
 
 ```bash
-cargo build --release --manifest-path moviebox/Cargo.toml
+bash build-linux.sh      # Linux (Rust 1.90+)
+.\build-windows.ps1      # Windows
 ```
 
-## Credits
+## 🙏 Credits
 
-- **[MovieBox-Tui](https://github.com/mesamirh/MovieBox-Tui)** by **mesamirh** — Core Rust TUI & streaming engine.
-- **[MovieBox-Tv](https://github.com/MrGodFavourite/MovieBox-Tv)** — Upstream Android TV wrapper, provider patches, and native poster protocol.
-- **[AnyFilm](https://github.com/solo12345689/AnyFilm)** by **solo12345689** — Live TV catalog inspiration (MIT License).
+- [MovieBox-Tui](https://github.com/mesamirh/MovieBox-Tui) by mesamirh: core engine
+- [MovieBox-Tv](https://github.com/MrGodFavourite/MovieBox-Tv): Android TV design reference
+- [AnyFilm](https://github.com/solo12345689/AnyFilm) by solo12345689: Live TV inspiration
 
-Released under the **MIT License** — see [`LICENSE`](LICENSE) for details.
+## ⚖️ Disclaimer
+
+This app hosts no media. You are responsible for using only sources you have the right to access.
+
+Released under the MIT License, see [`LICENSE`](LICENSE).

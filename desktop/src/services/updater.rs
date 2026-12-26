@@ -85,7 +85,8 @@ pub async fn check_latest_release(repo: Option<&str>) -> Result<Option<ReleaseIn
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            if name.eq_ignore_ascii_case("SHA256SUMS.txt") || name.eq_ignore_ascii_case("SHA256SUMS")
+            if name.eq_ignore_ascii_case("SHA256SUMS.txt")
+                || name.eq_ignore_ascii_case("SHA256SUMS")
             {
                 checksums_url = Some(dl.to_string());
                 continue;
@@ -104,7 +105,7 @@ pub async fn check_latest_release(repo: Option<&str>) -> Result<Option<ReleaseIn
         return Ok(None);
     };
 
-    if tag.trim_start_matches('v') == CURRENT_VERSION {
+    if !is_newer(&tag, CURRENT_VERSION) {
         return Ok(None);
     }
 
@@ -115,6 +116,22 @@ pub async fn check_latest_release(repo: Option<&str>) -> Result<Option<ReleaseIn
         asset,
         checksums_url,
     }))
+}
+
+fn version_parts(version: &str) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    for (slot, part) in out
+        .iter_mut()
+        .zip(version.trim().trim_start_matches('v').split('.'))
+    {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        *slot = digits.parse().unwrap_or(0);
+    }
+    out
+}
+
+fn is_newer(candidate: &str, current: &str) -> bool {
+    version_parts(candidate) > version_parts(current)
 }
 
 fn is_matching_platform_asset(name: &str) -> bool {
@@ -236,9 +253,7 @@ pub fn parse_sha256_for_file(sums_text: &str, filename: &str) -> Option<String> 
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(clean_name);
-        if base_name == filename
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        if base_name == filename && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Some(hash.to_ascii_lowercase());
         }
@@ -263,6 +278,13 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
         assert_eq!(parse_sha256_for_file(sample, "missing.deb"), None);
+    }
+
+    #[test]
+    fn only_newer_versions_are_offered() {
+        assert!(is_newer("v2.1.0", "2.0.0"));
+        assert!(!is_newer("v2.0.0", "2.0.0"));
+        assert!(!is_newer("v1.9.9", "2.0.0"));
     }
 
     #[test]

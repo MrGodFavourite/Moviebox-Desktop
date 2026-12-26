@@ -2,7 +2,7 @@
 .SYNOPSIS
     Uninstaller for MovieBox Desktop on Windows 11.
 .PARAMETER PurgeData
-    Also delete saved preferences, watch history, favorites, and cache.
+    Also delete preferences, history, favorites and cache (shared with moviebox-tui).
 #>
 [CmdletBinding()]
 param(
@@ -39,8 +39,8 @@ if (Test-Path -LiteralPath $InstallDir) {
 
 if ($PurgeData) {
     foreach ($d in @(
-        (Join-Path $env:APPDATA "moviebox-desktop"),
-        (Join-Path $env:LOCALAPPDATA "moviebox-desktop")
+        (Join-Path $env:APPDATA "moviebox-tui"),
+        (Join-Path $env:LOCALAPPDATA "moviebox-tui")
     )) {
         if (Test-Path -LiteralPath $d) {
             Remove-Item -LiteralPath $d -Recurse -Force
@@ -48,5 +48,5 @@ if ($PurgeData) {
     }
     Write-Host "Removed MovieBox Desktop and all saved user data." -ForegroundColor Yellow
 } else {
-    Write-Host "MovieBox Desktop removed. (Your watch history/config in %APPDATA%\moviebox-desktop was preserved; pass -PurgeData to delete it.)" -ForegroundColor Green
+    Write-Host "MovieBox Desktop removed. (Your watch history/config in %APPDATA%\moviebox-tui was preserved; pass -PurgeData to delete it.)" -ForegroundColor Green
 }

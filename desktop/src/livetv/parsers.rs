@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::livetv::clearkey::normalize_hex_key;
-use crate::livetv::models::{CountryItem, LiveChannel, default_countries};
+use crate::livetv::models::{default_countries, CountryItem, LiveChannel};
 
 pub const JIO_USER_AGENT: &str = "PlayTV/7.1.5 (Linux;Android 8.1.0) ExoPlayerLib/2.11.7";
 const JIO_COOKIE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -78,7 +78,10 @@ fn strip_hdnea_param(url: &str) -> String {
     };
     let prefix = url.get(..idx).unwrap_or(url);
     let rest = url.get(idx..).unwrap_or("");
-    let suffix = rest.find('&').and_then(|amp| rest.get(amp + 1..)).unwrap_or("");
+    let suffix = rest
+        .find('&')
+        .and_then(|amp| rest.get(amp + 1..))
+        .unwrap_or("");
     let cleaned_prefix = prefix.trim_end_matches(['?', '&']);
     if suffix.is_empty() {
         cleaned_prefix.to_string()
@@ -151,7 +154,7 @@ pub async fn ensure_jiotv_headers(channel: &mut LiveChannel) {
         .any(|k| k.eq_ignore_ascii_case("cookie"))
         || channel.stream_url.contains("__hdnea__=");
     if !has_cookie {
-        if let Ok(client) = reqwest::Client::builder()
+        if let Ok(client) = crate::livetv::doh::client_builder()
             .timeout(Duration::from_secs(8))
             .build()
         {
@@ -281,7 +284,11 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                 let lower_u = url.to_ascii_lowercase();
                 let is_jio =
                     is_jio_source || lower_u.contains("jio.com") || lower_u.contains("bpk-tv");
-                if is_jio && !cur_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+                if is_jio
+                    && !cur_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("user-agent"))
+                {
                     cur_headers.insert("User-Agent".to_string(), JIO_USER_AGENT.to_string());
                 }
                 let name = if cur_name.trim().is_empty() {
@@ -491,7 +498,7 @@ pub async fn fetch_countries() -> Vec<CountryItem> {
     let mut out = default_countries();
     let mut seen: HashSet<String> = out.iter().map(|c| c.code.clone()).collect();
 
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::livetv::doh::client_builder()
         .timeout(Duration::from_secs(10))
         .user_agent("MovieBoxDesktop/2.0")
         .build()
@@ -535,7 +542,7 @@ pub async fn fetch_countries() -> Vec<CountryItem> {
 
 /// Fetches Live TV channels for `country_code` over verified HTTPS sources.
 pub async fn fetch_channels_for_country(country_code: &str) -> Result<Vec<LiveChannel>, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::livetv::doh::client_builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(8))
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) MovieBoxDesktop/2.0")
@@ -553,16 +560,16 @@ pub async fn fetch_channels_for_country(country_code: &str) -> Result<Vec<LiveCh
             "https://raw.githubusercontent.com/alexandermail371/cricfytv/refs/heads/main/sunxt.m3u?t={ts}"
         )];
         let dishtv_urls = vec![
-            "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/dishtv.m3u".to_string(),
+            "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/dishtv.m3u"
+                .to_string(),
         ];
         let waves_urls = vec![
             "https://playlists-by-playztv.pages.dev/wavesno.m3u".to_string(),
             "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/waves.m3u".to_string(),
         ];
         let dangal_urls = vec!["https://playlists-by-playztv.pages.dev/dangalp.m3u".to_string()];
-        let lgtv_urls = vec![
-            "https://raw.githubusercontent.com/himanshu-temp/m3u/main/lgtv.m3u".to_string(),
-        ];
+        let lgtv_urls =
+            vec!["https://raw.githubusercontent.com/himanshu-temp/m3u/main/lgtv.m3u".to_string()];
         let iptv_in_urls = vec!["https://iptv-org.github.io/iptv/countries/in.m3u".to_string()];
 
         let (fancode, cricket, sunxt, dishtv, waves, dangal, lgtv, jiotv, iptv_in) = tokio::join!(
@@ -574,7 +581,14 @@ pub async fn fetch_channels_for_country(country_code: &str) -> Result<Vec<LiveCh
             fetch_first_playlist(&client, &dangal_urls, "Waves", "dangal", false, false),
             fetch_first_playlist(&client, &lgtv_urls, "LG TV", "lgtv", false, false),
             fetch_jiotv_channels(&client),
-            fetch_first_playlist(&client, &iptv_in_urls, "Entertainment", "iptvorg_in", false, false),
+            fetch_first_playlist(
+                &client,
+                &iptv_in_urls,
+                "Entertainment",
+                "iptvorg_in",
+                false,
+                false
+            ),
         );
 
         let mut all = Vec::new();
@@ -592,7 +606,9 @@ pub async fn fetch_channels_for_country(country_code: &str) -> Result<Vec<LiveCh
         fetch_first_playlist(&client, &af_urls, "Global", "anyfilm", false, false).await
     } else {
         let code_l = country_code.trim().to_ascii_lowercase();
-        let urls = vec![format!("https://iptv-org.github.io/iptv/countries/{code_l}.m3u")];
+        let urls = vec![format!(
+            "https://iptv-org.github.io/iptv/countries/{code_l}.m3u"
+        )];
         fetch_first_playlist(&client, &urls, "General", "iptvorg", false, false).await
     };
 
@@ -657,24 +673,38 @@ https://jiotv.live.cdn.jio.com/cn.mpd|Referer=https%3A%2F%2Fexample.com
         assert!(ch.is_kids);
         assert!(ch.is_jiotv);
         assert!(ch.needs_proxy());
-        assert_eq!(ch.headers.get("User-Agent").map(String::as_str), Some("CustomUA/1.0"));
-        assert_eq!(ch.headers.get("Referer").map(String::as_str), Some("https://example.com"));
+        assert_eq!(
+            ch.headers.get("User-Agent").map(String::as_str),
+            Some("CustomUA/1.0")
+        );
+        assert_eq!(
+            ch.headers.get("Referer").map(String::as_str),
+            Some("https://example.com")
+        );
         assert_eq!(
             ch.headers.get("Cookie").map(String::as_str),
             Some("__hdnea__=st=1~exp=2~acl=*~hmac=abc")
         );
-        assert_eq!(ch.clearkey_kid.as_deref(), Some("00112233445566778899aabbccddeeff"));
-        assert_eq!(ch.clearkey_key.as_deref(), Some("ffeeddccbbaa99887766554433221100"));
+        assert_eq!(
+            ch.clearkey_kid.as_deref(),
+            Some("00112233445566778899aabbccddeeff")
+        );
+        assert_eq!(
+            ch.clearkey_key.as_deref(),
+            Some("ffeeddccbbaa99887766554433221100")
+        );
     }
 
     #[test]
     fn extracts_and_strips_hdnea_token() {
         let tok = extract_hdnea_token("foo=1; __hdnea__=st=100~exp=200~hmac=deadbeef; path=/");
-        assert_eq!(tok.as_deref(), Some("__hdnea__=st=100~exp=200~hmac=deadbeef"));
-
-        let stripped = strip_hdnea_param(
-            "https://cdn.jio.com/live/ch1.m3u8?__hdnea__=st=1~exp=2&quality=hd",
+        assert_eq!(
+            tok.as_deref(),
+            Some("__hdnea__=st=100~exp=200~hmac=deadbeef")
         );
+
+        let stripped =
+            strip_hdnea_param("https://cdn.jio.com/live/ch1.m3u8?__hdnea__=st=1~exp=2&quality=hd");
         assert_eq!(stripped, "https://cdn.jio.com/live/ch1.m3u8?quality=hd");
     }
 }

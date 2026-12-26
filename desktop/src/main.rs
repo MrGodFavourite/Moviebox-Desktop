@@ -16,6 +16,31 @@ fn load_app_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
 }
 
+/// Headless phone-pairing server: prints the one-time URL and waits for one install.
+fn run_addons_web() {
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        eprintln!("Could not start the async runtime.");
+        return;
+    };
+    rt.block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        match services::addons_web::start_addon_web_server(tx).await {
+            Ok(handle) => {
+                println!("Open this on your phone (same Wi-Fi): {}", handle.url);
+                let wait = std::time::Duration::from_secs(600);
+                match tokio::time::timeout(wait, rx.recv()).await {
+                    Ok(Some(name)) => println!("Installed addon: {name}"),
+                    _ => println!("Pairing expired without an install."),
+                }
+                // Give the confirmation page time to reach the phone.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                handle.stop();
+            }
+            Err(err) => eprintln!("{err}"),
+        }
+    });
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -35,6 +60,11 @@ fn main() -> eframe::Result<()> {
                 println!("{line}");
             }
         }
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--addons-web") {
+        run_addons_web();
         return Ok(());
     }
 
@@ -60,6 +90,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "MovieBox Desktop",
         native_options,
-        Box::new(move |cc| Ok(Box::new(MovieBoxApp::new(cc, opts)))),
+        Box::new(move |cc| Ok(Box::new(MovieBoxApp::new(cc, opts)?))),
     )
 }

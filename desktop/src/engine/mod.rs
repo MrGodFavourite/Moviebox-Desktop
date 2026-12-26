@@ -10,20 +10,19 @@ pub mod player;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 use moviebox_tui::config::Config;
 use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
 use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
-use moviebox_tui::providers::addons::AddonClient;
 use moviebox_tui::providers::addons::models::InstalledAddon;
 use moviebox_tui::providers::models::{
     MediaDetails, ProviderKind, Release, ResolutionIntent, SubtitleOption,
 };
 use moviebox_tui::service::MovieBoxService;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::livetv::models::{CountryItem, LiveChannel};
 use crate::livetv::proxy::LiveTvProxy;
@@ -36,12 +35,16 @@ use crate::state::home::HomeCard;
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
     LoadInitial {
+        req: u64,
         provider: ProviderKind,
     },
     LoadHome {
+        req: u64,
         provider: ProviderKind,
     },
+    SyncProgress,
     Search {
+        req: u64,
         provider: ProviderKind,
         query: String,
     },
@@ -49,12 +52,14 @@ pub enum EngineCommand {
         query: String,
     },
     FetchDetails {
+        req: u64,
         provider: ProviderKind,
         subject_id: String,
         season: usize,
         episode: usize,
     },
     FetchStreams {
+        req: u64,
         details: MediaDetails,
         subject_id: String,
         season: usize,
@@ -80,7 +85,6 @@ pub enum EngineCommand {
     },
     ClearHistory,
     SaveConfig(Config),
-    SavePrefs(DesktopPrefs),
     // Addons
     LoadAddons,
     InstallAddon {
@@ -96,10 +100,12 @@ pub enum EngineCommand {
     StopAddonWebServer,
     // Live TV
     InitLiveTv {
+        req: u64,
         saved_code: String,
         manually_set: bool,
     },
     FetchLiveChannels {
+        req: u64,
         country_code: String,
     },
     PlayLiveChannel {
@@ -128,34 +134,43 @@ pub enum EngineEvent {
         history: Vec<WatchHistoryItem>,
     },
     HomeLoaded {
+        req: u64,
         provider: ProviderKind,
+        title: String,
         cards: Vec<HomeCard>,
     },
     HomeFailed {
+        req: u64,
         provider: ProviderKind,
         error: String,
     },
     SearchLoaded {
+        req: u64,
         provider: ProviderKind,
         query: String,
         cards: Vec<HomeCard>,
     },
     SearchFailed {
+        req: u64,
         error: String,
     },
     SuggestionsLoaded(Vec<String>),
     DetailsLoaded {
+        req: u64,
         details: MediaDetails,
         is_favorite: bool,
     },
     DetailsFailed {
+        req: u64,
         error: String,
     },
     StreamsLoaded {
+        req: u64,
         streams: Vec<Release>,
         subtitles: Vec<SubtitleOption>,
     },
     StreamsFailed {
+        req: u64,
         error: String,
     },
     PlaybackResult(Result<String, String>),
@@ -164,6 +179,7 @@ pub enum EngineEvent {
     FavoriteToggled {
         is_favorite: bool,
     },
+    Restored,
     AddonsLoaded(Vec<InstalledAddon>),
     AddonWebServerStarted {
         url: String,
@@ -171,15 +187,18 @@ pub enum EngineEvent {
     },
     AddonWebServerStopped,
     LiveTvInitialized {
+        req: u64,
         countries: Vec<CountryItem>,
         favorites: HashSet<String>,
         detected_country: Option<CountryItem>,
     },
     LiveChannelsLoaded {
+        req: u64,
         country_code: String,
         channels: Vec<LiveChannel>,
     },
     LiveChannelsFailed {
+        req: u64,
         error: String,
     },
     StorageAndPlayersLoaded {
@@ -245,6 +264,25 @@ fn emit(tx: &Sender<EngineEvent>, ctx: &egui::Context, evt: EngineEvent) {
     ctx.request_repaint();
 }
 
+async fn emit_library(tx: &Sender<EngineEvent>, ctx: &egui::Context) {
+    let (continue_watching, favorites) = catalog::load_local_library().await;
+    let history = tokio::task::spawn_blocking(|| {
+        let h = HistoryManager::new();
+        h.recent.into_iter().rev().take(60).collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    emit(
+        tx,
+        ctx,
+        EngineEvent::LocalLibraryLoaded {
+            continue_watching,
+            favorites,
+            history,
+        },
+    );
+}
+
 async fn run_engine_loop(
     mut cmd_rx: UnboundedReceiver<EngineCommand>,
     evt_tx: Sender<EngineEvent>,
@@ -278,7 +316,7 @@ async fn handle_command(
     server_slot: Arc<tokio::sync::Mutex<Option<AddonWebServerHandle>>>,
 ) {
     match cmd {
-        EngineCommand::LoadInitial { provider } => {
+        EngineCommand::LoadInitial { req, provider } => {
             // Reconcile any mpv playback progress from previous sessions.
             let _ = tokio::task::spawn_blocking(|| {
                 let mut h = HistoryManager::new();
@@ -286,75 +324,72 @@ async fn handle_command(
             })
             .await;
 
-            let (cw, favs) = catalog::load_local_library().await;
-            let history = tokio::task::spawn_blocking(|| {
-                let h = HistoryManager::new();
-                h.recent.into_iter().rev().take(60).collect::<Vec<_>>()
+            emit_library(&tx, &ctx).await;
+
+            let home_evt = catalog::fetch_home(&service, req, provider).await;
+            emit(&tx, &ctx, home_evt);
+        }
+
+        EngineCommand::SyncProgress => {
+            let _ = tokio::task::spawn_blocking(|| {
+                HistoryManager::new().reconcile_pending_playback_states();
             })
-            .await
-            .unwrap_or_default();
+            .await;
+            emit_library(&tx, &ctx).await;
+        }
 
-            emit(
-                &tx,
-                &ctx,
-                EngineEvent::LocalLibraryLoaded {
-                    continue_watching: cw,
-                    favorites: favs,
-                    history,
-                },
-            );
-
-            let home_evt = catalog::fetch_home(&service, provider).await;
+        EngineCommand::LoadHome { req, provider } => {
+            let home_evt = catalog::fetch_home(&service, req, provider).await;
             emit(&tx, &ctx, home_evt);
         }
 
-        EngineCommand::LoadHome { provider } => {
-            let home_evt = catalog::fetch_home(&service, provider).await;
-            emit(&tx, &ctx, home_evt);
-        }
-
-        EngineCommand::Search { provider, query } => {
-            match service.search_typed(provider, &query, 1).await {
-                Ok(items) => {
-                    let cards: Vec<HomeCard> = items
-                        .into_iter()
-                        .map(|item| HomeCard {
-                            id: item.id.value,
-                            provider: item.id.provider,
-                            title: item.title,
-                            year: item.year.unwrap_or_default(),
-                            duration: None,
-                            rating: None,
-                            media_type: item.media_type,
-                            poster_url: item.poster_url.as_deref().map(|u| {
-                                moviebox_tui::service::upgrade_poster_url(u).into_owned()
-                            }),
-                            season: 0,
-                            episode: 1,
-                            progress: None,
-                        })
-                        .collect();
-                    emit(
-                        &tx,
-                        &ctx,
-                        EngineEvent::SearchLoaded {
-                            provider,
-                            query,
-                            cards,
-                        },
-                    );
-                }
-                Err(e) => {
-                    emit(
-                        &tx,
-                        &ctx,
-                        EngineEvent::SearchFailed {
-                            error: e.user_message(provider),
-                        },
-                    );
-                }
+        EngineCommand::Search {
+            req,
+            provider,
+            query,
+        } => match service.search_typed(provider, &query, 1).await {
+            Ok(items) => {
+                let cards: Vec<HomeCard> = items
+                    .into_iter()
+                    .map(|item| HomeCard {
+                        id: item.id.value,
+                        provider: item.id.provider,
+                        title: item.title,
+                        year: item.year.unwrap_or_default(),
+                        duration: None,
+                        rating: None,
+                        media_type: item.media_type,
+                        poster_url: item
+                            .poster_url
+                            .as_deref()
+                            .map(|u| moviebox_tui::service::upgrade_poster_url(u).into_owned()),
+                        season: 0,
+                        episode: 1,
+                        progress: None,
+                    })
+                    .collect();
+                emit(
+                    &tx,
+                    &ctx,
+                    EngineEvent::SearchLoaded {
+                        req,
+                        provider,
+                        query,
+                        cards,
+                    },
+                );
             }
-        }
+            Err(e) => {
+                emit(
+                    &tx,
+                    &ctx,
+                    EngineEvent::SearchFailed {
+                        req,
+                        error: e.user_message(provider),
+                    },
+                );
+            }
+        },
 
         EngineCommand::Suggest { query } => {
             if let Ok(suggestions) = service.suggest(&query).await {
@@ -363,6 +398,7 @@ async fn handle_command(
         }
 
         EngineCommand::FetchDetails {
+            req,
             provider,
             subject_id,
             season,
@@ -372,20 +408,34 @@ async fn handle_command(
                 let d_clone = details.clone();
                 let is_fav = tokio::task::spawn_blocking(move || {
                     let favs = FavoritesManager::new();
-                    let item = FavoriteItem::from_details(d_clone.id.provider.cache_key(), &d_clone);
+                    let item =
+                        FavoriteItem::from_details(d_clone.id.provider.cache_key(), &d_clone);
                     favs.is_favorite(&item.identity())
                 })
                 .await
                 .unwrap_or(false);
 
-                let eff_season = if season > 0 {
-                    season
-                } else if details.is_series() {
-                    details.seasons.first().map(|s| s.number).unwrap_or(1)
+                let (eff_season, eff_ep) = if details.is_series() {
+                    let chosen = details
+                        .seasons
+                        .iter()
+                        .find(|s| s.number == season)
+                        .or_else(|| details.seasons.first());
+                    match chosen {
+                        Some(s) => (
+                            s.number,
+                            s.episodes
+                                .iter()
+                                .find(|e| e.number == episode)
+                                .or_else(|| s.episodes.first())
+                                .map(|e| e.number)
+                                .unwrap_or(1),
+                        ),
+                        None => (season.max(1), episode.max(1)),
+                    }
                 } else {
-                    0
+                    (season, episode.max(1))
                 };
-                let eff_ep = episode.max(1);
                 let sid = details.id.value.clone();
                 let d_for_streams = details.clone();
 
@@ -393,6 +443,7 @@ async fn handle_command(
                     &tx,
                     &ctx,
                     EngineEvent::DetailsLoaded {
+                        req,
                         details,
                         is_favorite: is_fav,
                     },
@@ -402,27 +453,46 @@ async fn handle_command(
                     .await
                 {
                     Ok((streams, subtitles)) => {
-                        emit(&tx, &ctx, EngineEvent::StreamsLoaded { streams, subtitles });
+                        emit(
+                            &tx,
+                            &ctx,
+                            EngineEvent::StreamsLoaded {
+                                req,
+                                streams,
+                                subtitles,
+                            },
+                        );
                     }
                     Err(error) => {
-                        emit(&tx, &ctx, EngineEvent::StreamsFailed { error });
+                        emit(&tx, &ctx, EngineEvent::StreamsFailed { req, error });
                     }
                 }
             }
-            Err(error) => emit(&tx, &ctx, EngineEvent::DetailsFailed { error }),
+            Err(error) => emit(&tx, &ctx, EngineEvent::DetailsFailed { req, error }),
         },
 
         EngineCommand::FetchStreams {
+            req,
             details,
             subject_id,
             season,
             episode,
-        } => match playback::fetch_streams(&service, &details, &subject_id, season, episode).await {
-            Ok((streams, subtitles)) => {
-                emit(&tx, &ctx, EngineEvent::StreamsLoaded { streams, subtitles });
+        } => {
+            match playback::fetch_streams(&service, &details, &subject_id, season, episode).await {
+                Ok((streams, subtitles)) => {
+                    emit(
+                        &tx,
+                        &ctx,
+                        EngineEvent::StreamsLoaded {
+                            req,
+                            streams,
+                            subtitles,
+                        },
+                    );
+                }
+                Err(error) => emit(&tx, &ctx, EngineEvent::StreamsFailed { req, error }),
             }
-            Err(error) => emit(&tx, &ctx, EngineEvent::StreamsFailed { error }),
-        },
+        }
 
         EngineCommand::PlayRelease {
             details,
@@ -450,10 +520,11 @@ async fn handle_command(
                     let resume_seconds = tokio::task::spawn_blocking(move || {
                         let mut hist = HistoryManager::new();
                         let resume = hist
-                            .get_item(&prov_key, &sid, season, episode)
+                            .get_item(&prov_key, &sid, season, episode, Some(&d_hist.title))
                             .filter(|item| item.is_in_progress() && item.progress_seconds > 10)
                             .map(|item| item.progress_seconds);
-                        let item = WatchHistoryItem::from_details(&prov_key, &d_hist, season, episode);
+                        let item =
+                            WatchHistoryItem::from_details(&prov_key, &d_hist, season, episode);
                         hist.record_start(&item, resume.unwrap_or(0));
                         resume
                     })
@@ -480,22 +551,7 @@ async fn handle_command(
                     emit(&tx, &ctx, EngineEvent::PlaybackResult(launch_res));
 
                     // Refresh local Continue Watching row.
-                    let (cw, favs) = catalog::load_local_library().await;
-                    let history = tokio::task::spawn_blocking(|| {
-                        let h = HistoryManager::new();
-                        h.recent.into_iter().rev().take(60).collect::<Vec<_>>()
-                    })
-                    .await
-                    .unwrap_or_default();
-                    emit(
-                        &tx,
-                        &ctx,
-                        EngineEvent::LocalLibraryLoaded {
-                            continue_watching: cw,
-                            favorites: favs,
-                            history,
-                        },
-                    );
+                    emit_library(&tx, &ctx).await;
                 }
                 Err(err) => emit(&tx, &ctx, EngineEvent::PlaybackResult(Err(err))),
             }
@@ -565,24 +621,15 @@ async fn handle_command(
             .await
             .unwrap_or(false);
 
-            emit(&tx, &ctx, EngineEvent::FavoriteToggled { is_favorite: is_fav });
-
-            let (cw, favs) = catalog::load_local_library().await;
-            let history = tokio::task::spawn_blocking(|| {
-                let h = HistoryManager::new();
-                h.recent.into_iter().rev().take(60).collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default();
             emit(
                 &tx,
                 &ctx,
-                EngineEvent::LocalLibraryLoaded {
-                    continue_watching: cw,
-                    favorites: favs,
-                    history,
+                EngineEvent::FavoriteToggled {
+                    is_favorite: is_fav,
                 },
             );
+
+            emit_library(&tx, &ctx).await;
         }
 
         EngineCommand::ClearHistory => {
@@ -591,29 +638,17 @@ async fn handle_command(
                 h.clear();
             })
             .await;
-            let (cw, favs) = catalog::load_local_library().await;
+            emit_library(&tx, &ctx).await;
             emit(
                 &tx,
                 &ctx,
-                EngineEvent::LocalLibraryLoaded {
-                    continue_watching: cw,
-                    favorites: favs,
-                    history: Vec::new(),
-                },
+                EngineEvent::Toast("Watch history cleared.".into()),
             );
-            emit(&tx, &ctx, EngineEvent::Toast("Watch history cleared.".into()));
         }
 
         EngineCommand::SaveConfig(cfg) => {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = moviebox_tui::config::save(&cfg);
-            })
-            .await;
-        }
-
-        EngineCommand::SavePrefs(prefs) => {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = prefs.save();
             })
             .await;
         }
@@ -626,31 +661,24 @@ async fn handle_command(
         }
 
         EngineCommand::InstallAddon { manifest_url } => {
-            let normalized = AddonClient::normalize_manifest_url(&manifest_url);
-            let client = AddonClient::new();
-            match client.fetch_manifest(&normalized).await {
-                Ok(manifest) => {
-                    let name = manifest.name.clone();
-                    let addons = tokio::task::spawn_blocking(move || {
-                        let mut list = moviebox_tui::config::load_addons();
-                        list.retain(|a| a.manifest_url != normalized && a.id != manifest.id);
-                        list.push(InstalledAddon {
-                            id: manifest.id.clone(),
-                            name: manifest.name.clone(),
-                            manifest_url: normalized,
-                            manifest,
-                            enabled: true,
-                        });
-                        let _ = moviebox_tui::config::save_addons(&list);
-                        list
-                    })
-                    .await
-                    .unwrap_or_default();
+            match crate::services::addons_web::install_addon_url(&manifest_url).await {
+                Ok(name) => {
+                    let addons = tokio::task::spawn_blocking(moviebox_tui::config::load_addons)
+                        .await
+                        .unwrap_or_default();
                     emit(&tx, &ctx, EngineEvent::AddonsLoaded(addons));
-                    emit(&tx, &ctx, EngineEvent::Toast(format!("Installed addon: {name}")));
+                    emit(
+                        &tx,
+                        &ctx,
+                        EngineEvent::Toast(format!("Installed addon: {name}")),
+                    );
                 }
                 Err(err) => {
-                    emit(&tx, &ctx, EngineEvent::Toast(format!("Addon install failed: {err}")));
+                    emit(
+                        &tx,
+                        &ctx,
+                        EngineEvent::Toast(format!("Addon install failed: {err}")),
+                    );
                 }
             }
         }
@@ -659,7 +687,7 @@ async fn handle_command(
             let addons = tokio::task::spawn_blocking(move || {
                 let mut list = moviebox_tui::config::load_addons();
                 for a in &mut list {
-                    if a.id == id {
+                    if a.manifest_url == id {
                         a.enabled = !a.enabled;
                     }
                 }
@@ -674,7 +702,7 @@ async fn handle_command(
         EngineCommand::RemoveAddon { id } => {
             let addons = tokio::task::spawn_blocking(move || {
                 let mut list = moviebox_tui::config::load_addons();
-                list.retain(|a| a.id != id);
+                list.retain(|a| a.manifest_url != id);
                 let _ = moviebox_tui::config::save_addons(&list);
                 list
             })
@@ -733,13 +761,13 @@ async fn handle_command(
         }
 
         EngineCommand::InitLiveTv {
+            req,
             saved_code,
             manually_set,
         } => {
-            let favorites =
-                tokio::task::spawn_blocking(crate::livetv::models::load_favorites)
-                    .await
-                    .unwrap_or_default();
+            let favorites = tokio::task::spawn_blocking(crate::livetv::models::load_favorites)
+                .await
+                .unwrap_or_default();
             let countries = crate::livetv::parsers::fetch_countries().await;
             let detected_country = if !manually_set {
                 crate::livetv::geo::detect_country_iso()
@@ -757,6 +785,7 @@ async fn handle_command(
                 &tx,
                 &ctx,
                 EngineEvent::LiveTvInitialized {
+                    req,
                     countries,
                     favorites,
                     detected_country,
@@ -769,28 +798,30 @@ async fn handle_command(
                         &tx,
                         &ctx,
                         EngineEvent::LiveChannelsLoaded {
+                            req,
                             country_code: active_code,
                             channels,
                         },
                     );
                 }
-                Err(error) => emit(&tx, &ctx, EngineEvent::LiveChannelsFailed { error }),
+                Err(error) => emit(&tx, &ctx, EngineEvent::LiveChannelsFailed { req, error }),
             }
         }
 
-        EngineCommand::FetchLiveChannels { country_code } => {
+        EngineCommand::FetchLiveChannels { req, country_code } => {
             match crate::livetv::parsers::fetch_channels_for_country(&country_code).await {
                 Ok(channels) => {
                     emit(
                         &tx,
                         &ctx,
                         EngineEvent::LiveChannelsLoaded {
+                            req,
                             country_code,
                             channels,
                         },
                     );
                 }
-                Err(error) => emit(&tx, &ctx, EngineEvent::LiveChannelsFailed { error }),
+                Err(error) => emit(&tx, &ctx, EngineEvent::LiveChannelsFailed { req, error }),
             }
         }
 
@@ -849,7 +880,7 @@ async fn handle_command(
         EngineCommand::LoadStorageAndPlayers => {
             let (players, storage) = tokio::task::spawn_blocking(|| {
                 let players = player::detected_player_choices();
-                let storage = crate::platform::discover_storage_choices();
+                let storage = crate::platform::discover_download_locations(None);
                 (players, storage)
             })
             .await
@@ -891,22 +922,8 @@ async fn handle_command(
                         &ctx,
                         EngineEvent::Toast(format!("Restored {n} files from {}", dir.display())),
                     );
-                    let (cw, favs) = catalog::load_local_library().await;
-                    let history = tokio::task::spawn_blocking(|| {
-                        let h = HistoryManager::new();
-                        h.recent.into_iter().rev().take(60).collect::<Vec<_>>()
-                    })
-                    .await
-                    .unwrap_or_default();
-                    emit(
-                        &tx,
-                        &ctx,
-                        EngineEvent::LocalLibraryLoaded {
-                            continue_watching: cw,
-                            favorites: favs,
-                            history,
-                        },
-                    );
+                    emit(&tx, &ctx, EngineEvent::Restored);
+                    emit_library(&tx, &ctx).await;
                 }
                 Err(e) => emit(&tx, &ctx, EngineEvent::Toast(e)),
             }
@@ -967,7 +984,7 @@ async fn handle_command(
                     );
                     let p_open = path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::platform::open_path(&p_open);
+                        let _ = crate::platform::open_path(&p_open.to_string_lossy());
                     })
                     .await;
                     emit(&tx, &ctx, EngineEvent::UpdateStatus(msg));

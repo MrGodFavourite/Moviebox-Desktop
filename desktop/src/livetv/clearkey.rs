@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use aes::Aes128;
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use cbc::cipher::BlockDecryptMut;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 
@@ -161,7 +161,11 @@ impl Fmp4CencDecryptor {
                 let mut mdat = payload.to_vec();
                 if let Some((tid, aux)) = pending_senc.take() {
                     if let Some(info) = self.tracks.get(&tid) {
-                        if let Some(key) = self.keys.get(&info.default_kid).or(self.fallback_key.as_ref()) {
+                        if let Some(key) = self
+                            .keys
+                            .get(&info.default_kid)
+                            .or(self.fallback_key.as_ref())
+                        {
                             decrypt_mdat_samples(&mut mdat, info, key, &aux);
                         }
                     }
@@ -257,6 +261,11 @@ fn iter_boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
+/// True when `data` has a top-level MP4 box of the given type.
+pub fn has_top_level_box(data: &[u8], wanted: &[u8; 4]) -> bool {
+    iter_boxes(data).any(|(kind, _)| &kind == wanted)
+}
+
 fn pack_box(out: &mut Vec<u8>, bt: &[u8; 4], payload: &[u8]) {
     let total = 8u32.saturating_add(payload.len().min(u32::MAX as usize - 8) as u32);
     out.extend_from_slice(&total.to_be_bytes());
@@ -288,7 +297,11 @@ fn strip_sinf_recursive(data: &[u8], out_info: &mut Option<TrackCryptoInfo>) -> 
             let mut stsd = payload[..8].to_vec();
             for (entry_bt, entry_payload) in iter_boxes(&payload[8..]) {
                 if matches!(&entry_bt, b"encv" | b"enca") {
-                    let hdr_len = if &entry_bt == b"encv" { 78usize } else { 28usize };
+                    let hdr_len = if &entry_bt == b"encv" {
+                        78usize
+                    } else {
+                        28usize
+                    };
                     if entry_payload.len() >= hdr_len {
                         let mut orig_fmt = entry_bt;
                         let mut entry_out = entry_payload[..hdr_len].to_vec();
@@ -331,7 +344,11 @@ fn parse_sinf(sinf: &[u8]) -> Option<([u8; 4], TrackCryptoInfo)> {
                 if &sbt == b"tenc" && sp.len() >= 24 {
                     let version = sp[0];
                     let crypt_skip = sp[5];
-                    let crypt_block = if version >= 1 { (crypt_skip >> 4) & 0x0F } else { 0 };
+                    let crypt_block = if version >= 1 {
+                        (crypt_skip >> 4) & 0x0F
+                    } else {
+                        0
+                    };
                     let skip_block = if version >= 1 { crypt_skip & 0x0F } else { 0 };
                     let iv_size = sp[7];
                     let mut kid = [0u8; 16];

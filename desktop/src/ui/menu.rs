@@ -13,7 +13,7 @@ const TRENDING_HINTS: &[&str] = &["Sci-Fi", "Action", "Thriller", "Anime", "New 
 
 pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
-    let painter = ui.painter();
+    let painter = &ui.painter().clone();
 
     // Dimmed backdrop over Home
     let backdrop = Color32::from_rgba_premultiplied(0, 0, 0, 215);
@@ -34,6 +34,9 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         theme::PANEL,
         Some((2.0, theme::LINE)),
     );
+
+    // Swallow clicks on blank panel space so they do not reach the backdrop.
+    ui.interact(left_rect, ui.id().with("qm_left_block"), Sense::click());
 
     // Red vertical accent bar + MOVIEBOX title
     let red_bar = canvas.rect(158.0, 206.0, 10.0, 52.0);
@@ -108,6 +111,8 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         Some((2.0, theme::LINE)),
     );
 
+    ui.interact(pill_bar, ui.id().with("qm_pill_block"), Sense::click());
+
     let count = providers.len().max(1) as f32;
     let seg_w = (pill_bar.width() - canvas.s(24.0)) / count;
     for (i, prov) in providers.iter().enumerate() {
@@ -150,6 +155,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         theme::PILL_BG,
         Some((2.5, theme::LINE)),
     );
+    ui.interact(search_rect, ui.id().with("qm_search_block"), Sense::click());
     icons::draw_search(
         painter,
         Pos2::new(search_rect.min.x + canvas.s(54.0), search_rect.center().y),
@@ -158,8 +164,14 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     );
 
     let input_rect = egui::Rect::from_min_max(
-        Pos2::new(search_rect.min.x + canvas.s(100.0), search_rect.min.y + canvas.s(18.0)),
-        Pos2::new(search_rect.max.x - canvas.s(190.0), search_rect.max.y - canvas.s(18.0)),
+        Pos2::new(
+            search_rect.min.x + canvas.s(100.0),
+            search_rect.min.y + canvas.s(18.0),
+        ),
+        Pos2::new(
+            search_rect.max.x - canvas.s(190.0),
+            search_rect.max.y - canvas.s(18.0),
+        ),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(input_rect), |ui| {
         let edit = egui::TextEdit::singleline(&mut state.menu.query)
@@ -185,8 +197,14 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
 
     // Submit Search button inside right end of search pill
     let go_rect = egui::Rect::from_min_max(
-        Pos2::new(search_rect.max.x - canvas.s(170.0), search_rect.min.y + canvas.s(14.0)),
-        Pos2::new(search_rect.max.x - canvas.s(16.0), search_rect.max.y - canvas.s(14.0)),
+        Pos2::new(
+            search_rect.max.x - canvas.s(170.0),
+            search_rect.min.y + canvas.s(14.0),
+        ),
+        Pos2::new(
+            search_rect.max.x - canvas.s(16.0),
+            search_rect.max.y - canvas.s(14.0),
+        ),
     );
     let go_resp = ui.interact(go_rect, ui.id().with("qm_search_go"), Sense::click());
     canvas.draw_panel(
@@ -229,7 +247,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
                             .color(theme::TEXT_WHITE),
                     )
                     .fill(theme::CHIP)
-                    .stroke(egui::Stroke::new(1.5, theme::LINE))
+                    .stroke(egui::Stroke::new(1.5_f32, theme::LINE))
                     .corner_radius(canvas.radius(20.0));
                     if ui.add(btn).clicked() {
                         intent = UiIntent::SubmitSearch(s.clone());
@@ -238,9 +256,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             });
         } else {
             ui.label(
-                egui::RichText::new("Trending genres — type directly on your keyboard or pick one:")
-                    .font(theme::font_regular(canvas.s(24.0)))
-                    .color(theme::TEXT_MUTED),
+                egui::RichText::new(
+                    "Trending genres — type directly on your keyboard or pick one:",
+                )
+                .font(theme::font_regular(canvas.s(24.0)))
+                .color(theme::TEXT_MUTED),
             );
             ui.add_space(canvas.s(16.0));
             ui.horizontal_wrapped(|ui| {
@@ -251,7 +271,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
                             .color(theme::TEXT_WHITE),
                     )
                     .fill(theme::CHIP)
-                    .stroke(egui::Stroke::new(1.5, theme::LINE))
+                    .stroke(egui::Stroke::new(1.5_f32, theme::LINE))
                     .corner_radius(canvas.radius(20.0));
                     if ui.add(btn).clicked() {
                         intent = UiIntent::BrowsePreset(tag.to_string());

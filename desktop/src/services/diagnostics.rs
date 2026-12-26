@@ -24,7 +24,11 @@ pub async fn run_self_test(service: &MovieBoxService) -> Vec<String> {
     let free = moviebox_tui::service::available_disk_bytes(&dl_dir)
         .map(crate::platform::format_bytes)
         .unwrap_or_else(|| "unknown".to_string());
-    lines.push(format!("Download dir: {} (free: {})", dl_dir.display(), free));
+    lines.push(format!(
+        "Download dir: {} (free: {})",
+        dl_dir.display(),
+        free
+    ));
 
     let players = moviebox_tui::player::detect();
     let player_labels: Vec<&str> = players.iter().map(|p| p.label()).collect();

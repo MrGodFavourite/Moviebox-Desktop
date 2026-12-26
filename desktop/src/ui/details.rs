@@ -2,20 +2,25 @@
 //! Poster left; title, metadata, description, Play / Favorite / Download / Player buttons,
 //! season / episode / language chips, Source / Quality / Language stream filters, and stream list.
 
-use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::media::images::ImageCache;
 use crate::platform::format_bytes;
-use crate::state::details::{FilterKind, quality_bucket};
+use crate::state::details::{quality_bucket, FilterKind};
 use crate::state::settings::ActiveModal;
 use crate::state::{AppState, UiIntent};
 use crate::ui::canvas::{Canvas, DESIGN_H, DESIGN_W};
 use crate::ui::icons;
 use crate::ui::theme;
 
-pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &ImageCache) -> UiIntent {
+pub fn render(
+    ui: &mut Ui,
+    canvas: &Canvas,
+    state: &mut AppState,
+    images: &mut ImageCache,
+) -> UiIntent {
     let mut intent = UiIntent::None;
-    let painter = ui.painter();
+    let painter = &ui.painter().clone();
 
     // Background fill
     painter.rect_filled(canvas.bounds, egui::CornerRadius::ZERO, theme::BG_BLACK);
@@ -38,7 +43,12 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
         },
         Some((2.0, theme::LINE)),
     );
-    icons::draw_back_arrow(painter, back_rect.center(), canvas.s(36.0), theme::TEXT_WHITE);
+    icons::draw_back_arrow(
+        painter,
+        back_rect.center(),
+        canvas.s(36.0),
+        theme::TEXT_WHITE,
+    );
     if back_resp.clicked() {
         intent = UiIntent::Back;
     }
@@ -75,13 +85,18 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
         Some((2.0, theme::LINE)),
     );
     if let Some(url) = det_state.details.poster_url.as_deref() {
-        if let Some(tex) = images.get_or_request(url) {
-            canvas.draw_texture_rounded(painter, poster_rect, 18.0, &tex);
+        if let Some(tex) = images.get_or_request(ui.ctx(), url) {
+            canvas.draw_image_cover(painter, &tex, poster_rect, 18.0);
         }
     }
 
     // IMDb Rating badge on poster
-    if let Some(rating) = det_state.details.imdb_rating.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(rating) = det_state
+        .details
+        .imdb_rating
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
         let badge = canvas.rect(384.0, 174.0, 108.0, 46.0);
         canvas.draw_panel(painter, badge, 10.0, theme::BADGE_BG, None);
         icons::draw_star(
@@ -118,7 +133,12 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
     if let Some(y) = det_state.details.year.as_deref().filter(|s| !s.is_empty()) {
         meta_parts.push(y.to_string());
     }
-    if let Some(d) = det_state.details.duration.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(d) = det_state
+        .details
+        .duration
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
         meta_parts.push(d.to_string());
     }
     meta_parts.push(if det_state.details.is_series() {
@@ -140,7 +160,12 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
     );
 
     // Description (wrapped cleanly inside a bounded rect)
-    if let Some(desc) = det_state.details.description.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(desc) = det_state
+        .details
+        .description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
         let desc_rect = canvas.rect(rx, 276.0, rw, 128.0);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(desc_rect), |ui| {
             ui.label(
@@ -170,7 +195,8 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
         let bw = if idx == 0 { 220.0 } else { 230.0 };
         let rect = canvas.rect(bx, btn_y, bw, btn_h);
         let resp = ui.interact(rect, ui.id().with(("det_btn", idx)), Sense::click());
-        let focused = resp.hovered() || (det_state.button_index == idx && !det_state.loading_streams);
+        let focused =
+            resp.hovered() || (det_state.button_index == idx && !det_state.loading_streams);
         let fill = if *primary {
             theme::FOCUS_CYAN
         } else if focused {
@@ -230,9 +256,17 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                             let btn = egui::Button::new(
                                 egui::RichText::new(format!("Season {}", s.number))
                                     .font(theme::font_medium(canvas.s(22.0)))
-                                    .color(if active { theme::BG_BLACK } else { theme::TEXT_WHITE }),
+                                    .color(if active {
+                                        theme::BG_BLACK
+                                    } else {
+                                        theme::TEXT_WHITE
+                                    }),
                             )
-                            .fill(if active { theme::FOCUS_CYAN } else { theme::CHIP })
+                            .fill(if active {
+                                theme::FOCUS_CYAN
+                            } else {
+                                theme::CHIP
+                            })
                             .corner_radius(canvas.radius(12.0));
                             if ui.add(btn).clicked() {
                                 intent = UiIntent::SelectSeason(i);
@@ -261,7 +295,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                                             theme::TEXT_WHITE
                                         }),
                                 )
-                                .fill(if active { theme::FOCUS_CYAN } else { theme::CHIP })
+                                .fill(if active {
+                                    theme::FOCUS_CYAN
+                                } else {
+                                    theme::CHIP
+                                })
                                 .corner_radius(canvas.radius(12.0));
                                 if ui.add(btn).clicked() {
                                     intent = UiIntent::SelectEpisode(i);
@@ -286,9 +324,17 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                             let btn = egui::Button::new(
                                 egui::RichText::new(&dub.label)
                                     .font(theme::font_medium(canvas.s(21.0)))
-                                    .color(if active { theme::BG_BLACK } else { theme::TEXT_WHITE }),
+                                    .color(if active {
+                                        theme::BG_BLACK
+                                    } else {
+                                        theme::TEXT_WHITE
+                                    }),
                             )
-                            .fill(if active { theme::FOCUS_CYAN } else { theme::CHIP })
+                            .fill(if active {
+                                theme::FOCUS_CYAN
+                            } else {
+                                theme::CHIP
+                            })
                             .corner_radius(canvas.radius(12.0));
                             if ui.add(btn).clicked() {
                                 intent = UiIntent::SelectLanguage(i);
@@ -305,7 +351,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
     let filter_rect = canvas.rect(rx, filter_y, rw, 56.0);
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
         ui.horizontal(|ui| {
-            for kind in [FilterKind::Source, FilterKind::Quality, FilterKind::Language] {
+            for kind in [
+                FilterKind::Source,
+                FilterKind::Quality,
+                FilterKind::Language,
+            ] {
                 let current_val = match kind {
                     FilterKind::Source => det_state.filter.source.as_deref(),
                     FilterKind::Quality => det_state.filter.quality.as_deref(),
@@ -328,7 +378,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                 .fill(theme::PANEL)
                 .stroke(egui::Stroke::new(
                     1.5,
-                    if is_open { theme::FOCUS_CYAN } else { theme::LINE },
+                    if is_open {
+                        theme::FOCUS_CYAN
+                    } else {
+                        theme::LINE
+                    },
                 ))
                 .corner_radius(canvas.radius(10.0));
                 if ui.add(btn).clicked() {
@@ -420,9 +474,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
         let visible = det_state.filtered_stream_indices();
         if visible.is_empty() {
             ui.label(
-                egui::RichText::new("No matching streams found. Try clearing filters or switching provider.")
-                    .font(theme::font_regular(canvas.s(24.0)))
-                    .color(theme::TEXT_MUTED),
+                egui::RichText::new(
+                    "No matching streams found. Try clearing filters or switching provider.",
+                )
+                .font(theme::font_regular(canvas.s(24.0)))
+                .color(theme::TEXT_MUTED),
             );
             return;
         }
@@ -458,7 +514,10 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                     // Quality badge
                     let q_text = quality_bucket(rel);
                     let q_rect = Rect::from_min_size(
-                        Pos2::new(row_rect.min.x + canvas.s(18.0), row_rect.center().y - canvas.s(20.0)),
+                        Pos2::new(
+                            row_rect.min.x + canvas.s(18.0),
+                            row_rect.center().y - canvas.s(20.0),
+                        ),
                         Vec2::new(canvas.s(110.0), canvas.s(40.0)),
                     );
                     canvas.draw_panel(p, q_rect, 8.0, theme::TAB_ACTIVE, None);
@@ -504,7 +563,10 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
 
                     // Right-side Download button
                     let dl_rect = Rect::from_min_size(
-                        Pos2::new(row_rect.max.x - canvas.s(146.0), row_rect.center().y - canvas.s(22.0)),
+                        Pos2::new(
+                            row_rect.max.x - canvas.s(146.0),
+                            row_rect.center().y - canvas.s(22.0),
+                        ),
                         Vec2::new(canvas.s(128.0), canvas.s(44.0)),
                     );
                     let dl_resp = ui.interact(
@@ -538,6 +600,13 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                             ds.stream_index = vis_idx;
                         }
                         intent = UiIntent::PlayRelease(rel.clone());
+                    }
+
+                    if selected && det_state.scroll_to_focus {
+                        resp.scroll_to_me(Some(egui::Align::Center));
+                        if let Some(ds) = state.details.as_mut() {
+                            ds.scroll_to_focus = false;
+                        }
                     }
 
                     ui.add_space(canvas.s(10.0));

@@ -68,6 +68,10 @@ pub struct DetailsState {
     pub filter: StreamFilter,
     pub open_filter: Option<FilterKind>,
     pub download_status: Option<String>,
+    /// Season/episode requested by the card that opened this screen (0 = first).
+    pub want_season: usize,
+    pub want_episode: usize,
+    pub scroll_to_focus: bool,
 }
 
 impl DetailsState {
@@ -90,6 +94,25 @@ impl DetailsState {
             filter: StreamFilter::default(),
             open_filter: None,
             download_status: None,
+            want_season: 0,
+            want_episode: 0,
+            scroll_to_focus: false,
+        }
+    }
+
+    pub fn select_wanted_episode(&mut self) {
+        if let Some(s) = self
+            .details
+            .seasons
+            .iter()
+            .position(|s| s.number == self.want_season)
+        {
+            self.season_index = s;
+            self.episode_index = self.details.seasons[s]
+                .episodes
+                .iter()
+                .position(|e| e.number == self.want_episode)
+                .unwrap_or(0);
         }
     }
 

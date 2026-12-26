@@ -124,11 +124,7 @@ impl HomeState {
         if len == 0 {
             return 0;
         }
-        self.row_cols
-            .get(&kind)
-            .copied()
-            .unwrap_or(0)
-            .min(len - 1)
+        self.row_cols.get(&kind).copied().unwrap_or(0).min(len - 1)
     }
 
     pub fn clamp_focus(&mut self) {
@@ -148,6 +144,46 @@ impl HomeState {
                 self.row_cols.insert(row.kind, col);
             }
         }
+    }
+
+    /// Keeps focus valid after row data changes, without jumping to the top bar while empty.
+    pub fn settle(&mut self) {
+        if !self.visible_rows().is_empty() {
+            self.clamp_focus();
+        }
+    }
+
+    pub fn show_search(&mut self, query: String, cards: Vec<HomeCard>) {
+        self.results_title = format!("Search: \"{query}\" ({})", cards.len());
+        self.query = query;
+        self.results = cards;
+        self.loading = false;
+        self.error = None;
+        self.focused_row = Some(0);
+        self.row_cols.clear();
+        self.row_scroll_offsets.clear();
+    }
+
+    pub fn clear_results(&mut self) {
+        self.query.clear();
+        self.results.clear();
+        self.results_title = "Trending Now".to_string();
+        self.error = None;
+        self.row_cols.remove(&RowKind::Results);
+    }
+
+    /// Moves focus to the Favorites row; returns false when there is none.
+    pub fn focus_favorites(&mut self) -> bool {
+        let Some(pos) = self
+            .visible_rows()
+            .iter()
+            .position(|r| r.kind == RowKind::Favorites)
+        else {
+            return false;
+        };
+        self.focused_row = Some(pos);
+        self.row_cols.insert(RowKind::Favorites, 0);
+        true
     }
 
     pub fn focused_card(&self) -> Option<HomeCard> {

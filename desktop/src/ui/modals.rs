@@ -30,7 +30,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     }
 
     let mut intent = UiIntent::None;
-    let painter = ui.painter();
+    let painter = &ui.painter().clone();
 
     // Dimmed backdrop
     painter.rect_filled(
@@ -38,7 +38,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         egui::CornerRadius::ZERO,
         Color32::from_rgba_premultiplied(0, 0, 0, 200),
     );
-    let bg_resp = ui.interact(canvas.bounds, ui.id().with("modal_backdrop"), Sense::click());
+    let bg_resp = ui.interact(
+        canvas.bounds,
+        ui.id().with("modal_backdrop"),
+        Sense::click(),
+    );
     if bg_resp.clicked() {
         intent = UiIntent::CloseModal;
     }
@@ -58,6 +62,9 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         theme::PANEL,
         Some((2.0, theme::LINE)),
     );
+
+    // Swallow clicks on blank dialog space so they do not close it.
+    ui.interact(modal_rect, ui.id().with("modal_block"), Sense::click());
 
     let inner = modal_rect.shrink(canvas.s(36.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -216,7 +223,8 @@ fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent
                 .font(theme::font_regular(canvas.s(24.0)))
                 .desired_width(ui.available_width() - canvas.s(180.0)),
         );
-        if action_btn(ui, canvas, "Install", true) && !state.modals.new_addon_url.trim().is_empty() {
+        if action_btn(ui, canvas, "Install", true) && !state.modals.new_addon_url.trim().is_empty()
+        {
             let url = state.modals.new_addon_url.trim().to_string();
             state.modals.new_addon_url.clear();
             intent = UiIntent::InstallAddonUrl(url);
@@ -259,7 +267,11 @@ fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent
     }
 
     ui.add_space(canvas.s(24.0));
-    section_heading(ui, canvas, &format!("Installed Addons ({})", state.modals.addons.len()));
+    section_heading(
+        ui,
+        canvas,
+        &format!("Installed Addons ({})", state.modals.addons.len()),
+    );
     if state.modals.addons.is_empty() {
         ui.label(
             egui::RichText::new("No Stremio addons installed yet.")
@@ -281,7 +293,7 @@ fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_btn(ui, canvas, "Remove", false) {
-                        intent = UiIntent::RemoveAddon(addon.id.clone());
+                        intent = UiIntent::RemoveAddon(addon.manifest_url.clone());
                     }
                     if action_btn(
                         ui,
@@ -289,7 +301,7 @@ fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent
                         if addon.enabled { "Disable" } else { "Enable" },
                         false,
                     ) {
-                        intent = UiIntent::ToggleAddon(addon.id.clone());
+                        intent = UiIntent::ToggleAddon(addon.manifest_url.clone());
                     }
                 });
             });
@@ -309,9 +321,17 @@ fn render_player_picker(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> U
         let btn = egui::Button::new(
             egui::RichText::new(&label)
                 .font(theme::font_medium(canvas.s(24.0)))
-                .color(if active { theme::BG_BLACK } else { theme::TEXT_WHITE }),
+                .color(if active {
+                    theme::BG_BLACK
+                } else {
+                    theme::TEXT_WHITE
+                }),
         )
-        .fill(if active { theme::FOCUS_CYAN } else { theme::CHIP })
+        .fill(if active {
+            theme::FOCUS_CYAN
+        } else {
+            theme::CHIP
+        })
         .min_size(Vec2::new(ui.available_width(), canvas.s(54.0)))
         .corner_radius(canvas.radius(12.0));
         if ui.add(btn).clicked() {
@@ -321,7 +341,11 @@ fn render_player_picker(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> U
     }
 
     ui.add_space(canvas.s(14.0));
-    section_heading(ui, canvas, "Custom Player Command (optional, supports {url} and {sub})");
+    section_heading(
+        ui,
+        canvas,
+        "Custom Player Command (optional, supports {url} and {sub})",
+    );
     ui.add(
         egui::TextEdit::singleline(&mut state.modals.custom_player_cmd)
             .hint_text("mpv --fs \"{url}\"")
@@ -353,9 +377,17 @@ fn render_download_folder(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) ->
         let btn = egui::Button::new(
             egui::RichText::new(format!("{}  —  {} ({free} free)", choice.label, path_str))
                 .font(theme::font_medium(canvas.s(22.0)))
-                .color(if active { theme::BG_BLACK } else { theme::TEXT_WHITE }),
+                .color(if active {
+                    theme::BG_BLACK
+                } else {
+                    theme::TEXT_WHITE
+                }),
         )
-        .fill(if active { theme::FOCUS_CYAN } else { theme::CHIP })
+        .fill(if active {
+            theme::FOCUS_CYAN
+        } else {
+            theme::CHIP
+        })
         .min_size(Vec2::new(ui.available_width(), canvas.s(52.0)))
         .corner_radius(canvas.radius(12.0));
         if ui.add(btn).clicked() {
@@ -402,9 +434,17 @@ fn render_doh(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         let btn = egui::Button::new(
             egui::RichText::new(format!("{}{latency}", prov.label))
                 .font(theme::font_medium(canvas.s(24.0)))
-                .color(if active { theme::BG_BLACK } else { theme::TEXT_WHITE }),
+                .color(if active {
+                    theme::BG_BLACK
+                } else {
+                    theme::TEXT_WHITE
+                }),
         )
-        .fill(if active { theme::FOCUS_CYAN } else { theme::CHIP })
+        .fill(if active {
+            theme::FOCUS_CYAN
+        } else {
+            theme::CHIP
+        })
         .min_size(Vec2::new(ui.available_width(), canvas.s(52.0)))
         .corner_radius(canvas.radius(12.0));
         if ui.add(btn).clicked() {
@@ -467,7 +507,7 @@ fn render_history(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInten
         };
         let pct = item
             .progress_percentage()
-            .map(|p| format!("  ({:.0}%)", p * 100.0))
+            .map(|p| format!("  ({:.0}%)", p))
             .unwrap_or_default();
         let label = format!("{}{ep}{pct}  —  {}", item.title, item.provider);
         let btn = egui::Button::new(
@@ -589,10 +629,18 @@ fn action_btn(ui: &mut Ui, canvas: &Canvas, label: &str, primary: bool) -> bool 
     let btn = egui::Button::new(
         egui::RichText::new(label)
             .font(theme::font_bold(canvas.s(22.0)))
-            .color(if primary { theme::BG_BLACK } else { theme::TEXT_WHITE }),
+            .color(if primary {
+                theme::BG_BLACK
+            } else {
+                theme::TEXT_WHITE
+            }),
     )
-    .fill(if primary { theme::FOCUS_CYAN } else { theme::CHIP })
-    .stroke(egui::Stroke::new(1.5, theme::LINE))
+    .fill(if primary {
+        theme::FOCUS_CYAN
+    } else {
+        theme::CHIP
+    })
+    .stroke(egui::Stroke::new(1.5_f32, theme::LINE))
     .min_size(Vec2::new(canvas.s(120.0), canvas.s(48.0)))
     .corner_radius(canvas.radius(12.0));
     ui.add(btn).clicked()

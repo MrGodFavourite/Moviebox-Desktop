@@ -112,7 +112,10 @@ pub fn draw_download(painter: &Painter, center: Pos2, size: f32, color: Color32)
     let stroke = Stroke::new((size * 0.10).max(1.5), color);
     let h = size * 0.32;
     painter.line_segment(
-        [Pos2::new(center.x, center.y - h), Pos2::new(center.x, center.y + h * 0.55)],
+        [
+            Pos2::new(center.x, center.y - h),
+            Pos2::new(center.x, center.y + h * 0.55),
+        ],
         stroke,
     );
     painter.line_segment(
@@ -144,7 +147,10 @@ pub fn draw_clock(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size * 0.36;
     painter.circle_stroke(center, r, stroke);
     painter.line_segment([center, Pos2::new(center.x, center.y - r * 0.55)], stroke);
-    painter.line_segment([center, Pos2::new(center.x + r * 0.45, center.y + r * 0.15)], stroke);
+    painter.line_segment(
+        [center, Pos2::new(center.x + r * 0.45, center.y + r * 0.15)],
+        stroke,
+    );
 }
 
 /// Live TV monitor icon.
@@ -167,10 +173,22 @@ pub fn draw_tv(painter: &Painter, center: Pos2, size: f32, color: Color32) {
 pub fn draw_addons(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new((size * 0.09).max(1.4), color);
     let s = size * 0.28;
-    let r1 = Rect::from_center_size(Pos2::new(center.x - s * 0.6, center.y - s * 0.6), Vec2::splat(s));
-    let r2 = Rect::from_center_size(Pos2::new(center.x + s * 0.6, center.y - s * 0.6), Vec2::splat(s));
-    let r3 = Rect::from_center_size(Pos2::new(center.x - s * 0.6, center.y + s * 0.6), Vec2::splat(s));
-    let r4 = Rect::from_center_size(Pos2::new(center.x + s * 0.6, center.y + s * 0.6), Vec2::splat(s));
+    let r1 = Rect::from_center_size(
+        Pos2::new(center.x - s * 0.6, center.y - s * 0.6),
+        Vec2::splat(s),
+    );
+    let r2 = Rect::from_center_size(
+        Pos2::new(center.x + s * 0.6, center.y - s * 0.6),
+        Vec2::splat(s),
+    );
+    let r3 = Rect::from_center_size(
+        Pos2::new(center.x - s * 0.6, center.y + s * 0.6),
+        Vec2::splat(s),
+    );
+    let r4 = Rect::from_center_size(
+        Pos2::new(center.x + s * 0.6, center.y + s * 0.6),
+        Vec2::splat(s),
+    );
     for r in [r1, r2, r3, r4] {
         painter.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
     }
@@ -185,8 +203,14 @@ pub fn draw_settings(painter: &Painter, center: Pos2, size: f32, color: Color32)
     painter.circle_stroke(center, outer * 0.78, stroke);
     for i in 0..8 {
         let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-        let p0 = Pos2::new(center.x + outer * 0.78 * a.cos(), center.y + outer * 0.78 * a.sin());
-        let p1 = Pos2::new(center.x + outer * 1.05 * a.cos(), center.y + outer * 1.05 * a.sin());
+        let p0 = Pos2::new(
+            center.x + outer * 0.78 * a.cos(),
+            center.y + outer * 0.78 * a.sin(),
+        );
+        let p1 = Pos2::new(
+            center.x + outer * 1.05 * a.cos(),
+            center.y + outer * 1.05 * a.sin(),
+        );
         painter.line_segment([p0, p1], stroke);
     }
 }

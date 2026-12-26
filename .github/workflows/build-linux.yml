@@ -182,7 +182,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release & SHA256SUMS.txt
     needs: [build-linux, build-windows]
-    if: inputs.release_type != 'artifact-only'
+    if: github.event_name == 'workflow_dispatch' && inputs.release_type != 'artifact-only'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -201,6 +201,18 @@ jobs:
           sha256sum *.deb *.tar.gz *.exe *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Commit the new version number
+        env:
+          VERSION: ${{ needs.build-linux.outputs.version }}
+        run: |
+          sed -i "0,/^version *=.*/s//version = \"$VERSION\"/" desktop/Cargo.toml
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Release v$VERSION"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
+
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -212,6 +224,7 @@ jobs:
           if [ "$RELEASE_TYPE" = "prerelease" ]; then FLAGS+=(--prerelease); fi
           if [ "$RELEASE_TYPE" = "draft" ]; then FLAGS+=(--draft); fi
           gh release create "$TAG" release-assets/* \
+            --target "$(git rev-parse HEAD)" \
             --title "MovieBox Desktop ${TAG}" \
             --notes "Native Rust MovieBox Desktop (Linux amd64 & Windows x64) with SHA256SUMS.txt." \
             "${FLAGS[@]}" \

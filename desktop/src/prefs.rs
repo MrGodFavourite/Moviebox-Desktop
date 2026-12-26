@@ -57,6 +57,46 @@ impl DesktopPrefs {
             .unwrap_or(default)
     }
 
+    pub fn player_id(&self) -> &str {
+        self.get_str("player_id").unwrap_or("")
+    }
+
+    pub fn custom_player_cmd(&self) -> &str {
+        self.get_str("custom_player_cmd").unwrap_or("")
+    }
+
+    pub fn download_dir(&self) -> &str {
+        self.get_str("download_dir").unwrap_or("")
+    }
+
+    pub fn doh_provider(&self) -> &str {
+        self.get_str("doh_provider").unwrap_or("")
+    }
+
+    pub fn doh_custom_url(&self) -> &str {
+        self.get_str("doh_custom_url").unwrap_or("")
+    }
+
+    pub fn update_repo(&self) -> &str {
+        self.get_str("update_repo").unwrap_or("")
+    }
+
+    pub fn livetv_country_code(&self) -> &str {
+        self.get_str("livetv_country_code").unwrap_or("")
+    }
+
+    pub fn livetv_country_name(&self) -> &str {
+        self.get_str("livetv_country_name").unwrap_or("")
+    }
+
+    pub fn livetv_country_flag(&self) -> &str {
+        self.get_str("livetv_country_flag").unwrap_or("")
+    }
+
+    pub fn livetv_user_manually_set(&self) -> bool {
+        self.get_bool("livetv_user_manually_set", false)
+    }
+
     pub fn set_bool(&mut self, key: impl Into<String>, value: bool) {
         self.set_value(key.into(), Value::Bool(value));
     }
@@ -97,10 +137,8 @@ mod tests {
 
     #[test]
     fn preserves_unknown_keys_on_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "mb_desktop_prefs_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mb_desktop_prefs_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("desktop_prefs.json");
         let _ = std::fs::write(

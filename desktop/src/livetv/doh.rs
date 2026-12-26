@@ -3,8 +3,81 @@
 //! Always verifies TLS certificates via rustls webpki roots. Never falls back to
 //! unverified TLS connections.
 
-use std::net::Ipv4Addr;
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+const CACHE_TTL: Duration = Duration::from_secs(300);
+
+type DnsCache = HashMap<String, (Vec<Ipv4Addr>, Instant)>;
+
+static ACTIVE: RwLock<Option<String>> = RwLock::new(None);
+static CACHE: Mutex<Option<DnsCache>> = Mutex::new(None);
+
+/// Selects the DoH endpoint used by Live TV requests (`system` disables DoH).
+pub fn set_active(provider_id: &str, custom_url: &str) {
+    if let Ok(mut active) = ACTIVE.write() {
+        *active = endpoint_for(provider_id, custom_url);
+    }
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = None;
+    }
+}
+
+/// A `reqwest` client builder that resolves host names through the selected DoH provider.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().dns_resolver(Arc::new(DohResolver))
+}
+
+struct DohResolver;
+
+impl Resolve for DohResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = lookup(&host).await?;
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn cached(host: &str) -> Option<Vec<Ipv4Addr>> {
+    let cache = CACHE.lock().ok()?;
+    let (ips, at) = cache.as_ref()?.get(host)?;
+    (at.elapsed() < CACHE_TTL).then(|| ips.clone())
+}
+
+fn remember(host: &str, ips: &[Ipv4Addr]) {
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .get_or_insert_with(HashMap::new)
+            .insert(host.to_string(), (ips.to_vec(), Instant::now()));
+    }
+}
+
+/// DoH first, falling back to the system resolver. Port 0 is replaced by reqwest.
+async fn lookup(host: &str) -> std::io::Result<Vec<SocketAddr>> {
+    let endpoint = ACTIVE.read().ok().and_then(|a| a.clone());
+    if let Some(endpoint) = endpoint {
+        let mut ips = cached(host).unwrap_or_default();
+        if ips.is_empty() {
+            ips = resolve_a_via_doh(&endpoint, host).await.unwrap_or_default();
+            if !ips.is_empty() {
+                remember(host, &ips);
+            }
+        }
+        if !ips.is_empty() {
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::from((ip, 0)))
+                .collect());
+        }
+    }
+    Ok(tokio::net::lookup_host((host, 0)).await?.collect())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DohProvider {
@@ -64,7 +137,9 @@ pub fn build_dns_query_a(host: &str) -> Result<Vec<u8>, String> {
     }
     let mut pkt = Vec::with_capacity(trimmed.len() + 18);
     // Header: ID=0x1234, Flags=0x0100 (RD=1), QDCOUNT=1, AN=0, NS=0, AR=0
-    pkt.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(&[
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
     for label in trimmed.split('.') {
         let bytes = label.as_bytes();
         if bytes.is_empty() || bytes.len() > 63 {
@@ -187,7 +262,7 @@ pub async fn benchmark_providers() -> Vec<(String, Option<u128>)> {
             Ok(ips) if !ips.is_empty() => Some(start.elapsed().as_millis()),
             _ => None,
         };
-        results.push((p.label.to_string(), latency));
+        results.push((p.id.to_string(), latency));
     }
     results
 }

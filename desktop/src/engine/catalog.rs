@@ -76,7 +76,11 @@ pub async fn load_local_library() -> (Vec<HomeCard>, Vec<HomeCard>) {
     .unwrap_or_default()
 }
 
-pub async fn fetch_home(service: &MovieBoxService, provider: ProviderKind) -> EngineEvent {
+pub async fn fetch_home(
+    service: &MovieBoxService,
+    req: u64,
+    provider: ProviderKind,
+) -> EngineEvent {
     match provider {
         ProviderKind::MovieBox => match service.homepage("2", 1).await {
             Ok((items, metrics)) => {
@@ -108,14 +112,16 @@ pub async fn fetch_home(service: &MovieBoxService, provider: ProviderKind) -> En
                     })
                     .collect();
                 EngineEvent::HomeLoaded {
+                    req,
                     provider,
                     title: "Trending Now".to_string(),
                     cards,
                 }
             }
             Err(err) => EngineEvent::HomeFailed {
+                req,
                 provider,
-                message: format!("Could not load Trending Now: {err}"),
+                error: format!("Could not load Trending Now: {err}"),
             },
         },
         ProviderKind::Addons => {
@@ -134,8 +140,9 @@ pub async fn fetch_home(service: &MovieBoxService, provider: ProviderKind) -> En
             });
             let Some((manifest_url, media_type, cat_id, cat_name)) = catalog_target else {
                 return EngineEvent::HomeFailed {
+                    req,
                     provider,
-                    message: "No enabled addon catalog found. Press M or / to search.".to_string(),
+                    error: "No enabled addon catalog found. Press M or / to search.".to_string(),
                 };
             };
             match service
@@ -166,18 +173,21 @@ pub async fn fetch_home(service: &MovieBoxService, provider: ProviderKind) -> En
                         .unwrap_or("Addons Catalog")
                         .to_string();
                     EngineEvent::HomeLoaded {
+                        req,
                         provider,
                         title,
                         cards,
                     }
                 }
                 Err(err) => EngineEvent::HomeFailed {
+                    req,
                     provider,
-                    message: format!("Could not load addon catalog: {err}"),
+                    error: format!("Could not load addon catalog: {err}"),
                 },
             }
         }
         other => EngineEvent::HomeLoaded {
+            req,
             provider: other,
             title: format!("{} — Press M or / to search", other.label()),
             cards: Vec::new(),

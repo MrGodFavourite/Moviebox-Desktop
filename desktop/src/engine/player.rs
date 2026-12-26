@@ -13,7 +13,10 @@ pub fn detected_player_choices() -> Vec<(String, String)> {
     let detected = player::detect();
 
     if detected.contains(&PlayerKind::Mpv) {
-        choices.push(("mpv".to_string(), "mpv (Recommended — Resume & Subtitles)".to_string()));
+        choices.push((
+            "mpv".to_string(),
+            "mpv (Recommended — Resume & Subtitles)".to_string(),
+        ));
     }
     if detected.contains(&PlayerKind::Vlc) {
         choices.push(("vlc".to_string(), "VLC Media Player".to_string()));
@@ -55,10 +58,10 @@ pub struct PlaybackLaunch<'a> {
 
 /// Launches the selected player cleanly in a detached process without blocking the UI.
 pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<String, String> {
-    let preferred = prefs.player_id.trim().to_ascii_lowercase();
+    let preferred = prefs.player_id().trim().to_ascii_lowercase();
 
     if preferred == "custom" {
-        return launch_custom(&prefs.custom_player_cmd, req.url, req.subtitle_path);
+        return launch_custom(prefs.custom_player_cmd(), req.url, req.subtitle_path);
     }
 
     if preferred == "celluloid" || preferred == "smplayer" {

@@ -1,7 +1,7 @@
 //! Home screen renderer matching overview-new.png & MovieBox-Tv Screens.kt
 //! on the 2576x1449 letterboxed canvas, with desktop key hints and full mouse support.
 
-use egui::{Align2, Context, CursorIcon, Painter, Pos2, Rect, Vec2};
+use egui::{Align2, Context, CursorIcon, Painter, Pos2, Rect, Ui, Vec2};
 
 use crate::media::images::ImageCache;
 use crate::state::home::{
@@ -18,16 +18,19 @@ const CARD_H: f32 = 492.0;
 const CARD_GAP: f32 = 50.0;
 const ROW_LEFT_X: f32 = 130.0;
 
-pub fn draw_home(
-    ctx: &Context,
-    painter: &Painter,
+pub fn render(
+    ui: &mut Ui,
     canvas: &Canvas,
     state: &mut AppState,
     images: &mut ImageCache,
 ) -> UiIntent {
-    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let ctx = &ui.ctx().clone();
+    let painter = &ui.painter().clone();
+    // Home reads the raw pointer, so it must ignore it while an overlay is open.
+    let blocked = state.menu.open || state.modals.active != ActiveModal::None;
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos()).filter(|_| !blocked);
     let clicked_pos = ctx.input(|i| {
-        if i.pointer.primary_clicked() {
+        if i.pointer.primary_clicked() && !blocked {
             i.pointer.interact_pos()
         } else {
             None
@@ -45,17 +48,13 @@ pub fn draw_home(
         theme::font_bold(canvas.s(46.0)),
         theme::TEXT_WHITE,
     );
-    painter.circle_filled(
-        canvas.pos(397.0, 153.0),
-        canvas.s(7.0),
-        theme::FOCUS_CYAN,
-    );
+    painter.circle_filled(canvas.pos(397.0, 153.0), canvas.s(7.0), theme::FOCUS_CYAN);
 
     // --- Top bar: Centered search pill ---
     let search_rect = canvas.rect(791.0, 134.0, 625.0, 73.0);
     let search_hovered = pointer_pos.is_some_and(|p| search_rect.contains(p));
-    let search_focused = (state.home.focused_row.is_none() && state.home.top_focus == TOP_SEARCH)
-        || search_hovered;
+    let search_focused =
+        (state.home.focused_row.is_none() && state.home.top_focus == TOP_SEARCH) || search_hovered;
     if search_hovered {
         hovered_interactive = true;
     }
@@ -114,7 +113,12 @@ pub fn draw_home(
     );
 
     let tab_specs: [(usize, String, f32, f32); 4] = [
-        (TOP_PROVIDER, state.active_provider.label().to_string(), 1741.0, 184.0),
+        (
+            TOP_PROVIDER,
+            state.active_provider.label().to_string(),
+            1741.0,
+            184.0,
+        ),
         (TOP_LIVE_TV, "Live TV".to_string(), 1931.0, 166.0),
         (TOP_FAVORITES, "Favorites".to_string(), 2103.0, 166.0),
         (TOP_SETTINGS, "Settings".to_string(), 2275.0, 165.0),
@@ -220,27 +224,6 @@ pub fn draw_home(
 
     // --- Bottom info & desktop key-hints bar ---
     draw_bottom_bar(painter, canvas, state);
-
-    // --- Floating toast banner (if any) ---
-    if let Some(toast) = &state.toast {
-        let banner_rect = canvas.rect(738.0, 28.0, 1100.0, 66.0);
-        canvas.draw_panel(
-            painter,
-            banner_rect,
-            33.0,
-            theme::CHIP,
-            Some((2.0, theme::LINE)),
-        );
-        canvas.draw_text_ellipsis(
-            painter,
-            banner_rect.center(),
-            Align2::CENTER_CENTER,
-            &toast.message,
-            theme::font_medium(canvas.s(26.0)),
-            theme::TEXT_WHITE,
-            1040.0,
-        );
-    }
 
     if hovered_interactive {
         ctx.set_cursor_icon(CursorIcon::PointingHand);
@@ -529,7 +512,13 @@ fn draw_bottom_bar(painter: &Painter, canvas: &Canvas, state: &AppState) {
     for &(key, label, width_design) in hints.iter().rev() {
         let x = right_x - width_design;
         let pill = canvas.rect(x, 1355.0, width_design, 66.0);
-        canvas.draw_panel(painter, pill, 33.0, theme::HINT_BG, Some((2.0, theme::LINE)));
+        canvas.draw_panel(
+            painter,
+            pill,
+            33.0,
+            theme::HINT_BG,
+            Some((2.0, theme::LINE)),
+        );
 
         let key_w = (key.chars().count() as f32) * 16.0 + 22.0;
         let key_rect = canvas.rect(x + 22.0, 1370.0, key_w, 36.0);

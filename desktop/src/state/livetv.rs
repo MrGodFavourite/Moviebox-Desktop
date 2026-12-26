@@ -19,6 +19,7 @@ pub struct LiveTvState {
     pub loading: bool,
     pub status: Option<String>,
     pub error: Option<String>,
+    pub scroll_to_focus: bool,
 }
 
 impl Default for LiveTvState {
@@ -38,6 +39,7 @@ impl Default for LiveTvState {
             loading: false,
             status: None,
             error: None,
+            scroll_to_focus: false,
         }
     }
 }
@@ -108,5 +110,6 @@ impl LiveTvState {
         }
         let next = (self.focused_index as isize + delta).clamp(0, (len - 1) as isize);
         self.focused_index = next as usize;
+        self.scroll_to_focus = true;
     }
 }

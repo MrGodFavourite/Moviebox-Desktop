@@ -12,8 +12,8 @@ use image::imageops::FilterType;
 use lru::LruCache;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const MAX_MEMORY_TEXTURES: usize = 160;
 const MAX_DISK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
@@ -94,10 +94,8 @@ impl ImageCache {
                 LoadResult::Ready(img) => {
                     self.in_flight.remove(&img.url);
                     self.failures.remove(&img.url);
-                    let color = ColorImage::from_rgba_unmultiplied(
-                        [img.width, img.height],
-                        &img.rgba,
-                    );
+                    let color =
+                        ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
                     let handle =
                         ctx.load_texture(format!("img:{}", img.url), color, TextureOptions::LINEAR);
                     self.textures.put(img.url, handle);

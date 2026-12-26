@@ -69,7 +69,9 @@ pub fn restore_now(force: bool) -> Result<(usize, PathBuf), String> {
         };
         let needs_write = force
             || !dst.is_file()
-            || std::fs::metadata(&dst).map(|m| m.len() == 0).unwrap_or(true);
+            || std::fs::metadata(&dst)
+                .map(|m| m.len() == 0)
+                .unwrap_or(true);
         if needs_write {
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);

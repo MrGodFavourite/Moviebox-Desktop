@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Entry point for MovieBox Desktop (Linux Mint XFCE)."""
+
+import os
+import sys
+from pathlib import Path
+
+# Priority: local repo checkout (when run from source) -> system .deb -> user local install.
+# Insert in reverse so higher-priority paths land at sys.path[0] instead of being shadowed.
+_HERE = Path(__file__).resolve().parent
+_candidates: list[str] = []
+if (_HERE / "moviebox_desktop").is_dir():
+    _candidates.append(str(_HERE))
+_candidates.extend([
+    "/usr/share/moviebox-desktop",
+    str(Path.home() / ".local/share/moviebox-desktop/app"),
+])
+for _cand in reversed(_candidates):
+    if os.path.isdir(_cand) and _cand not in sys.path:
+        sys.path.insert(0, _cand)
+
+from moviebox_desktop.launcher import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
