@@ -12,7 +12,7 @@ use moviebox_tui::providers::models::{MediaDetails, MediaType, ProviderKind, Pro
 use crate::engine::{EngineBridge, EngineCommand, EngineEvent};
 use crate::media::images::ImageCache;
 use crate::prefs::DesktopPrefs;
-use crate::state::details::{DetailsState, FilterKind};
+use crate::state::details::{DetailsState, DetailsZone, FilterKind};
 use crate::state::home::{
     HomeCard, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SEARCH, TOP_SETTINGS,
 };
@@ -545,6 +545,52 @@ impl MovieBoxApp {
                 }
                 Screen::Details => {
                     if let Some(ds) = self.state.details.as_mut() {
+                        // Keyboard-only access to the buttons and filter pills above the list.
+                        if i.modifiers.is_none() {
+                            match ds.zone {
+                                DetailsZone::Buttons => {
+                                    if i.key_pressed(Key::ArrowLeft) {
+                                        ds.button_index = ds.button_index.saturating_sub(1);
+                                        return;
+                                    } else if i.key_pressed(Key::ArrowRight) {
+                                        ds.button_index = (ds.button_index + 1).min(3);
+                                        return;
+                                    } else if i.key_pressed(Key::ArrowDown) {
+                                        ds.zone = DetailsZone::Filters;
+                                        return;
+                                    } else if i.key_pressed(Key::Enter) {
+                                        intent = details_button_intent(ds);
+                                        return;
+                                    }
+                                }
+                                DetailsZone::Filters => {
+                                    if i.key_pressed(Key::ArrowLeft) {
+                                        ds.filter_index = ds.filter_index.saturating_sub(1);
+                                        return;
+                                    } else if i.key_pressed(Key::ArrowRight) {
+                                        ds.filter_index = (ds.filter_index + 1).min(2);
+                                        return;
+                                    } else if i.key_pressed(Key::ArrowUp) {
+                                        ds.zone = DetailsZone::Buttons;
+                                        return;
+                                    } else if i.key_pressed(Key::ArrowDown) {
+                                        ds.zone = DetailsZone::Streams;
+                                        ds.scroll_to_focus = true;
+                                        return;
+                                    } else if i.key_pressed(Key::Enter) {
+                                        let idx = ds.filter_index;
+                                        intent = details_filter_intent(ds, idx);
+                                        return;
+                                    }
+                                }
+                                DetailsZone::Streams => {
+                                    if i.key_pressed(Key::ArrowUp) && ds.stream_index == 0 {
+                                        ds.zone = DetailsZone::Filters;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                         let vis_len = ds.filtered_stream_indices().len();
                         if i.key_pressed(Key::ArrowDown) && vis_len > 0 {
                             ds.stream_index = (ds.stream_index + 1).min(vis_len - 1);
@@ -1219,4 +1265,42 @@ impl eframe::App for MovieBoxApp {
             self.apply_intent(ctx, ui_intent);
         }
     }
+}
+
+
+/// Action for the focused Play / Favorite / Download / Player button.
+fn details_button_intent(ds: &DetailsState) -> UiIntent {
+    match ds.button_index {
+        0 => ds
+            .selected_release()
+            .cloned()
+            .map(UiIntent::PlayRelease)
+            .unwrap_or(UiIntent::None),
+        1 => UiIntent::ToggleFavoriteCurrent,
+        2 => ds
+            .selected_release()
+            .cloned()
+            .map(UiIntent::DownloadRelease)
+            .unwrap_or(UiIntent::None),
+        3 => UiIntent::OpenModal(ActiveModal::PlayerPicker),
+        _ => UiIntent::None,
+    }
+}
+
+/// Cycles the Source / Quality / Language filter at `index` to its next value.
+fn details_filter_intent(ds: &DetailsState, index: usize) -> UiIntent {
+    let (kind, current) = match index {
+        0 => (FilterKind::Source, &ds.filter.source),
+        1 => (FilterKind::Quality, &ds.filter.quality),
+        _ => (FilterKind::Language, &ds.filter.language),
+    };
+    let options = ds.filter_options(kind);
+    if options.is_empty() {
+        return UiIntent::None;
+    }
+    let pos = options
+        .iter()
+        .position(|(v, _, _)| v == current)
+        .unwrap_or(0);
+    UiIntent::SetStreamFilter(kind, options[(pos + 1) % options.len()].0.clone())
 }

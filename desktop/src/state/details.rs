@@ -39,6 +39,18 @@ impl StreamFilter {
     }
 }
 
+/// Which part of the details screen the keyboard is driving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailsZone {
+    /// Play / Favorite / Download / Player buttons.
+    Buttons,
+    /// Source / Quality / Language filter pills.
+    Filters,
+    /// The stream list (default).
+    #[default]
+    Streams,
+}
+
 #[derive(Debug, Clone)]
 pub struct DetailsState {
     pub details: MediaDetails,
@@ -53,6 +65,8 @@ pub struct DetailsState {
     pub streams: Vec<Release>,
     pub subtitles: Vec<SubtitleOption>,
     pub button_index: usize,
+    pub zone: DetailsZone,
+    pub filter_index: usize,
     pub stream_index: usize,
     pub filter: StreamFilter,
     pub open_filter: Option<FilterKind>,
@@ -77,6 +91,8 @@ impl DetailsState {
             streams: Vec::new(),
             subtitles: Vec::new(),
             button_index: 0,
+            zone: DetailsZone::Streams,
+            filter_index: 0,
             stream_index: 0,
             filter: StreamFilter::default(),
             open_filter: None,

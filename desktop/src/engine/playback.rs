@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use moviebox_tui::download::{DownloadOutcome, DownloadProgress};
-use moviebox_tui::providers::addons::aggregator::aggregate_streams;
+use moviebox_tui::providers::addons::aggregator::aggregate_streams_detailed;
 use moviebox_tui::providers::models::{
     MediaDetails, PlaybackSource, ProviderError, ProviderKind, Release, ResolutionIntent,
     SubtitleOption,
@@ -74,7 +74,13 @@ pub async fn fetch_streams(
             let addons = tokio::task::spawn_blocking(moviebox_tui::config::load_addons)
                 .await
                 .unwrap_or_default();
-            let (rels, _blocked) = aggregate_streams(
+            if !addons.iter().any(|a| a.enabled && a.provides_stream) {
+                return Err(
+                    "No stream addons are enabled. Install one in Menu > Addons & Sources."
+                        .to_string(),
+                );
+            }
+            let agg = aggregate_streams_detailed(
                 &service.addon_client,
                 &addons,
                 subject_id,
@@ -83,7 +89,25 @@ pub async fn fetch_streams(
                 is_series,
             )
             .await;
-            rels
+            if agg.releases.is_empty() {
+                // Say why, instead of an empty list the user cannot act on.
+                let mut reasons: Vec<String> = agg
+                    .failed
+                    .iter()
+                    .map(|(name, reason)| format!("{name} ({reason})"))
+                    .collect();
+                reasons.extend(
+                    agg.blocked
+                        .iter()
+                        .map(|name| format!("{name} (no playable streams)")),
+                );
+                return Err(if reasons.is_empty() {
+                    "No addon returned streams for this title.".to_string()
+                } else {
+                    format!("No streams from: {}", reasons.join(", "))
+                });
+            }
+            agg.releases
         }
     };
 

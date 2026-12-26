@@ -2,11 +2,13 @@
 //! Poster left; title, metadata, description, Play / Favorite / Download / Player buttons,
 //! season / episode / language chips, Source / Quality / Language stream filters, and stream list.
 
-use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use moviebox_tui::providers::models::{ProviderKind, Release};
+use moviebox_tui::tui::widgets::extract_nuvio_badges;
 
 use crate::media::images::ImageCache;
 use crate::platform::format_bytes;
-use crate::state::details::{quality_bucket, FilterKind};
+use crate::state::details::{quality_bucket, DetailsZone, FilterKind};
 use crate::state::settings::ActiveModal;
 use crate::state::{AppState, UiIntent};
 use crate::ui::canvas::{Canvas, DESIGN_H, DESIGN_W};
@@ -67,10 +69,10 @@ pub fn render(
         painter,
         canvas.pos(600.0, 81.0),
         Align2::LEFT_CENTER,
-        "Left/Right episode  [ ] season  L language  S/Q/K filters  C clear  F fav  D download",
-        theme::font_regular(canvas.s(20.0)),
+        "Up/Down move   Enter select   Left/Right episode   [ ] season   L language   S/Q/K filters   C clear   F fav   D download",
+        theme::font_regular(canvas.s(19.0)),
         theme::TEXT_MUTED,
-        940.0,
+        1380.0,
     );
 
     if let Some(status) = &state.download_status {
@@ -213,8 +215,8 @@ pub fn render(
         let bw = if idx == 0 { 220.0 } else { 230.0 };
         let rect = canvas.rect(bx, btn_y, bw, btn_h);
         let resp = ui.interact(rect, ui.id().with(("det_btn", idx)), Sense::click());
-        let focused =
-            resp.hovered() || (det_state.button_index == idx && !det_state.loading_streams);
+        let focused = resp.hovered()
+            || (det_state.zone == DetailsZone::Buttons && det_state.button_index == idx);
         let fill = if *primary {
             theme::FOCUS_CYAN
         } else if focused {
@@ -227,8 +229,10 @@ pub fn render(
         } else {
             theme::TEXT_WHITE
         };
-        let stroke = if focused && !*primary {
-            Some((2.5, theme::FOCUS_CYAN))
+        let stroke = if focused && *primary {
+            Some((4.0, theme::TEXT_WHITE))
+        } else if focused {
+            Some((3.0, theme::FOCUS_CYAN))
         } else {
             Some((1.5, theme::LINE))
         };
@@ -366,97 +370,181 @@ pub fn render(
 
     // --- Stream Filter Bar (Source / Quality / Language) ---
     let filter_y = cur_y.max(640.0);
-    let filter_rect = canvas.rect(rx, filter_y, rw, 56.0);
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
-        ui.horizontal(|ui| {
-            for kind in [
-                FilterKind::Source,
-                FilterKind::Quality,
-                FilterKind::Language,
-            ] {
-                let current_val = match kind {
-                    FilterKind::Source => det_state.filter.source.as_deref(),
-                    FilterKind::Quality => det_state.filter.quality.as_deref(),
-                    FilterKind::Language => det_state.filter.language.as_deref(),
-                };
-                let label = match current_val {
-                    Some(v) => format!("{}: {v}", kind.label()),
-                    None => format!("{}: All", kind.label()),
-                };
-                let is_open = det_state.open_filter == Some(kind);
-                let btn = egui::Button::new(
-                    egui::RichText::new(label)
-                        .font(theme::font_medium(canvas.s(21.0)))
-                        .color(if current_val.is_some() || is_open {
-                            theme::FOCUS_CYAN
-                        } else {
-                            theme::TEXT_WHITE
-                        }),
-                )
-                .fill(theme::PANEL)
-                .stroke(egui::Stroke::new(
-                    1.5_f32,
-                    if is_open {
-                        theme::FOCUS_CYAN
-                    } else {
-                        theme::LINE
-                    },
-                ))
-                .corner_radius(canvas.radius(10.0));
-                if ui.add(btn).clicked() {
-                    if let Some(ds) = state.details.as_mut() {
-                        ds.open_filter = if ds.open_filter == Some(kind) {
-                            None
-                        } else {
-                            Some(kind)
-                        };
-                    }
-                }
-            }
-            if det_state.filter.is_active() {
-                let clr = egui::Button::new(
-                    egui::RichText::new("Clear")
-                        .font(theme::font_medium(canvas.s(20.0)))
-                        .color(theme::TEXT_MUTED),
-                )
-                .fill(theme::CHIP)
-                .corner_radius(canvas.radius(10.0));
-                if ui.add(clr).clicked() {
-                    intent = UiIntent::ClearStreamFilters;
-                }
-            }
-        });
-    });
+    {
+        let mut px = rx;
+        for (fi, kind) in [
+            FilterKind::Source,
+            FilterKind::Quality,
+            FilterKind::Language,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let current_val = match kind {
+                FilterKind::Source => det_state.filter.source.as_deref(),
+                FilterKind::Quality => det_state.filter.quality.as_deref(),
+                FilterKind::Language => det_state.filter.language.as_deref(),
+            };
+            let caption = kind.label().to_string();
+            let value_text = current_val.unwrap_or("All").to_string();
+            let narrowed = current_val.is_some();
+            let is_open = det_state.open_filter == Some(kind);
+            let kb_focus = det_state.zone == DetailsZone::Filters && det_state.filter_index == fi;
 
-    // Expanded filter option strip when a filter pill is open
-    let mut list_y = filter_y + 66.0;
+            let cap_font = theme::font_regular(canvas.s(21.0));
+            let val_font = theme::font_bold(canvas.s(23.0));
+            let cap_w = text_width(painter, canvas, &caption, cap_font.clone());
+            let val_w = text_width(painter, canvas, &value_text, val_font.clone()).min(260.0);
+            let w = 24.0 + cap_w + 14.0 + val_w + 18.0 + 22.0 + 20.0;
+            let rect = canvas.rect(px, filter_y, w, 56.0);
+            let resp = ui.interact(rect, ui.id().with(("det_filter", fi)), Sense::click());
+            let hot = resp.hovered() || kb_focus || is_open;
+
+            let fill = if narrowed {
+                Color32::from_rgb(0x0C, 0x2A, 0x33)
+            } else if hot {
+                theme::TAB_ACTIVE
+            } else {
+                theme::CHIP
+            };
+            let stroke = if hot || narrowed {
+                (if kb_focus { 3.5 } else { 2.0 }, theme::FOCUS_CYAN)
+            } else {
+                (1.5, theme::LINE)
+            };
+            canvas.draw_panel(painter, rect, 28.0, fill, Some(stroke));
+            canvas.draw_text_ellipsis(
+                painter,
+                Pos2::new(rect.min.x + canvas.s(24.0), rect.center().y),
+                Align2::LEFT_CENTER,
+                &caption,
+                cap_font,
+                theme::TEXT_MUTED,
+                cap_w + 4.0,
+            );
+            canvas.draw_text_ellipsis(
+                painter,
+                Pos2::new(rect.min.x + canvas.s(24.0 + cap_w + 14.0), rect.center().y),
+                Align2::LEFT_CENTER,
+                &value_text,
+                val_font,
+                if narrowed {
+                    theme::FOCUS_CYAN
+                } else {
+                    theme::TEXT_WHITE
+                },
+                val_w + 4.0,
+            );
+            draw_caret(
+                painter,
+                Pos2::new(rect.max.x - canvas.s(30.0), rect.center().y),
+                canvas.s(7.0),
+                is_open,
+                if hot {
+                    theme::FOCUS_CYAN
+                } else {
+                    theme::TEXT_MUTED
+                },
+            );
+            if resp.clicked() {
+                if let Some(ds) = state.details.as_mut() {
+                    ds.zone = DetailsZone::Filters;
+                    ds.filter_index = fi;
+                    ds.open_filter = if ds.open_filter == Some(kind) {
+                        None
+                    } else {
+                        Some(kind)
+                    };
+                }
+            }
+            px += w + 14.0;
+        }
+
+        if det_state.filter.is_active() {
+            let font = theme::font_medium(canvas.s(21.0));
+            let tw = text_width(painter, canvas, "Clear filters", font.clone());
+            let w = tw + 44.0;
+            let rect = canvas.rect(px, filter_y, w, 56.0);
+            let resp = ui.interact(rect, ui.id().with("det_filter_clear"), Sense::click());
+            canvas.draw_panel(
+                painter,
+                rect,
+                28.0,
+                if resp.hovered() {
+                    theme::TAB_ACTIVE
+                } else {
+                    egui::Color32::TRANSPARENT
+                },
+                Some((1.5, theme::LINE)),
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Clear filters",
+                font,
+                theme::TEXT_MUTED,
+            );
+            if resp.clicked() {
+                intent = UiIntent::ClearStreamFilters;
+            }
+        }
+    }
+
+    // Expanded option strip when a filter pill is open
+    let mut list_y = filter_y + 70.0;
     if let Some(open_kind) = det_state.open_filter {
         let opts = det_state.filter_options(open_kind);
-        let opt_rect = canvas.rect(rx, list_y, rw, 52.0);
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(opt_rect), |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("det_filter_opts")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (val, label, count) in opts {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(format!("{label} ({count})"))
-                                    .font(theme::font_regular(canvas.s(20.0)))
-                                    .color(theme::TEXT_WHITE),
-                            )
-                            .fill(theme::CHIP)
-                            .corner_radius(canvas.radius(10.0));
-                            if ui.add(btn).clicked() {
-                                intent = UiIntent::SetStreamFilter(open_kind, val);
-                                if let Some(ds) = state.details.as_mut() {
-                                    ds.open_filter = None;
-                                }
-                            }
-                        }
-                    });
-                });
-        });
-        list_y += 58.0;
+        let current = match open_kind {
+            FilterKind::Source => det_state.filter.source.clone(),
+            FilterKind::Quality => det_state.filter.quality.clone(),
+            FilterKind::Language => det_state.filter.language.clone(),
+        };
+        let strip = canvas.rect(rx, list_y, rw, 52.0);
+        let strip_painter = painter.with_clip_rect(strip.expand(canvas.s(3.0)));
+        let font = theme::font_medium(canvas.s(21.0));
+        let mut ox = rx;
+        for (oi, (val, label, count)) in opts.into_iter().enumerate() {
+            let text = format!("{label}  {count}");
+            let w = text_width(painter, canvas, &text, font.clone()) + 40.0;
+            if ox + w > rx + rw {
+                break;
+            }
+            let rect = canvas.rect(ox, list_y, w, 52.0);
+            let resp = ui.interact(rect, ui.id().with(("det_filter_opt", oi)), Sense::click());
+            let active = val == current;
+            canvas.draw_panel(
+                &strip_painter,
+                rect,
+                26.0,
+                if active {
+                    theme::FOCUS_CYAN
+                } else if resp.hovered() {
+                    theme::TAB_ACTIVE
+                } else {
+                    theme::CHIP
+                },
+                Some((1.5, if active { theme::FOCUS_CYAN } else { theme::LINE })),
+            );
+            strip_painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                &text,
+                font.clone(),
+                if active {
+                    theme::BG_BLACK
+                } else {
+                    theme::TEXT_WHITE
+                },
+            );
+            if resp.clicked() {
+                intent = UiIntent::SetStreamFilter(open_kind, val);
+                if let Some(ds) = state.details.as_mut() {
+                    ds.open_filter = None;
+                }
+            }
+            ox += w + 12.0;
+        }
+        list_y += 66.0;
     }
 
     // --- Stream List ---
@@ -510,7 +598,7 @@ pub fn render(
                         continue;
                     };
                     let selected = vis_idx == det_state.stream_index;
-                    let row_h = canvas.s(86.0);
+                    let row_h = canvas.s(112.0);
                     let (row_rect, resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), row_h),
                         Sense::click(),
@@ -534,49 +622,71 @@ pub fn render(
                     let q_rect = Rect::from_min_size(
                         Pos2::new(
                             row_rect.min.x + canvas.s(18.0),
-                            row_rect.center().y - canvas.s(20.0),
+                            row_rect.center().y - canvas.s(22.0),
                         ),
-                        Vec2::new(canvas.s(110.0), canvas.s(40.0)),
+                        Vec2::new(canvas.s(110.0), canvas.s(44.0)),
                     );
-                    canvas.draw_panel(p, q_rect, 8.0, theme::TAB_ACTIVE, None);
+                    canvas.draw_panel(p, q_rect, 10.0, theme::TAB_ACTIVE, None);
                     p.text(
                         q_rect.center(),
                         Align2::CENTER_CENTER,
                         &q_text,
-                        theme::font_bold(canvas.s(21.0)),
+                        theme::font_bold(canvas.s(22.0)),
                         theme::FOCUS_CYAN,
                     );
 
-                    // Source + filename + metadata
-                    let tx = q_rect.max.x + canvas.s(20.0);
+                    // Line 1: source + size. Line 2: tag chips. Line 3: file name.
+                    let tx = q_rect.max.x + canvas.s(22.0);
+                    let avail = (row_rect.width() / canvas.scale) - 350.0;
                     let mut meta = vec![rel.source_label().to_string()];
                     if let Some(sz) = rel.size_bytes.filter(|&b| b > 0) {
                         meta.push(format_bytes(sz));
                     }
-                    if let Some(codec) = rel.codec.as_deref().filter(|s| !s.is_empty()) {
-                        meta.push(codec.to_string());
-                    }
-                    if let Some(lang) = rel.language.as_deref().filter(|s| !s.is_empty()) {
-                        meta.push(lang.to_string());
+                    canvas.draw_text_ellipsis(
+                        p,
+                        Pos2::new(tx, row_rect.min.y + canvas.s(24.0)),
+                        Align2::LEFT_CENTER,
+                        &meta.join("  •  "),
+                        theme::font_bold(canvas.s(24.0)),
+                        theme::TEXT_WHITE,
+                        avail,
+                    );
+
+                    let mut cx = tx;
+                    let chip_y = row_rect.min.y + canvas.s(58.0);
+                    let chip_font = theme::font_bold(canvas.s(17.0));
+                    for (text, color) in stream_chips(rel) {
+                        let cw = p
+                            .layout_no_wrap(text.clone(), chip_font.clone(), Color32::WHITE)
+                            .size()
+                            .x
+                            + canvas.s(22.0);
+                        if cx + cw > tx + canvas.s(avail) {
+                            break;
+                        }
+                        let chip = Rect::from_min_size(
+                            Pos2::new(cx, chip_y - canvas.s(15.0)),
+                            Vec2::new(cw, canvas.s(30.0)),
+                        );
+                        canvas.draw_panel(p, chip, 8.0, color, None);
+                        p.text(
+                            chip.center(),
+                            Align2::CENTER_CENTER,
+                            &text,
+                            chip_font.clone(),
+                            theme::TEXT_WHITE,
+                        );
+                        cx += cw + canvas.s(8.0);
                     }
 
                     canvas.draw_text_ellipsis(
                         p,
-                        Pos2::new(tx, row_rect.min.y + canvas.s(26.0)),
-                        Align2::LEFT_CENTER,
-                        &meta.join("  •  "),
-                        theme::font_bold(canvas.s(23.0)),
-                        theme::TEXT_WHITE,
-                        (row_rect.width() / canvas.scale) - 340.0,
-                    );
-                    canvas.draw_text_ellipsis(
-                        p,
-                        Pos2::new(tx, row_rect.min.y + canvas.s(58.0)),
+                        Pos2::new(tx, row_rect.min.y + canvas.s(92.0)),
                         Align2::LEFT_CENTER,
                         &rel.filename,
                         theme::font_regular(canvas.s(19.0)),
                         theme::TEXT_MUTED,
-                        (row_rect.width() / canvas.scale) - 340.0,
+                        avail,
                     );
 
                     // Right-side Download button
@@ -595,13 +705,20 @@ pub fn render(
                     canvas.draw_panel(
                         p,
                         dl_rect,
-                        10.0,
+                        22.0,
                         if dl_resp.hovered() {
                             theme::TAB_ACTIVE
                         } else {
                             theme::CHIP
                         },
-                        Some((1.5, theme::LINE)),
+                        Some((
+                            1.5,
+                            if dl_resp.hovered() {
+                                theme::FOCUS_CYAN
+                            } else {
+                                theme::LINE
+                            },
+                        )),
                     );
                     p.text(
                         dl_rect.center(),
@@ -616,6 +733,7 @@ pub fn render(
                     } else if resp.clicked() {
                         if let Some(ds) = state.details.as_mut() {
                             ds.stream_index = vis_idx;
+                            ds.zone = DetailsZone::Streams;
                         }
                         intent = UiIntent::PlayRelease(rel.clone());
                     }
@@ -633,4 +751,94 @@ pub fn render(
     });
 
     intent
+}
+
+/// Width of `text` in design-canvas units (fonts passed in are already scaled).
+fn text_width(painter: &Painter, canvas: &Canvas, text: &str, font: FontId) -> f32 {
+    painter
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+        .size()
+        .x
+        / canvas.scale.max(0.01)
+}
+
+/// Small filled dropdown triangle (down when closed, up when open).
+fn draw_caret(painter: &Painter, center: Pos2, r: f32, open: bool, color: Color32) {
+    let pts = if open {
+        vec![
+            center + Vec2::new(-r, r * 0.5),
+            center + Vec2::new(r, r * 0.5),
+            center + Vec2::new(0.0, -r * 0.7),
+        ]
+    } else {
+        vec![
+            center + Vec2::new(-r, -r * 0.5),
+            center + Vec2::new(r, -r * 0.5),
+            center + Vec2::new(0.0, r * 0.7),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Short provider tag shown first on every stream row (like the TV app's tags).
+fn provider_tag(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::MovieBox => "MB",
+        ProviderKind::FourKHdHub => "4KHD",
+        ProviderKind::BdixCircleFtp => "CFTP",
+        ProviderKind::BdixDhakaFlix => "DFLIX",
+        ProviderKind::Addons => "ADDON",
+        ProviderKind::Dramachi => "DRAMA",
+        ProviderKind::MxPlayer => "MX",
+    }
+}
+
+/// Tag chips for a stream: provider, torrent/cached, codec, source, HDR, audio, language.
+fn stream_chips(rel: &Release) -> Vec<(String, Color32)> {
+    let b = extract_nuvio_badges(rel);
+    let mut out: Vec<(String, Color32)> = Vec::new();
+
+    out.push((
+        provider_tag(rel.provider).to_string(),
+        Color32::from_rgb(0x0E, 0x5A, 0x6B),
+    ));
+    if rel.source_label().to_ascii_lowercase().contains("torrent") {
+        out.push(("TORRENT".into(), Color32::from_rgb(0x7A, 0x3B, 0x0E)));
+    }
+    if b.cached {
+        out.push(("CACHED".into(), Color32::from_rgb(0x14, 0x65, 0x3A)));
+    }
+    if let Some(w) = b.warning {
+        out.push((w.to_string(), Color32::from_rgb(0xB0, 0x1E, 0x2B)));
+    }
+    if let Some(c) = b.codec {
+        out.push((c.to_string(), Color32::from_rgb(0x5B, 0x2A, 0x9E)));
+    }
+    if let Some(s) = b.source {
+        out.push((s.to_string(), Color32::from_rgb(0x17, 0x40, 0x6F)));
+    }
+    if let Some(h) = b.hdr {
+        out.push((h.to_string(), Color32::from_rgb(0x7A, 0x4A, 0x0E)));
+    }
+    if let Some(a) = b.audio {
+        let text = match b.channels {
+            Some(ch) => format!("{a} {ch}"),
+            None => a.to_string(),
+        };
+        out.push((text, Color32::from_rgb(0x2A, 0x4A, 0x66)));
+    }
+    if let Some(bd) = b.bit_depth {
+        out.push((bd.to_string(), Color32::from_rgb(0x2E, 0x2E, 0x38)));
+    }
+    if let Some(l) = b.language.as_deref() {
+        let short: String = l.chars().take(18).collect();
+        out.push((short, Color32::from_rgb(0x2E, 0x2E, 0x38)));
+    }
+    if rel
+        .direct_url()
+        .is_some_and(|u| u.to_ascii_lowercase().starts_with("https://"))
+    {
+        out.push(("HTTPS".into(), Color32::from_rgb(0x14, 0x4D, 0x30)));
+    }
+    out
 }

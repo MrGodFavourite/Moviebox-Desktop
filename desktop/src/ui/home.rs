@@ -501,50 +501,74 @@ fn draw_bottom_bar(painter: &Painter, canvas: &Canvas, state: &AppState) {
     }
 
     // Desktop key hints on the right (never TV "OK / MENU" labels).
-    let hints: [(&str, &str, f32); 4] = [
-        ("Enter", "Open", 205.0),
-        ("M / /", "Menu", 215.0),
-        ("Ctrl+T", "Live TV", 235.0),
-        ("F11", "Fullscreen", 250.0),
-    ];
+    draw_key_hints(
+        painter,
+        canvas,
+        &[
+            ("Enter", "Open"),
+            ("M", "Menu"),
+            ("Ctrl+T", "Live TV"),
+            ("F11", "Fullscreen"),
+        ],
+        DESIGN_W - 68.0,
+        center_y,
+    );
+}
 
-    let mut right_x = DESIGN_W - 68.0;
-    for &(key, label, width_design) in hints.iter().rev() {
-        let x = right_x - width_design;
-        let pill = canvas.rect(x, 1355.0, width_design, 66.0);
+/// Right-aligned row of key-cap hints. Pill widths come from the measured text, so
+/// labels never collide with their key caps or overflow the pill.
+pub fn draw_key_hints(
+    painter: &Painter,
+    canvas: &Canvas,
+    hints: &[(&str, &str)],
+    right_edge: f32,
+    center_y: f32,
+) {
+    let key_font = theme::font_bold(canvas.s(20.0));
+    let label_font = theme::font_medium(canvas.s(24.0));
+    let measure = |text: &str, font: &egui::FontId| -> f32 {
+        painter
+            .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT_WHITE)
+            .size()
+            .x
+            / canvas.scale.max(0.01)
+    };
+
+    let pill_h = 58.0;
+    let gap = 16.0;
+    let mut right_x = right_edge;
+    for &(key, label) in hints.iter().rev() {
+        let key_w = measure(key, &key_font) + 26.0;
+        let label_w = measure(label, &label_font);
+        let pill_w = 14.0 + key_w + 14.0 + label_w + 24.0;
+        let x = right_x - pill_w;
+        let cy_design = (center_y - canvas.origin.y) / canvas.scale;
+        let pill = canvas.rect(x, cy_design - pill_h * 0.5, pill_w, pill_h);
         canvas.draw_panel(
             painter,
             pill,
-            33.0,
+            pill_h * 0.5,
             theme::HINT_BG,
-            Some((2.0, theme::LINE)),
+            Some((1.5, theme::LINE)),
         );
 
-        let key_w = (key.chars().count() as f32) * 16.0 + 22.0;
-        let key_rect = canvas.rect(x + 22.0, 1370.0, key_w, 36.0);
-        canvas.draw_panel(
-            painter,
-            key_rect,
-            6.0,
-            egui::Color32::TRANSPARENT,
-            Some((2.0, theme::TEXT_DIM)),
-        );
+        let key_rect = canvas.rect(x + 14.0, cy_design - 20.0, key_w, 40.0);
+        canvas.draw_panel(painter, key_rect, 10.0, theme::TAB_ACTIVE, None);
         painter.text(
             key_rect.center(),
             Align2::CENTER_CENTER,
             key,
-            theme::font_bold(canvas.s(20.0)),
-            theme::TEXT_MUTED,
+            key_font.clone(),
+            theme::TEXT_WHITE,
         );
-
         painter.text(
             Pos2::new(key_rect.max.x + canvas.s(14.0), pill.center().y),
             Align2::LEFT_CENTER,
             label,
-            theme::font_regular(canvas.s(26.0)),
-            theme::TEXT_WHITE,
+            label_font.clone(),
+            theme::TEXT_MUTED,
         );
 
-        right_x = x - 20.0;
+        right_x = x - gap;
     }
 }
