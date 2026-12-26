@@ -377,7 +377,7 @@ pub fn render(
                 )
                 .fill(theme::PANEL)
                 .stroke(egui::Stroke::new(
-                    1.5,
+                    1.5_f32,
                     if is_open {
                         theme::FOCUS_CYAN
                     } else {

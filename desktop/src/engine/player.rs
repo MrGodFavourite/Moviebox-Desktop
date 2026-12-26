@@ -36,6 +36,7 @@ pub fn detected_player_choices() -> Vec<(String, String)> {
     choices
 }
 
+#[cfg(not(target_os = "windows"))]
 fn which_exists(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;

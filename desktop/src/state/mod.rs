@@ -78,7 +78,6 @@ pub enum UiIntent {
     SelectLiveTvCountry(String, String, String),
     PlayLiveChannel(LiveChannel),
     ToggleLiveFavorite(LiveChannel),
-    RefreshLiveChannels,
     // Settings / Addons / Services actions
     SavePlayerChoice(String, String),
     SaveDownloadDir(String),

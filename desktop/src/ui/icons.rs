@@ -48,17 +48,6 @@ pub fn draw_back_arrow(painter: &Painter, center: Pos2, size: f32, color: Color3
     painter.line_segment([left, bottom], stroke);
 }
 
-/// Play triangle centered at `center`.
-pub fn draw_play(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let r = size * 0.36;
-    let pts = vec![
-        Pos2::new(center.x - r * 0.65, center.y - r),
-        Pos2::new(center.x + r, center.y),
-        Pos2::new(center.x - r * 0.65, center.y + r),
-    ];
-    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
 /// Compass / Browse circle icon.
 pub fn draw_browse(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new((size * 0.09).max(1.4), color);

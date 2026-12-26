@@ -48,7 +48,8 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-pub fn hex_to_base64url(hex_str: &str) -> Option<String> {
+#[cfg(test)]
+fn hex_to_base64url(hex_str: &str) -> Option<String> {
     let bytes = decode_hex_16(hex_str)?;
     Some(URL_SAFE_NO_PAD.encode(bytes))
 }

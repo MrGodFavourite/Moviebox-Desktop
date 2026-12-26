@@ -249,22 +249,6 @@ impl HomeState {
         }
     }
 
-    pub fn scroll_focused_row(&mut self, delta_steps: i32) {
-        let rows = self.visible_rows();
-        let row_idx = self.focused_row.unwrap_or(0);
-        let Some(row) = rows.get(row_idx) else {
-            return;
-        };
-        if row.cards.is_empty() {
-            return;
-        }
-        self.focused_row = Some(row_idx);
-        let cur = self.col_for(row.kind, row.cards.len()) as i32;
-        let max_idx = (row.cards.len() - 1) as i32;
-        let next = (cur + delta_steps).clamp(0, max_idx) as usize;
-        self.row_cols.insert(row.kind, next);
-    }
-
     pub fn select_card(&mut self, row_idx: usize, kind: RowKind, col: usize) {
         self.focused_row = Some(row_idx);
         self.row_cols.insert(kind, col);

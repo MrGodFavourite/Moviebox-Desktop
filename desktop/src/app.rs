@@ -792,14 +792,6 @@ impl MovieBoxApp {
                     self.state.livetv.favorite_keys.clone(),
                 ));
             }
-            UiIntent::RefreshLiveChannels => {
-                self.state.livetv.loading = true;
-                self.live_req = self.new_req();
-                self.engine.send(EngineCommand::FetchLiveChannels {
-                    req: self.live_req,
-                    country_code: self.state.livetv.country_code.clone(),
-                });
-            }
             UiIntent::SavePlayerChoice(player_id, custom_cmd) => {
                 self.state.prefs.set_str("player_id", player_id);
                 self.state.prefs.set_str("custom_player_cmd", custom_cmd);

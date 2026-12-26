@@ -4,16 +4,6 @@
 use moviebox_tui::providers::models::{MediaDetails, Release, SubtitleOption};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DetailsZone {
-    Buttons,
-    Seasons,
-    Episodes,
-    Languages,
-    Filters,
-    Streams,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
     Source,
     Quality,
@@ -62,7 +52,6 @@ pub struct DetailsState {
     pub language_index: usize,
     pub streams: Vec<Release>,
     pub subtitles: Vec<SubtitleOption>,
-    pub zone: DetailsZone,
     pub button_index: usize,
     pub stream_index: usize,
     pub filter: StreamFilter,
@@ -88,7 +77,6 @@ impl DetailsState {
             language_index: 0,
             streams: Vec::new(),
             subtitles: Vec::new(),
-            zone: DetailsZone::Buttons,
             button_index: 0,
             stream_index: 0,
             filter: StreamFilter::default(),

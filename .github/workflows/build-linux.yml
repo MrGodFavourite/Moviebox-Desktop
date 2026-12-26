@@ -64,7 +64,7 @@ jobs:
             libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
 
       - name: Run native desktop Rust tests and clippy
-        if: inputs.run_tests != false
+        if: github.event_name == 'push' || inputs.run_tests
         working-directory: desktop
         run: |
           cargo test
@@ -139,7 +139,7 @@ jobs:
           rustc --version
 
       - name: Run native desktop Rust tests (Windows)
-        if: inputs.run_tests != false
+        if: github.event_name == 'push' || inputs.run_tests
         shell: pwsh
         working-directory: desktop
         run: cargo test

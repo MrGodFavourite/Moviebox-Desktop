@@ -167,7 +167,7 @@ pub fn render(
                         )
                         .fill(if active { theme::LIVE_RED } else { theme::CHIP })
                         .stroke(egui::Stroke::new(
-                            if active { 2.5 } else { 1.5 },
+                            if active { 2.5_f32 } else { 1.5_f32 },
                             if active {
                                 theme::TEXT_WHITE
                             } else {

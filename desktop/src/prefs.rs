@@ -4,7 +4,7 @@
 //! when saving so existing user preferences are never lost.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -40,10 +40,6 @@ impl DesktopPrefs {
             path: Some(path),
             data,
         }
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 
     pub fn get_str(&self, key: &str) -> Option<&str> {

@@ -17,7 +17,6 @@ pub struct LiveTvState {
     pub search_query: String,
     pub focused_index: usize,
     pub loading: bool,
-    pub status: Option<String>,
     pub error: Option<String>,
     pub scroll_to_focus: bool,
 }
@@ -37,7 +36,6 @@ impl Default for LiveTvState {
             search_query: String::new(),
             focused_index: 0,
             loading: false,
-            status: None,
             error: None,
             scroll_to_focus: false,
         }
