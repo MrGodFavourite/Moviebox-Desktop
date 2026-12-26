@@ -1,9 +1,17 @@
 //! Settings, Addons, Player Picker, DoH, Download Folder, Backup, Updater, and Diagnostics modal state.
 
 use moviebox_tui::providers::addons::models::InstalledAddon;
+use moviebox_tui::providers::models::Release;
 
+use crate::livetv::models::LiveChannel;
 use crate::platform::StorageChoice;
 use crate::services::updater::ReleaseInfo;
+
+#[derive(Debug, Clone)]
+pub enum PendingPlayback {
+    Release(Release),
+    LiveChannel(LiveChannel),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveModal {
@@ -12,6 +20,7 @@ pub enum ActiveModal {
     Settings,
     Addons,
     PlayerPicker,
+    AskPlayer,
     DownloadFolder,
     DohSettings,
     History,
@@ -39,6 +48,7 @@ pub struct ModalsState {
     pub selected_player: String,
     pub custom_player_cmd: String,
     pub detected_players: Vec<(String, String)>,
+    pub pending_playback: Option<PendingPlayback>,
     // Download folder
     pub storage_choices: Vec<StorageChoice>,
     pub custom_download_dir: String,

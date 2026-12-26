@@ -603,6 +603,7 @@ async fn handle_command(
                             tracker: Some((prov, &details.id.value, season, episode)),
                             max_height: source.max_height,
                             title: &details.title,
+                            is_live: false,
                         };
                         player::launch_media(&prefs, &req)
                     })
@@ -926,6 +927,7 @@ async fn handle_command(
                     tracker: None,
                     max_height: None,
                     title: &title,
+                    is_live: true,
                 };
                 player::launch_media(&prefs, &req)
             })

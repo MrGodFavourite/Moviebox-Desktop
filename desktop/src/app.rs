@@ -785,6 +785,7 @@ impl MovieBoxApp {
                     self.engine.send(EngineCommand::StopAddonWebServer);
                 }
                 self.state.modals.pending_confirm = None;
+                self.state.modals.pending_playback = None;
                 self.state.modals.active = ActiveModal::None;
             }
             UiIntent::ToggleFullscreen => {
@@ -835,26 +836,20 @@ impl MovieBoxApp {
                 }
             }
             UiIntent::PlayRelease(release) => {
-                if self.state.details.is_none() || !self.claim_playback() {
+                if self.state.details.is_none() {
                     return;
                 }
-                if let Some(ds) = self.state.details.as_mut() {
-                    ds.resolving_playback = true;
-                    let details = ds.details.clone();
-                    let subs = ds.subtitles.clone();
-                    let s = ds.current_season_number();
-                    let e = ds.current_episode_number();
-                    self.state
-                        .show_toast("Resolving stream & starting player...");
-                    self.engine.send(EngineCommand::PlayRelease {
-                        details,
-                        release,
-                        subtitles: subs,
-                        season: s,
-                        episode: e,
-                        prefs: self.state.prefs.clone(),
-                    });
+                if self.state.prefs.player_id().trim().eq_ignore_ascii_case("ask") {
+                    self.state.modals.pending_playback =
+                        Some(crate::state::settings::PendingPlayback::Release(release));
+                    if self.state.modals.detected_players.is_empty() {
+                        self.engine.send(EngineCommand::LoadStorageAndPlayers);
+                    }
+                    self.state.modals.active = ActiveModal::AskPlayer;
+                    return;
                 }
+                let prefs = self.state.prefs.clone();
+                self.dispatch_play_release(release, prefs);
             }
             UiIntent::DownloadRelease(mut release) => {
                 if self.state.download_status.is_some() {
@@ -904,15 +899,17 @@ impl MovieBoxApp {
                 });
             }
             UiIntent::PlayLiveChannel(channel) => {
-                if !self.claim_playback() {
+                if self.state.prefs.player_id().trim().eq_ignore_ascii_case("ask") {
+                    self.state.modals.pending_playback =
+                        Some(crate::state::settings::PendingPlayback::LiveChannel(channel));
+                    if self.state.modals.detected_players.is_empty() {
+                        self.engine.send(EngineCommand::LoadStorageAndPlayers);
+                    }
+                    self.state.modals.active = ActiveModal::AskPlayer;
                     return;
                 }
-                self.state
-                    .show_toast(format!("Starting {}...", channel.name));
-                self.engine.send(EngineCommand::PlayLiveChannel {
-                    channel,
-                    prefs: self.state.prefs.clone(),
-                });
+                let prefs = self.state.prefs.clone();
+                self.dispatch_play_live_channel(channel, prefs);
             }
             UiIntent::ToggleLiveFavorite(ch) => {
                 let key = ch.identity_key();
@@ -930,6 +927,20 @@ impl MovieBoxApp {
                 self.state.prefs.set_str("custom_player_cmd", custom_cmd);
                 self.state.modals.active = ActiveModal::None;
                 self.state.show_toast("Player preference saved.");
+            }
+            UiIntent::ConfirmAskPlayer(player_id) => {
+                self.state.modals.active = ActiveModal::None;
+                if let Some(pending) = self.state.modals.pending_playback.take() {
+                    let one_shot_prefs = self.state.prefs.with_player_override(player_id);
+                    match pending {
+                        crate::state::settings::PendingPlayback::Release(release) => {
+                            self.dispatch_play_release(release, one_shot_prefs);
+                        }
+                        crate::state::settings::PendingPlayback::LiveChannel(channel) => {
+                            self.dispatch_play_live_channel(channel, one_shot_prefs);
+                        }
+                    }
+                }
             }
             UiIntent::SaveDownloadDir(dir) => {
                 self.state.prefs.set_str("download_dir", dir);
@@ -1032,6 +1043,49 @@ impl MovieBoxApp {
                     .send(EngineCommand::SaveConfig(self.state.config.clone()));
             }
         }
+    }
+
+    fn dispatch_play_release(
+        &mut self,
+        release: moviebox_tui::providers::models::Release,
+        prefs: crate::prefs::DesktopPrefs,
+    ) {
+        if self.state.details.is_none() || !self.claim_playback() {
+            return;
+        }
+        if let Some(ds) = self.state.details.as_mut() {
+            ds.resolving_playback = true;
+            let details = ds.details.clone();
+            let subs = ds.subtitles.clone();
+            let s = ds.current_season_number();
+            let e = ds.current_episode_number();
+            self.state
+                .show_toast("Resolving stream & starting player...");
+            self.engine.send(EngineCommand::PlayRelease {
+                details,
+                release,
+                subtitles: subs,
+                season: s,
+                episode: e,
+                prefs,
+            });
+        }
+    }
+
+    fn dispatch_play_live_channel(
+        &mut self,
+        channel: crate::livetv::models::LiveChannel,
+        prefs: crate::prefs::DesktopPrefs,
+    ) {
+        if !self.claim_playback() {
+            return;
+        }
+        self.state
+            .show_toast(format!("Starting {}...", channel.name));
+        self.engine.send(EngineCommand::PlayLiveChannel {
+            channel,
+            prefs,
+        });
     }
 
     fn open_details_for_card(&mut self, card: HomeCard) {

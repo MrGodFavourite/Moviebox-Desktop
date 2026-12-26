@@ -16,6 +16,26 @@ fn load_app_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
 }
 
+/// Initializes desktop DNS/DoH environment flags once at single-threaded startup
+/// so `moviebox_tui::net` uses public DNS primary and honors saved DoH settings.
+fn init_desktop_network_env() {
+    let saved_prefs = prefs::DesktopPrefs::load_default();
+    let doh_provider = saved_prefs.doh_provider().trim();
+    let doh_custom = saved_prefs.doh_custom_url().trim();
+    livetv::doh::set_active(doh_provider, doh_custom);
+
+    // SAFETY: Called once on the main thread at process startup before spawning any threads.
+    unsafe {
+        if std::env::var_os("MOVIEBOX_DESKTOP").is_none() {
+            std::env::set_var("MOVIEBOX_DESKTOP", "1");
+        }
+        if std::env::var_os("MOVIEBOX_DOH").is_none() && !doh_provider.is_empty() {
+            let val = if livetv::doh::is_active() { "1" } else { "0" };
+            std::env::set_var("MOVIEBOX_DOH", val);
+        }
+    }
+}
+
 /// Headless phone-pairing server: prints the one-time URL and waits for one install.
 fn run_addons_web() {
     let Ok(rt) = tokio::runtime::Runtime::new() else {
@@ -43,6 +63,7 @@ fn run_addons_web() {
 
 fn main() -> eframe::Result<()> {
     moviebox_tui::net::init_tls();
+    init_desktop_network_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if let Some(pos) = args.iter().position(|a| a == "--proxy-for-vlc") {

@@ -26,6 +26,8 @@ pub struct LiveChannel {
     #[serde(default)]
     pub clearkey_key: Option<String>,
     #[serde(default)]
+    pub clearkey_raw: Option<String>,
+    #[serde(default)]
     pub clearkey_license_url: Option<String>,
     #[serde(default)]
     pub is_kids: bool,
@@ -43,13 +45,18 @@ impl LiveChannel {
     pub fn needs_proxy(&self) -> bool {
         if !self.headers.is_empty()
             || self.clearkey_kid.is_some()
+            || self.clearkey_raw.is_some()
             || self.clearkey_license_url.is_some()
             || self.is_jiotv
+            || crate::livetv::doh::is_active()
         {
             return true;
         }
         let lower = self.stream_url.to_ascii_lowercase();
-        lower.contains("jio.com") || lower.contains("bpk-tv")
+        lower.contains("jio.com")
+            || lower.contains("bpk-tv")
+            || lower.contains(".mpd")
+            || lower.contains("sonyliv.com")
     }
 }
 
@@ -162,19 +169,19 @@ pub fn default_countries() -> Vec<CountryItem> {
             flag: "JP".to_string(),
         },
         CountryItem {
-            code: "KR".to_string(),
-            name: "South Korea".to_string(),
-            flag: "KR".to_string(),
+            code: "BR".to_string(),
+            name: "Brazil".to_string(),
+            flag: "BR".to_string(),
         },
         CountryItem {
-            code: "BD".to_string(),
-            name: "Bangladesh".to_string(),
-            flag: "BD".to_string(),
+            code: "AE".to_string(),
+            name: "United Arab Emirates".to_string(),
+            flag: "AE".to_string(),
         },
         CountryItem {
-            code: "PK".to_string(),
-            name: "Pakistan".to_string(),
-            flag: "PK".to_string(),
+            code: "SG".to_string(),
+            name: "Singapore".to_string(),
+            flag: "SG".to_string(),
         },
     ]
 }

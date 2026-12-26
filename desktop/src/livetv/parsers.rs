@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::livetv::clearkey::normalize_hex_key;
+use crate::livetv::clearkey::{normalize_hex_key, parse_clearkey_map};
 use crate::livetv::models::{default_countries, CountryItem, LiveChannel};
 
 pub const JIO_USER_AGENT: &str = "PlayTV/7.1.5 (Linux;Android 8.1.0) ExoPlayerLib/2.11.7";
@@ -71,6 +71,33 @@ pub fn extract_hdnea_token(raw: &str) -> Option<String> {
     }
 }
 
+/// Checks whether an `__hdnea__=...~exp=<unix_secs>...` token is expired (or within 60s of expiry).
+pub fn is_hdnea_expired(token: &str) -> bool {
+    let Some(pos) = token.find("exp=") else {
+        return false;
+    };
+    let rest = &token[pos + 4..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let Ok(exp_secs) = digits.parse::<u64>() else {
+        return false;
+    };
+    let now_secs = unix_secs();
+    now_secs.saturating_add(60) >= exp_secs
+}
+
+/// Replaces an existing `__hdnea__=...` query parameter in `url` with `token`.
+pub fn replace_hdnea_param(url: &str, token: &str) -> String {
+    if !url.contains("__hdnea__=") {
+        return url.to_string();
+    }
+    let stripped = strip_hdnea_param(url);
+    if stripped.contains('?') {
+        format!("{stripped}&{token}")
+    } else {
+        format!("{stripped}?{token}")
+    }
+}
+
 /// Strips `__hdnea__=...` query parameters so duplicate channels with different tokens dedupe cleanly.
 fn strip_hdnea_param(url: &str) -> String {
     let Some(idx) = url.find("__hdnea__=") else {
@@ -93,12 +120,17 @@ fn strip_hdnea_param(url: &str) -> String {
 }
 
 /// Fetches (and caches for 15 min) the dynamic JioTV `__hdnea__` cookie token over verified HTTPS.
-pub async fn get_active_dynamic_jio_cookie(client: &reqwest::Client) -> Option<String> {
+pub async fn get_active_dynamic_jio_cookie(
+    client: &reqwest::Client,
+    force_refresh: bool,
+) -> Option<String> {
     let cache = JIO_COOKIE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((tok, ts)) = guard.as_ref() {
-            if ts.elapsed() < JIO_COOKIE_TTL {
-                return Some(tok.clone());
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((tok, ts)) = guard.as_ref() {
+                if ts.elapsed() < JIO_COOKIE_TTL && !is_hdnea_expired(tok) {
+                    return Some(tok.clone());
+                }
             }
         }
     }
@@ -117,26 +149,33 @@ pub async fn get_active_dynamic_jio_cookie(client: &reqwest::Client) -> Option<S
     }
     let items: serde_json::Value = resp.json().await.ok()?;
     let mut found = None;
+    let mut fallback = None;
     if let Some(arr) = items.as_array() {
         for item in arr {
             if let Some(cookie_str) = item.get("cookie").and_then(|v| v.as_str()) {
                 if let Some(tok) = extract_hdnea_token(cookie_str) {
-                    found = Some(tok);
-                    break;
+                    if !is_hdnea_expired(&tok) {
+                        found = Some(tok);
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(tok);
+                    }
                 }
             }
         }
     }
-    if let Some(tok) = &found {
+    let chosen = found.or(fallback);
+    if let Some(tok) = &chosen {
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((tok.clone(), Instant::now()));
         }
     }
-    found
+    chosen
 }
 
-/// Ensures a JioTV channel has the required `PlayTV/7.1.5` User-Agent and dynamic `__hdnea__` cookie
-/// before handing it to `LiveTvProxy` (which only forwards `Cookie` over verified HTTPS).
+/// Ensures a JioTV channel has the required `PlayTV/7.1.5` User-Agent and a fresh, non-expired
+/// dynamic `__hdnea__` cookie before handing it to `LiveTvProxy`.
 pub async fn ensure_jiotv_headers(channel: &mut LiveChannel) {
     let has_ua = channel
         .headers
@@ -148,19 +187,47 @@ pub async fn ensure_jiotv_headers(channel: &mut LiveChannel) {
             .insert("User-Agent".to_string(), JIO_USER_AGENT.to_string());
     }
 
-    let has_cookie = channel
+    let existing_cookie = channel
         .headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("cookie"))
-        || channel.stream_url.contains("__hdnea__=");
-    if !has_cookie {
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.clone());
+    let existing_url_tok = extract_hdnea_token(&channel.stream_url);
+    let existing_cookie_tok = existing_cookie
+        .as_deref()
+        .and_then(extract_hdnea_token);
+
+    let needs_refresh = match (&existing_cookie_tok, &existing_url_tok) {
+        (Some(ct), _) => is_hdnea_expired(ct),
+        (None, Some(ut)) => is_hdnea_expired(ut),
+        (None, None) => existing_cookie.is_none(),
+    };
+
+    if needs_refresh {
         if let Ok(client) = crate::livetv::doh::client_builder()
             .timeout(Duration::from_secs(8))
             .build()
         {
-            if let Some(tok) = get_active_dynamic_jio_cookie(&client).await {
-                channel.headers.insert("Cookie".to_string(), tok);
+            if let Some(tok) = get_active_dynamic_jio_cookie(&client, false).await {
+                // Remove any case-variant Cookie key before inserting fresh token
+                let old_keys: Vec<String> = channel
+                    .headers
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case("cookie"))
+                    .cloned()
+                    .collect();
+                for k in old_keys {
+                    channel.headers.remove(&k);
+                }
+                channel.headers.insert("Cookie".to_string(), tok.clone());
+                if channel.stream_url.contains("__hdnea__=") {
+                    channel.stream_url = replace_hdnea_param(&channel.stream_url, &tok);
+                }
             }
+        }
+    } else if existing_cookie.is_none() {
+        if let Some(ut) = existing_url_tok {
+            channel.headers.insert("Cookie".to_string(), ut);
         }
     }
 }
@@ -189,8 +256,50 @@ pub fn split_pipe_headers(raw_url: &str) -> (String, BTreeMap<String, String>) {
     (url_part.trim().to_string(), headers)
 }
 
+fn parse_license_key_spec(
+    val: &str,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return (None, None, None, None);
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return (None, None, None, Some(trimmed.to_string()));
+    }
+    if trimmed.starts_with('{') || trimmed.contains(',') || trimmed.contains(';') {
+        let map = parse_clearkey_map(trimmed);
+        if let Some((kid, key)) = map.iter().next() {
+            return (
+                Some(bytes_to_hex(kid)),
+                Some(bytes_to_hex(key)),
+                Some(trimmed.to_string()),
+                None,
+            );
+        }
+        return (None, None, None, None);
+    }
+    if let Some((kid_s, key_s)) = trimmed.split_once(':') {
+        let kid = normalize_hex_key(kid_s);
+        let key = normalize_hex_key(key_s);
+        if kid.is_some() && key.is_some() {
+            return (kid, key, Some(trimmed.to_string()), None);
+        }
+    }
+    (None, None, None, None)
+}
+
+fn bytes_to_hex(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Parses an M3U / M3U8 playlist supporting `#EXTINF`, `#EXTVLCOPT`, `#KODIPROP`,
-/// `#EXTHTTP` JSON headers, ClearKey `kid:key`/license URLs, and pipe-delimited headers.
+/// `#EXTHTTP` JSON headers, ClearKey `kid:key`/W3C JSON/license URLs, and pipe-delimited headers.
 pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec<LiveChannel> {
     let is_jio_source = source_tag.eq_ignore_ascii_case("jiotv");
     let mut channels = Vec::new();
@@ -201,6 +310,7 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
     let mut cur_headers: BTreeMap<String, String> = BTreeMap::new();
     let mut cur_kid: Option<String> = None;
     let mut cur_key: Option<String> = None;
+    let mut cur_ck_raw: Option<String> = None;
     let mut cur_lic_url: Option<String> = None;
 
     for raw_line in content.lines() {
@@ -246,11 +356,18 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                 let kl = k.trim().to_ascii_lowercase();
                 let val = v.trim();
                 if kl == "inputstream.adaptive.license_key" {
-                    if val.starts_with("http://") || val.starts_with("https://") {
-                        cur_lic_url = Some(val.to_string());
-                    } else if let Some((kid_s, key_s)) = val.split_once(':') {
-                        cur_kid = normalize_hex_key(kid_s);
-                        cur_key = normalize_hex_key(key_s);
+                    let (kid, key, raw_ck, lic_url) = parse_license_key_spec(val);
+                    if kid.is_some() {
+                        cur_kid = kid;
+                    }
+                    if key.is_some() {
+                        cur_key = key;
+                    }
+                    if raw_ck.is_some() {
+                        cur_ck_raw = raw_ck;
+                    }
+                    if lic_url.is_some() {
+                        cur_lic_url = lic_url;
                     }
                 } else if kl == "inputstream.adaptive.stream_headers" {
                     for pair in val.split('&') {
@@ -288,6 +405,22 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                 {
                     cur_headers.insert("User-Agent".to_string(), JIO_USER_AGENT.to_string());
                 }
+                if lower_u.contains("sonyliv.com") {
+                    if !cur_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("referer"))
+                    {
+                        cur_headers
+                            .insert("Referer".to_string(), "https://www.sonyliv.com/".to_string());
+                    }
+                    if !cur_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("origin"))
+                    {
+                        cur_headers
+                            .insert("Origin".to_string(), "https://www.sonyliv.com".to_string());
+                    }
+                }
                 let name = if cur_name.trim().is_empty() {
                     format!("Channel {}", channels.len() + 1)
                 } else {
@@ -308,6 +441,7 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                     headers: std::mem::take(&mut cur_headers),
                     clearkey_kid: cur_kid.take(),
                     clearkey_key: cur_key.take(),
+                    clearkey_raw: cur_ck_raw.take(),
                     clearkey_license_url: cur_lic_url.take(),
                     is_kids: kids,
                     is_jiotv: is_jio,
@@ -316,6 +450,12 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
             }
             cur_name.clear();
             cur_id.clear();
+            cur_logo = None;
+            cur_headers.clear();
+            cur_kid = None;
+            cur_key = None;
+            cur_ck_raw = None;
+            cur_lic_url = None;
             cur_cat = default_category.to_string();
         }
     }
@@ -349,6 +489,13 @@ fn unix_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn is_dead_event(ch: &LiveChannel) -> bool {
@@ -447,13 +594,12 @@ async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
             headers.insert("Cookie".to_string(), cookie.to_string());
         }
 
-        let (kid, key) = it
+        let (kid, key, ck_raw, lic_url) = it
             .get("drm")
             .or_else(|| it.get("clearkey"))
             .and_then(|v| v.as_str())
-            .and_then(|s| s.split_once(':'))
-            .map(|(a, b)| (normalize_hex_key(a), normalize_hex_key(b)))
-            .unwrap_or((None, None));
+            .map(parse_license_key_spec)
+            .unwrap_or((None, None, None, None));
 
         let kids = is_kids_channel(&name, &cat);
         out.push(LiveChannel {
@@ -465,7 +611,8 @@ async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
             headers,
             clearkey_kid: kid,
             clearkey_key: key,
-            clearkey_license_url: None,
+            clearkey_raw: ck_raw,
+            clearkey_license_url: lic_url,
             is_kids: kids,
             is_jiotv: true,
             source_tag: "jiotv_manish".to_string(),
@@ -706,12 +853,39 @@ https://jiotv.live.cdn.jio.com/cn.mpd|Referer=https%3A%2F%2Fexample.com
     }
 
     #[test]
-    fn extracts_and_strips_hdnea_token() {
+    fn parses_w3c_clearkey_json_and_clears_state_on_invalid_line() {
+        let sample = r#"#EXTM3U
+#EXTINF:-1,Broken Channel
+#EXTVLCOPT:http-user-agent=LeakedUA/1.0
+not-a-valid-url
+#EXTINF:-1,Sony Sports
+#KODIPROP:inputstream.adaptive.license_key={"keys":[{"kty":"oct","kid":"ABEiM0RVZneImaq7zN3u_w","k":"_-7dzLuqmYh3ZlVEMyIRAA"}]}
+https://dai.google.com/sonyliv.com/live.mpd
+"#;
+        let list = parse_m3u(sample, "General", "test");
+        assert_eq!(list.len(), 1);
+        let ch = &list[0];
+        assert!(ch.headers.get("User-Agent").is_none());
+        assert_eq!(
+            ch.headers.get("Referer").map(String::as_str),
+            Some("https://www.sonyliv.com/")
+        );
+        assert_eq!(
+            ch.clearkey_kid.as_deref(),
+            Some("00112233445566778899aabbccddeeff")
+        );
+        assert!(ch.clearkey_raw.is_some());
+    }
+
+    #[test]
+    fn extracts_checks_expiry_and_strips_hdnea_token() {
         let tok = extract_hdnea_token("foo=1; __hdnea__=st=100~exp=200~hmac=deadbeef; path=/");
         assert_eq!(
             tok.as_deref(),
             Some("__hdnea__=st=100~exp=200~hmac=deadbeef")
         );
+        assert!(is_hdnea_expired("__hdnea__=st=100~exp=200~hmac=deadbeef"));
+        assert!(!is_hdnea_expired("__hdnea__=st=100~exp=9999999999~hmac=deadbeef"));
 
         let stripped =
             strip_hdnea_param("https://cdn.jio.com/live/ch1.m3u8?__hdnea__=st=1~exp=2&quality=hd");

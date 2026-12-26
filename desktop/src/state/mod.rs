@@ -81,6 +81,7 @@ pub enum UiIntent {
     ToggleLiveFavorite(LiveChannel),
     // Settings / Addons / Services actions
     SavePlayerChoice(String, String),
+    ConfirmAskPlayer(String),
     SaveDownloadDir(String),
     OpenDownloadFolder,
     InstallAddonUrl(String),

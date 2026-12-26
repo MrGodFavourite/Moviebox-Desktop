@@ -1,11 +1,12 @@
 //! Configurable DNS-over-HTTPS (DoH) resolver and latency benchmark.
 //!
 //! Always verifies TLS certificates via rustls webpki roots. Never falls back to
-//! unverified TLS connections.
+//! unverified TLS connections. Uses hardcoded bootstrap IPs for built-in DoH
+//! endpoints so ISP DNS poisoning of the DoH hostname cannot break DoH itself.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -16,6 +17,38 @@ type DnsCache = HashMap<String, (Vec<Ipv4Addr>, Instant)>;
 
 static ACTIVE: RwLock<Option<String>> = RwLock::new(None);
 static CACHE: Mutex<Option<DnsCache>> = Mutex::new(None);
+static DOH_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn doh_http_client() -> &'static reqwest::Client {
+    DOH_HTTP_CLIENT.get_or_init(|| {
+        let cf_addrs = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)), 443),
+        ];
+        let gg_addrs = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)), 443),
+        ];
+        let q9_addrs = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(149, 112, 112, 112)), 443),
+        ];
+        let ag_addrs = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(94, 140, 15, 15)), 443),
+        ];
+        reqwest::Client::builder()
+            .no_proxy()
+            .resolve_to_addrs("cloudflare-dns.com", &cf_addrs)
+            .resolve_to_addrs("dns.google", &gg_addrs)
+            .resolve_to_addrs("dns.quad9.net", &q9_addrs)
+            .resolve_to_addrs("dns.adguard-dns.com", &ag_addrs)
+            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 
 /// Selects the DoH endpoint used by Live TV requests (`system` disables DoH).
 pub fn set_active(provider_id: &str, custom_url: &str) {
@@ -25,6 +58,11 @@ pub fn set_active(provider_id: &str, custom_url: &str) {
     if let Ok(mut cache) = CACHE.lock() {
         *cache = None;
     }
+}
+
+/// Returns true when a DoH endpoint is currently active (not `system`).
+pub fn is_active() -> bool {
+    ACTIVE.read().ok().is_some_and(|a| a.is_some())
 }
 
 /// A `reqwest` client builder that resolves host names through the selected DoH provider.
@@ -111,6 +149,11 @@ pub const DOH_PROVIDERS: &[DohProvider] = &[
         id: "adguard",
         label: "AdGuard DNS",
         url: "https://dns.adguard-dns.com/dns-query",
+    },
+    DohProvider {
+        id: "custom",
+        label: "Custom DoH Endpoint",
+        url: "",
     },
 ];
 
@@ -225,11 +268,7 @@ pub async fn resolve_a_via_doh(endpoint: &str, host: &str) -> Result<Vec<Ipv4Add
         return Err("DoH endpoint must use https://".to_string());
     }
     let query = build_dns_query_a(host)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .connect_timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| format!("DoH HTTP client error: {e}"))?;
+    let client = doh_http_client();
 
     let resp = client
         .post(endpoint)
@@ -294,5 +333,14 @@ mod tests {
     #[test]
     fn rejects_truncated_dns_packet_without_panic() {
         assert!(parse_dns_response_a(&[0, 1, 2]).is_empty());
+    }
+
+    #[test]
+    fn custom_provider_is_listed_and_resolves_endpoint() {
+        assert!(DOH_PROVIDERS.iter().any(|p| p.id == "custom"));
+        assert_eq!(
+            endpoint_for("custom", "https://dns.example.com/dns-query").as_deref(),
+            Some("https://dns.example.com/dns-query")
+        );
     }
 }

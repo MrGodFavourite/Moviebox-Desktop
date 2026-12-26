@@ -74,6 +74,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             ActiveModal::Settings => "Settings",
             ActiveModal::Addons => "Addons & Sources",
             ActiveModal::PlayerPicker => "Video Player",
+            ActiveModal::AskPlayer => "Choose Video Player",
             ActiveModal::DownloadFolder => "Download Folder",
             ActiveModal::DohSettings => "DNS-over-HTTPS (DoH)",
             ActiveModal::History => "Watch History",
@@ -103,6 +104,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
                     ActiveModal::Settings => render_settings(ui, canvas, state),
                     ActiveModal::Addons => render_addons(ui, canvas, state),
                     ActiveModal::PlayerPicker => render_player_picker(ui, canvas, state),
+                    ActiveModal::AskPlayer => render_ask_player(ui, canvas, state),
                     ActiveModal::DownloadFolder => render_download_folder(ui, canvas, state),
                     ActiveModal::DohSettings => render_doh(ui, canvas, state),
                     ActiveModal::History => render_history(ui, canvas, state),
@@ -362,6 +364,45 @@ fn render_player_picker(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> U
             state.modals.selected_player.clone(),
             state.modals.custom_player_cmd.clone(),
         );
+    }
+
+    intent
+}
+
+fn render_ask_player(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+    let mut intent = UiIntent::None;
+
+    section_heading(ui, canvas, "Pick a player for this playback");
+    let choices: Vec<(String, String)> = state
+        .modals
+        .detected_players
+        .iter()
+        .filter(|(id, _)| !id.eq_ignore_ascii_case("ask"))
+        .cloned()
+        .collect();
+
+    if choices.is_empty() {
+        ui.label(
+            egui::RichText::new("Detecting installed players...")
+                .font(theme::font_regular(canvas.s(24.0)))
+                .color(theme::TEXT_MUTED),
+        );
+        return intent;
+    }
+
+    for (id, label) in choices {
+        let btn = egui::Button::new(
+            egui::RichText::new(label)
+                .font(theme::font_medium(canvas.s(24.0)))
+                .color(theme::TEXT_WHITE),
+        )
+        .fill(theme::CHIP)
+        .min_size(Vec2::new(ui.available_width(), canvas.s(54.0)))
+        .corner_radius(canvas.radius(12.0));
+        if ui.add(btn).clicked() {
+            intent = UiIntent::ConfirmAskPlayer(id);
+        }
+        ui.add_space(canvas.s(8.0));
     }
 
     intent

@@ -2,11 +2,13 @@
 //! - Binds strictly to 127.0.0.1 on an ephemeral port.
 //! - Uses strict TLS verification (rustls webpki roots) for all upstream requests.
 //! - Never forwards `Cookie` or `Authorization` headers over plain HTTP.
-//! - Rewrites HLS/DASH relative segment URLs through the proxy and decrypts ClearKey fMP4 segments.
+//! - Rewrites HLS/DASH manifests (including `<Location>`, `<BaseURL>`, absolute
+//!   `SegmentTemplate` attributes, live `suggestedPresentationDelay`, and stripping
+//!   `<ContentProtection>` when decrypting) and decrypts ClearKey fMP4 segments.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -14,14 +16,24 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
-use crate::livetv::clearkey::{has_top_level_box, parse_clearkey_map, Fmp4CencDecryptor};
+use crate::livetv::clearkey::{decode_hex_16, parse_clearkey_map, Fmp4CencDecryptor};
 use crate::livetv::models::LiveChannel;
+use crate::livetv::parsers::{
+    extract_hdnea_token, get_active_dynamic_jio_cookie, replace_hdnea_param,
+};
+
+const FALLBACK_KEYS_URL: &str = "https://jjtvxweb.pages.dev/jstr4web.json";
+const FALLBACK_KEYS_TTL: Duration = Duration::from_secs(5 * 60);
+
+static FALLBACK_KEY_CACHE: OnceLock<Mutex<Option<(HashMap<[u8; 16], [u8; 16]>, Instant)>>> =
+    OnceLock::new();
 
 #[derive(Clone)]
 struct ProxySession {
-    headers: BTreeMap<String, String>,
-    decryptor: Option<Arc<RwLock<Fmp4CencDecryptor>>>,
-    last_used: Arc<std::sync::Mutex<std::time::Instant>>,
+    headers: Arc<RwLock<BTreeMap<String, String>>>,
+    decryptor: Arc<RwLock<Option<Fmp4CencDecryptor>>>,
+    is_jiotv: bool,
+    last_used: Arc<Mutex<Instant>>,
 }
 
 #[derive(Clone)]
@@ -69,19 +81,13 @@ impl LiveTvProxy {
     /// Registers a channel and returns the loopback URL to hand to mpv/VLC.
     #[allow(dead_code)]
     pub fn register_channel(&self, ch: &LiveChannel) -> String {
-        let initial_keys = match (&ch.clearkey_kid, &ch.clearkey_key) {
-            (Some(kid), Some(key)) => parse_clearkey_map(&format!("{kid}:{key}")),
-            _ => HashMap::new(),
-        };
+        let initial_keys = initial_channel_keys(ch);
         self.register_channel_with_keys(ch, initial_keys)
     }
 
-    /// Async variant that also fetches `clearkey_license_url` when inline kid:key are absent.
+    /// Async variant that also fetches `clearkey_license_url` when inline keys are absent.
     pub async fn register_channel_async(&self, ch: &LiveChannel) -> String {
-        let mut keys = match (&ch.clearkey_kid, &ch.clearkey_key) {
-            (Some(kid), Some(key)) => parse_clearkey_map(&format!("{kid}:{key}")),
-            _ => HashMap::new(),
-        };
+        let mut keys = initial_channel_keys(ch);
         if keys.is_empty() {
             if let Some(lic_url) = ch.clearkey_license_url.as_deref() {
                 if let Ok(client) = crate::livetv::doh::client_builder()
@@ -121,8 +127,12 @@ impl LiveTvProxy {
         let decryptor = if keys.is_empty() {
             None
         } else {
-            Some(Arc::new(RwLock::new(Fmp4CencDecryptor::new(keys))))
+            Some(Fmp4CencDecryptor::new(keys))
         };
+
+        let lower_u = ch.stream_url.to_ascii_lowercase();
+        let is_jiotv =
+            ch.is_jiotv || lower_u.contains("jio.com") || lower_u.contains("bpk-tv");
 
         if let Ok(mut guard) = self.sessions.write() {
             // Drop only the longest-idle session, never the ones being played.
@@ -138,9 +148,10 @@ impl LiveTvProxy {
             guard.insert(
                 sid.clone(),
                 ProxySession {
-                    headers: ch.headers.clone(),
-                    decryptor,
-                    last_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+                    headers: Arc::new(RwLock::new(ch.headers.clone())),
+                    decryptor: Arc::new(RwLock::new(decryptor)),
+                    is_jiotv,
+                    last_used: Arc::new(Mutex::new(Instant::now())),
                 },
             );
         }
@@ -149,9 +160,44 @@ impl LiveTvProxy {
     }
 }
 
+fn initial_channel_keys(ch: &LiveChannel) -> HashMap<[u8; 16], [u8; 16]> {
+    if let Some(raw) = ch.clearkey_raw.as_deref() {
+        let map = parse_clearkey_map(raw);
+        if !map.is_empty() {
+            return map;
+        }
+    }
+    match (&ch.clearkey_kid, &ch.clearkey_key) {
+        (Some(kid), Some(key)) => parse_clearkey_map(&format!("{kid}:{key}")),
+        _ => HashMap::new(),
+    }
+}
+
+fn url_extension_hint(upstream: &str) -> &'static str {
+    let path = Url::parse(upstream)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            upstream
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        });
+    for ext in [
+        ".m3u8", ".mpd", ".m4s", ".mp4", ".m4a", ".m4v", ".ts", ".aac", ".vtt", ".key",
+    ] {
+        if path.ends_with(ext) {
+            return ext;
+        }
+    }
+    ""
+}
+
 pub fn build_proxy_url(port: u16, sid: &str, upstream: &str) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(upstream.as_bytes());
-    format!("http://127.0.0.1:{port}/p/{sid}/{encoded}")
+    let ext = url_extension_hint(upstream);
+    format!("http://127.0.0.1:{port}/p/{sid}/{encoded}{ext}")
 }
 
 /// Checks whether a header contains credentials/cookies that must never cross plain HTTP.
@@ -163,12 +209,35 @@ pub fn is_sensitive_auth_header(name: &str) -> bool {
     )
 }
 
+fn propagate_hdnea(url: &str, hdnea: Option<&str>) -> String {
+    let Some(tok) = hdnea else {
+        return url.to_string();
+    };
+    if url.contains("__hdnea__=") {
+        return url.to_string();
+    }
+    if url.contains('?') {
+        format!("{url}&{tok}")
+    } else {
+        format!("{url}?{tok}")
+    }
+}
+
 /// Rewrites relative/absolute segment and sub-playlist URIs inside an HLS m3u8 manifest
 /// so every request routes through the loopback proxy.
-pub fn rewrite_hls_manifest(manifest: &str, base_url: &str, port: u16, sid: &str) -> String {
+pub fn rewrite_hls_manifest(
+    manifest: &str,
+    base_url: &str,
+    port: u16,
+    sid: &str,
+    hdnea: Option<&str>,
+) -> String {
     let Ok(base) = Url::parse(base_url) else {
         return manifest.to_string();
     };
+    let eff_hdnea = hdnea
+        .map(str::to_string)
+        .or_else(|| extract_hdnea_token(base_url));
     let mut out = String::with_capacity(manifest.len() + 256);
     for line in manifest.lines() {
         let trimmed = line.trim();
@@ -177,14 +246,17 @@ pub fn rewrite_hls_manifest(manifest: &str, base_url: &str, port: u16, sid: &str
             continue;
         }
         if trimmed.starts_with('#') {
-            if let Some(rewritten) = rewrite_uri_attribute(trimmed, &base, port, sid) {
+            if let Some(rewritten) =
+                rewrite_uri_attribute(trimmed, &base, port, sid, eff_hdnea.as_deref())
+            {
                 out.push_str(&rewritten);
             } else {
                 out.push_str(line);
             }
             out.push('\n');
         } else if let Ok(resolved) = base.join(trimmed) {
-            out.push_str(&build_proxy_url(port, sid, resolved.as_str()));
+            let target = propagate_hdnea(resolved.as_str(), eff_hdnea.as_deref());
+            out.push_str(&build_proxy_url(port, sid, &target));
             out.push('\n');
         } else {
             out.push_str(line);
@@ -194,14 +266,21 @@ pub fn rewrite_hls_manifest(manifest: &str, base_url: &str, port: u16, sid: &str
     out
 }
 
-fn rewrite_uri_attribute(line: &str, base: &Url, port: u16, sid: &str) -> Option<String> {
+fn rewrite_uri_attribute(
+    line: &str,
+    base: &Url,
+    port: u16,
+    sid: &str,
+    hdnea: Option<&str>,
+) -> Option<String> {
     let needle = "URI=\"";
     let start = line.find(needle)? + needle.len();
     let rest = line.get(start..)?;
     let end = rest.find('"')?;
     let raw_uri = &rest[..end];
     let resolved = base.join(raw_uri).ok()?;
-    let proxied = build_proxy_url(port, sid, resolved.as_str());
+    let target = propagate_hdnea(resolved.as_str(), hdnea);
+    let proxied = build_proxy_url(port, sid, &target);
     let mut out = String::with_capacity(line.len() + proxied.len());
     out.push_str(&line[..start]);
     out.push_str(&proxied);
@@ -215,6 +294,99 @@ fn xml_unescape(v: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
+}
+
+fn xml_escape_attr(v: &str) -> String {
+    v.replace('&', "&amp;")
+}
+
+/// Strips `<ContentProtection .../>` and `<ContentProtection ...>...</ContentProtection>`
+/// elements so mpv/FFmpeg will play segments decrypted on-the-fly by the local proxy.
+pub fn strip_content_protection(mpd: &str) -> String {
+    let mut out = String::with_capacity(mpd.len());
+    let mut rest = mpd;
+    while let Some(pos) = rest.find("<ContentProtection") {
+        let after_tag = rest.as_bytes().get(pos + "<ContentProtection".len()).copied();
+        let is_word_boundary = matches!(
+            after_tag,
+            Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        );
+        if !is_word_boundary {
+            out.push_str(&rest[..pos + "<ContentProtection".len()]);
+            rest = &rest[pos + "<ContentProtection".len()..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        let tag_rest = &rest[pos..];
+        let Some(gt_idx) = tag_rest.find('>') else {
+            rest = "";
+            break;
+        };
+        let open_tag = &tag_rest[..=gt_idx];
+        if open_tag.trim_end().ends_with("/>") {
+            rest = &tag_rest[gt_idx + 1..];
+        } else if let Some(close_idx) = tag_rest[gt_idx + 1..].find("</ContentProtection>") {
+            rest = &tag_rest[gt_idx + 1 + close_idx + "</ContentProtection>".len()..];
+        } else {
+            rest = &tag_rest[gt_idx + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extracts `cenc:default_KID="..."` / `default_KID="..."` UUIDs from a DASH MPD.
+pub fn extract_mpd_kids(mpd: &str) -> Vec<[u8; 16]> {
+    let mut out = Vec::new();
+    let lower = mpd.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("default_kid=") {
+        let start = pos + rel + "default_kid=".len();
+        let bytes = mpd.as_bytes();
+        if start >= bytes.len() {
+            break;
+        }
+        let quote = bytes[start];
+        if quote == b'"' || quote == b'\'' {
+            let val_start = start + 1;
+            if let Some(end_rel) = mpd[val_start..].find(quote as char) {
+                let raw = &mpd[val_start..val_start + end_rel];
+                if let Some(kid) = decode_hex_16(raw) {
+                    if !out.contains(&kid) {
+                        out.push(kid);
+                    }
+                }
+                pos = val_start + end_rel + 1;
+                continue;
+            }
+        }
+        pos = start;
+    }
+    out
+}
+
+/// Injects `suggestedPresentationDelay="PT10S"` on live `type="dynamic"` MPDs when absent
+/// so FFmpeg/mpv doesn't request segments ahead of the CDN live edge and hit 404s.
+fn patch_dynamic_delay(mpd: &str) -> String {
+    let Some(mpd_start) = mpd.find("<MPD") else {
+        return mpd.to_string();
+    };
+    let Some(gt_rel) = mpd[mpd_start..].find('>') else {
+        return mpd.to_string();
+    };
+    let open_end = mpd_start + gt_rel;
+    let open_tag = &mpd[mpd_start..open_end];
+    if !open_tag.contains("type=\"dynamic\"") && !open_tag.contains("type='dynamic'") {
+        return mpd.to_string();
+    }
+    if open_tag.contains("suggestedPresentationDelay=") {
+        return mpd.to_string();
+    }
+    let mut out = String::with_capacity(mpd.len() + 36);
+    out.push_str(&mpd[..open_end]);
+    out.push_str(" suggestedPresentationDelay=\"PT10S\"");
+    out.push_str(&mpd[open_end..]);
+    out
 }
 
 /// Proxy address for a DASH base URL; relative segment paths append to it.
@@ -252,7 +424,7 @@ fn rewrite_base_urls(
             .and_then(|u| build_dash_base(port, sid, &u));
         out.push_str(&rest[..open_end]);
         match proxied {
-            Some(p) => out.push_str(&p.replace('&', "&amp;")),
+            Some(p) => out.push_str(&xml_escape_attr(&p)),
             None => out.push_str(&rest[open_end..close]),
         }
         rest = &rest[close..];
@@ -261,12 +433,108 @@ fn rewrite_base_urls(
     (out, seen)
 }
 
-/// Routes a DASH manifest's relative and absolute base URLs through the proxy.
-pub fn rewrite_mpd(manifest: &str, mpd_url: &str, port: u16, sid: &str) -> String {
-    let (Ok(base), Some(split)) = (Url::parse(mpd_url), manifest.find("<Period")) else {
+/// Rewrites `<Location>...</Location>` elements so dynamic MPD refreshes stay proxied.
+fn rewrite_locations(mpd: &str, base: &Url, port: u16, sid: &str, hdnea: Option<&str>) -> String {
+    let mut out = String::with_capacity(mpd.len());
+    let mut rest = mpd;
+    while let Some(start) = rest.find("<Location") {
+        let Some(open_end) = rest[start..].find('>').map(|i| start + i + 1) else {
+            break;
+        };
+        let Some(close) = rest[open_end..].find("</Location>").map(|i| open_end + i) else {
+            break;
+        };
+        let value = xml_unescape(rest[open_end..close].trim());
+        out.push_str(&rest[..open_end]);
+        if let Ok(resolved) = base.join(&value) {
+            let target = propagate_hdnea(resolved.as_str(), hdnea);
+            let proxied = build_proxy_url(port, sid, &target);
+            out.push_str(&xml_escape_attr(&proxied));
+        } else {
+            out.push_str(&rest[open_end..close]);
+        }
+        rest = &rest[close..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rewrites absolute `initialization="http..."`, `media="http..."`, and `sourceURL="http..."`
+/// attributes in DASH manifests so they route through `/d/{sid}/...`.
+fn rewrite_absolute_dash_attrs(mpd: &str, port: u16, sid: &str) -> String {
+    let mut current = mpd.to_string();
+    for attr in ["initialization=\"", "media=\"", "sourceURL=\""] {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(pos) = rest.find(attr) {
+            let val_start = pos + attr.len();
+            let Some(end_rel) = rest[val_start..].find('"') else {
+                break;
+            };
+            let raw_val = &rest[val_start..val_start + end_rel];
+            let unescaped = xml_unescape(raw_val);
+            out.push_str(&rest[..val_start]);
+            if (unescaped.starts_with("http://") || unescaped.starts_with("https://"))
+                && !unescaped.starts_with("http://127.0.0.1:")
+            {
+                if let Some((dir_part, tail_part)) = split_url_template_dir(&unescaped) {
+                    let encoded = URL_SAFE_NO_PAD.encode(dir_part.as_bytes());
+                    let proxied = format!("http://127.0.0.1:{port}/d/{sid}/{encoded}/{tail_part}");
+                    out.push_str(&xml_escape_attr(&proxied));
+                } else {
+                    out.push_str(raw_val);
+                }
+            } else {
+                out.push_str(raw_val);
+            }
+            rest = &rest[val_start + end_rel..];
+        }
+        out.push_str(rest);
+        current = out;
+    }
+    current
+}
+
+fn split_url_template_dir(url_tmpl: &str) -> Option<(&str, &str)> {
+    let scheme_end = url_tmpl.find("://")? + 3;
+    let first_dollar = url_tmpl.find('$').unwrap_or(url_tmpl.len());
+    let first_query = url_tmpl.find('?').unwrap_or(url_tmpl.len());
+    let limit = first_dollar.min(first_query);
+    let prefix = &url_tmpl[..limit];
+    let last_slash = prefix[scheme_end..].rfind('/')? + scheme_end + 1;
+    Some((&url_tmpl[..last_slash], &url_tmpl[last_slash..]))
+}
+
+/// Routes a DASH manifest's base URLs, `<Location>`, absolute template attributes,
+/// live presentation delay, and optional DRM `<ContentProtection>` stripping.
+pub fn rewrite_mpd(
+    manifest: &str,
+    mpd_url: &str,
+    port: u16,
+    sid: &str,
+    strip_drm: bool,
+    hdnea: Option<&str>,
+) -> String {
+    let Ok(base) = Url::parse(mpd_url) else {
         return manifest.to_string();
     };
-    let (head, tail) = manifest.split_at(split);
+    let eff_hdnea = hdnea
+        .map(str::to_string)
+        .or_else(|| extract_hdnea_token(mpd_url));
+
+    let cleaned = if strip_drm {
+        strip_content_protection(manifest)
+    } else {
+        manifest.to_string()
+    };
+    let delayed = patch_dynamic_delay(&cleaned);
+    let located = rewrite_locations(&delayed, &base, port, sid, eff_hdnea.as_deref());
+    let attr_fixed = rewrite_absolute_dash_attrs(&located, port, sid);
+
+    let Some(split) = attr_fixed.find("<Period") else {
+        return attr_fixed;
+    };
+    let (head, tail) = attr_fixed.split_at(split);
     let (mut out, has_top) = rewrite_base_urls(head, &base, port, sid, true);
     if !has_top {
         if let Some(top) = base
@@ -275,7 +543,7 @@ pub fn rewrite_mpd(manifest: &str, mpd_url: &str, port: u16, sid: &str) -> Strin
             .and_then(|u| build_dash_base(port, sid, &u))
         {
             out.push_str("<BaseURL>");
-            out.push_str(&top);
+            out.push_str(&xml_escape_attr(&top));
             out.push_str("</BaseURL>");
         }
     }
@@ -303,10 +571,15 @@ async fn read_request_head(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&data).into_owned())
 }
 
-/// `/p/{sid}/{url}` is a single resource, `/d/{sid}/{dir}/{rest}` a DASH segment.
+/// `/p/{sid}/{url}[.ext]` is a single resource, `/d/{sid}/{dir}/{rest}` a DASH segment.
 fn parse_target(path: &str) -> Option<(&str, String)> {
     if let Some(rest) = path.strip_prefix("/p/") {
-        let (sid, encoded) = rest.split_once('/')?;
+        let (sid, encoded_raw) = rest.split_once('/')?;
+        let encoded_no_q = encoded_raw.split('?').next().unwrap_or(encoded_raw);
+        let encoded = encoded_no_q
+            .split_once('.')
+            .map(|(b, _)| b)
+            .unwrap_or(encoded_no_q);
         let url = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
         return Some((sid, url));
     }
@@ -329,6 +602,123 @@ fn header_text(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> O
         .map(str::to_string)
 }
 
+async fn fetch_fallback_keys_for_kids(
+    client: &reqwest::Client,
+    kids: &[[u8; 16]],
+) -> HashMap<[u8; 16], [u8; 16]> {
+    if kids.is_empty() {
+        return HashMap::new();
+    }
+    let cache = FALLBACK_KEY_CACHE.get_or_init(|| Mutex::new(None));
+    let mut full_map = cache
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .filter(|(_, ts)| ts.elapsed() < FALLBACK_KEYS_TTL)
+                .map(|(m, _)| m.clone())
+        })
+        .unwrap_or_default();
+
+    if full_map.is_empty() {
+        if let Ok(resp) = client
+            .get(FALLBACK_KEYS_URL)
+            .header("User-Agent", "Mozilla/5.0")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    extract_keys_from_json(&val, &mut full_map);
+                }
+            }
+        }
+        if !full_map.is_empty() {
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((full_map.clone(), Instant::now()));
+            }
+        }
+    }
+
+    let mut matched = HashMap::new();
+    for kid in kids {
+        if let Some(&key) = full_map.get(kid) {
+            matched.insert(*kid, key);
+        }
+    }
+    matched
+}
+
+fn extract_keys_from_json(val: &serde_json::Value, out: &mut HashMap<[u8; 16], [u8; 16]>) {
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                extract_keys_from_json(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(ck) = map
+                .get("clearkey")
+                .or_else(|| map.get("drm"))
+                .or_else(|| map.get("license_key"))
+                .and_then(|v| v.as_str())
+            {
+                out.extend(parse_clearkey_map(ck));
+            }
+            if let (Some(kid_s), Some(key_s)) = (
+                map.get("kid").and_then(|v| v.as_str()),
+                map.get("k")
+                    .or_else(|| map.get("key"))
+                    .and_then(|v| v.as_str()),
+            ) {
+                if let (Some(kid), Some(key)) = (decode_hex_16(kid_s), decode_hex_16(key_s)) {
+                    out.insert(kid, key);
+                }
+            }
+            for (k, v) in map {
+                if let Some(vs) = v.as_str() {
+                    if let (Some(kid), Some(key)) = (decode_hex_16(k), decode_hex_16(vs)) {
+                        out.insert(kid, key);
+                    }
+                } else if v.is_object() || v.is_array() {
+                    extract_keys_from_json(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn send_upstream_request(
+    client: &reqwest::Client,
+    method: &str,
+    target_url: &str,
+    headers: &BTreeMap<String, String>,
+    range: Option<&str>,
+) -> Option<reqwest::Response> {
+    let is_https = target_url.starts_with("https://");
+    let mut req = if method == "HEAD" {
+        client.head(target_url)
+    } else {
+        client.get(target_url)
+    };
+    for (k, v) in headers {
+        if !is_https && is_sensitive_auth_header(k) {
+            log::warn!("Blocked sending {k} header over non-HTTPS stream URL");
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(range) = range {
+        req = req.header("Range", range);
+    }
+    tokio::time::timeout(Duration::from_secs(20), req.send())
+        .await
+        .ok()?
+        .ok()
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     port: u16,
@@ -346,7 +736,7 @@ async fn handle_connection(
         write_error(&mut stream, 405, "Method Not Allowed").await;
         return Ok(());
     }
-    let Some((sid, target_url)) = parse_target(path) else {
+    let Some((sid, mut target_url)) = parse_target(path) else {
         write_error(&mut stream, 400, "Bad Request").await;
         return Ok(());
     };
@@ -360,34 +750,57 @@ async fn handle_connection(
         return Ok(());
     };
     if let Ok(mut used) = session.last_used.lock() {
-        *used = std::time::Instant::now();
+        *used = Instant::now();
     }
 
-    let is_https = target_url.starts_with("https://");
-    let mut req = if method == "HEAD" {
-        client.head(&target_url)
-    } else {
-        client.get(&target_url)
-    };
-    for (k, v) in &session.headers {
-        if !is_https && is_sensitive_auth_header(k) {
-            log::warn!("Blocked sending {k} header over non-HTTPS stream URL");
-            continue;
-        }
-        req = req.header(k.as_str(), v.as_str());
-    }
     let range = req_str.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("range").then(|| value.trim())
     });
-    if let Some(range) = range {
-        req = req.header("Range", range);
-    }
 
-    let Ok(Ok(mut resp)) = tokio::time::timeout(Duration::from_secs(20), req.send()).await else {
+    let mut hdrs_snapshot = session
+        .headers
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let Some(mut resp) =
+        send_upstream_request(&client, method, &target_url, &hdrs_snapshot, range).await
+    else {
         write_error(&mut stream, 502, "Upstream Error").await;
         return Ok(());
     };
+
+    // On 401/403 for JioTV streams, force-refresh the dynamic __hdnea__ token and retry once.
+    if (resp.status().as_u16() == 401 || resp.status().as_u16() == 403)
+        && (session.is_jiotv
+            || target_url.to_ascii_lowercase().contains("jio.com")
+            || target_url.to_ascii_lowercase().contains("bpk-tv"))
+    {
+        if let Some(fresh_tok) = get_active_dynamic_jio_cookie(&client, true).await {
+            if let Ok(mut guard) = session.headers.write() {
+                let old_keys: Vec<String> = guard
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case("cookie"))
+                    .cloned()
+                    .collect();
+                for k in old_keys {
+                    guard.remove(&k);
+                }
+                guard.insert("Cookie".to_string(), fresh_tok.clone());
+                hdrs_snapshot = guard.clone();
+            }
+            if target_url.contains("__hdnea__=") {
+                target_url = replace_hdnea_param(&target_url, &fresh_tok);
+            }
+            if let Some(retry_resp) =
+                send_upstream_request(&client, method, &target_url, &hdrs_snapshot, range).await
+            {
+                resp = retry_resp;
+            }
+        }
+    }
+
     let status = resp.status();
     let content_type = header_text(&resp, reqwest::header::CONTENT_TYPE)
         .unwrap_or_else(|| "application/octet-stream".to_string());
@@ -398,12 +811,26 @@ async fn handle_connection(
     let length = resp.content_length();
 
     let lower_type = content_type.to_ascii_lowercase();
-    let is_hls = lower_type.contains("mpegurl") || url_path.ends_with(".m3u8");
-    let is_dash = lower_type.contains("dash+xml") || url_path.ends_with(".mpd");
-    let decryptor = session
+    let is_hls_hint = lower_type.contains("mpegurl") || url_path.ends_with(".m3u8");
+    let is_dash_hint = lower_type.contains("dash+xml") || url_path.ends_with(".mpd");
+    let has_decryptor = session
         .decryptor
-        .as_ref()
-        .filter(|_| !url_path.ends_with(".ts"));
+        .read()
+        .ok()
+        .is_some_and(|g| g.as_ref().is_some_and(Fmp4CencDecryptor::has_keys))
+        && !url_path.ends_with(".ts");
+
+    let maybe_manifest_sniff = !is_hls_hint
+        && !is_dash_hint
+        && !url_path.ends_with(".ts")
+        && !url_path.ends_with(".aac")
+        && !url_path.ends_with(".m4s")
+        && !url_path.ends_with(".mp4")
+        && length.is_some_and(|l| l <= 2 * 1024 * 1024)
+        && (lower_type.contains("xml")
+            || lower_type.contains("text")
+            || lower_type.contains("octet-stream")
+            || !url_path.contains('.'));
 
     let mut header = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n",
@@ -414,35 +841,67 @@ async fn handle_connection(
         header.push_str(&format!("Content-Range: {cr}\r\n"));
     }
 
-    if is_hls || is_dash || decryptor.is_some() {
+    if is_hls_hint || is_dash_hint || has_decryptor || maybe_manifest_sniff {
         let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), resp.bytes()).await
         else {
             write_error(&mut stream, 502, "Read Error").await;
             return Ok(());
         };
+
+        let head_str = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+        let head_trim = head_str.trim_start();
+        let is_hls = is_hls_hint || head_trim.starts_with("#EXTM3U");
+        let is_dash = is_dash_hint || head_trim.starts_with("<MPD") || head_trim.contains("<MPD ");
+
+        let session_hdnea = hdrs_snapshot
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .and_then(|(_, v)| extract_hdnea_token(v))
+            .or_else(|| extract_hdnea_token(&final_url));
+
         let body = if is_hls {
             let text = String::from_utf8_lossy(&bytes);
-            rewrite_hls_manifest(&text, &final_url, port, sid).into_bytes()
+            rewrite_hls_manifest(&text, &final_url, port, sid, session_hdnea.as_deref())
+                .into_bytes()
         } else if is_dash {
             let text = String::from_utf8_lossy(&bytes);
-            rewrite_mpd(&text, &final_url, port, sid).into_bytes()
-        } else if let Some(dec_lock) = decryptor {
-            if has_top_level_box(&bytes, b"moov") {
-                match dec_lock.write() {
-                    Ok(mut dec) => dec.process_init_segment(&bytes),
-                    Err(_) => bytes.to_vec(),
+            let mut strip_drm = has_decryptor;
+            if !strip_drm {
+                let kids = extract_mpd_kids(&text);
+                if !kids.is_empty() {
+                    let fallback = fetch_fallback_keys_for_kids(&client, &kids).await;
+                    if !fallback.is_empty() {
+                        if let Ok(mut guard) = session.decryptor.write() {
+                            match guard.as_mut() {
+                                Some(dec) => dec.add_keys(fallback),
+                                None => *guard = Some(Fmp4CencDecryptor::new(fallback)),
+                            }
+                        }
+                        strip_drm = true;
+                    }
                 }
-            } else if has_top_level_box(&bytes, b"moof") {
-                match dec_lock.read() {
-                    Ok(dec) => dec.decrypt_media_segment(&bytes),
-                    Err(_) => bytes.to_vec(),
-                }
-            } else {
-                bytes.to_vec()
+            }
+            rewrite_mpd(
+                &text,
+                &final_url,
+                port,
+                sid,
+                strip_drm,
+                session_hdnea.as_deref(),
+            )
+            .into_bytes()
+        } else if has_decryptor {
+            match session.decryptor.write() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(dec) => dec.process_segment(&bytes, &final_url),
+                    None => bytes.to_vec(),
+                },
+                Err(_) => bytes.to_vec(),
             }
         } else {
             bytes.to_vec()
         };
+
         header.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
         let _ = stream.write_all(header.as_bytes()).await;
         if method != "HEAD" {
@@ -489,6 +948,7 @@ mod tests {
             "https://cdn.example.com/live/index.m3u8",
             18080,
             "abc",
+            None,
         );
         let expected_key = build_proxy_url(18080, "abc", "https://cdn.example.com/live/key.bin");
         let expected_seg = build_proxy_url(18080, "abc", "https://cdn.example.com/live/seg01.ts");
@@ -497,15 +957,36 @@ mod tests {
     }
 
     #[test]
-    fn routes_dash_segments_through_proxy() {
-        let mpd = "<MPD><Period></Period></MPD>";
-        let out = rewrite_mpd(mpd, "https://cdn.example.com/live/a.mpd", 18080, "abc");
+    fn routes_dash_segments_strips_drm_and_patches_dynamic_delay() {
+        let mpd = r#"<MPD type="dynamic"><Location>https://cdn.example.com/live/a.mpd</Location><Period><AdaptationSet><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" cenc:default_KID="00112233-4455-6677-8899-aabbccddeeff"/><ContentProtection schemeIdUri="urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e"><cenc:pssh>AAAA</cenc:pssh></ContentProtection></AdaptationSet></Period></MPD>"#;
+        let kids = extract_mpd_kids(mpd);
+        assert_eq!(kids.len(), 1);
+        let out = rewrite_mpd(
+            mpd,
+            "https://cdn.example.com/live/a.mpd",
+            18080,
+            "abc",
+            true,
+            None,
+        );
+        assert!(!out.contains("ContentProtection"));
+        assert!(out.contains("suggestedPresentationDelay=\"PT10S\""));
         let dir = URL_SAFE_NO_PAD.encode("https://cdn.example.com/live/");
         assert!(out.contains(&format!("/d/abc/{dir}/</BaseURL><Period>")));
         let path = format!("/d/abc/{dir}/video/1.m4s");
         let (sid, url) = parse_target(&path).expect("dash target");
         assert_eq!(sid, "abc");
         assert_eq!(url, "https://cdn.example.com/live/video/1.m4s");
+    }
+
+    #[test]
+    fn proxy_url_preserves_extension_hint_and_roundtrips() {
+        let proxied = build_proxy_url(18080, "abc", "https://cdn.example.com/live/stream.mpd?foo=1");
+        assert!(proxied.ends_with(".mpd"));
+        let path = proxied.strip_prefix("http://127.0.0.1:18080").expect("path");
+        let (sid, url) = parse_target(path).expect("parsed");
+        assert_eq!(sid, "abc");
+        assert_eq!(url, "https://cdn.example.com/live/stream.mpd?foo=1");
     }
 
     #[test]

@@ -1,12 +1,16 @@
 //! W3C ClearKey DRM helpers & on-the-fly ISO BMFF (fMP4) CENC/CBCS decryptor.
 //!
 //! Pure Rust implementation using AES-128-CTR (CENC) and AES-128-CBC (CBCS).
+//! Supports URL-scoped track metadata (so DASH video & audio tracks sharing
+//! `track_id = 1` never collide), multi-`traf` fragments, PIFF UUID `senc`,
+//! `seig` key rotation, CBCS constant IV without `senc`, `senc`/`saio`/`saiz`
+//! stripping with `trun.data_offset` patching, and combined `moov`+`moof` segments.
 //! Never panics on malformed or truncated MP4 boxes.
 
 use std::collections::HashMap;
 
 use aes::Aes128;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use cbc::cipher::BlockDecryptMut;
 use ctr::cipher::{KeyIvInit, StreamCipher};
@@ -14,17 +18,48 @@ use ctr::cipher::{KeyIvInit, StreamCipher};
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
-/// Strips dashes/spaces and validates a 32-hex-char (128-bit) key or KID.
+const PIFF_SENC_UUID: [u8; 16] = [
+    0xa2, 0x39, 0x4f, 0x52, 0x5a, 0x9b, 0x4f, 0x14, 0xa2, 0x44, 0x6c, 0x42, 0x7c, 0x64, 0x8d, 0xf4,
+];
+
+/// Normalizes a 32-hex-char, UUID, or 16-byte base64/base64url value to lowercase 32-char hex.
 pub fn normalize_hex_key(raw: &str) -> Option<String> {
-    let cleaned: String = raw
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed
         .chars()
         .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\r' | '\n'))
         .collect();
     if cleaned.len() == 32 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(cleaned.to_ascii_lowercase())
-    } else {
-        None
+        return Some(cleaned.to_ascii_lowercase());
     }
+    let no_pad = trimmed.trim_end_matches('=');
+    if let Ok(decoded) = URL_SAFE_NO_PAD.decode(no_pad) {
+        if decoded.len() == 16 {
+            return Some(encode_hex_16(&decoded));
+        }
+    }
+    let std_b64 = trimmed.replace('-', "+").replace('_', "/");
+    let pad = (4 - (std_b64.len() % 4)) % 4;
+    let padded = format!("{std_b64}{}", "=".repeat(pad));
+    if let Ok(decoded) = STANDARD.decode(padded) {
+        if decoded.len() == 16 {
+            return Some(encode_hex_16(&decoded));
+        }
+    }
+    None
+}
+
+fn encode_hex_16(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub fn decode_hex_16(raw: &str) -> Option<[u8; 16]> {
@@ -58,7 +93,10 @@ fn hex_to_base64url(hex_str: &str) -> Option<String> {
 pub fn parse_clearkey_map(raw: &str) -> HashMap<[u8; 16], [u8; 16]> {
     let mut map = HashMap::new();
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
         return map;
     }
 
@@ -66,21 +104,12 @@ pub fn parse_clearkey_map(raw: &str) -> HashMap<[u8; 16], [u8; 16]> {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Some(keys) = val.get("keys").and_then(|v| v.as_array()) {
                 for entry in keys {
-                    if let (Some(kid_b64), Some(k_b64)) = (
+                    if let (Some(kid_s), Some(k_s)) = (
                         entry.get("kid").and_then(|v| v.as_str()),
                         entry.get("k").and_then(|v| v.as_str()),
                     ) {
-                        if let (Ok(kid), Ok(k)) = (
-                            URL_SAFE_NO_PAD.decode(kid_b64.trim_end_matches('=')),
-                            URL_SAFE_NO_PAD.decode(k_b64.trim_end_matches('=')),
-                        ) {
-                            if kid.len() == 16 && k.len() == 16 {
-                                let mut kid_arr = [0u8; 16];
-                                let mut k_arr = [0u8; 16];
-                                kid_arr.copy_from_slice(&kid);
-                                k_arr.copy_from_slice(&k);
-                                map.insert(kid_arr, k_arr);
-                            }
+                        if let (Some(kid), Some(k)) = (decode_hex_16(kid_s), decode_hex_16(k_s)) {
+                            map.insert(kid, k);
                         }
                     }
                 }
@@ -99,9 +128,81 @@ pub fn parse_clearkey_map(raw: &str) -> HashMap<[u8; 16], [u8; 16]> {
     map
 }
 
+/// Derives `(dir_path, filename_prefix)` from a DASH segment URL so video and audio
+/// streams that both declare `track_id = 1` never overwrite each other's crypto info.
+pub fn segment_scope(segment_url: &str) -> (String, String) {
+    if segment_url.trim().is_empty() {
+        return (String::new(), String::new());
+    }
+    let path = url::Url::parse(segment_url)
+        .ok()
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|| {
+            segment_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_string()
+        });
+    let (dir_path, fname) = match path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", path.as_str()),
+    };
+    let stem_raw = fname
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(fname)
+        .to_ascii_lowercase();
+    let stem = normalize_segment_stem(&stem_raw);
+    (dir_path.to_ascii_lowercase(), stem)
+}
+
+fn normalize_segment_stem(stem: &str) -> String {
+    const TOKENS: &[&str] = &["init", "header", "segment", "seg", "chunk", "frag"];
+
+    // Strip leading token + separator (e.g. init-stream0 / chunk-stream0-00001 -> stream0-00001)
+    let mut s = stem;
+    for tok in TOKENS {
+        if let Some(rest) = s.strip_prefix(tok) {
+            if let Some(after) = rest.strip_prefix(['_', '-']) {
+                s = after.trim_start_matches(['_', '-']);
+                break;
+            }
+        }
+    }
+
+    // Strip trailing digits and optional separator/token before them
+    let trimmed_digits = s.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed_digits.len() < s.len() {
+        let mut candidate = trimmed_digits.trim_end_matches(['_', '-']);
+        for tok in TOKENS {
+            if let Some(before) = candidate.strip_suffix(tok) {
+                if before.is_empty() || before.ends_with(['_', '-']) {
+                    candidate = before.trim_end_matches(['_', '-']);
+                    break;
+                }
+            }
+        }
+        s = candidate;
+    }
+
+    // Strip trailing token (e.g. video_1080_init -> video_1080)
+    for tok in TOKENS {
+        if let Some(before) = s.strip_suffix(tok) {
+            if before.is_empty() || before.ends_with(['_', '-']) {
+                s = before.trim_end_matches(['_', '-']);
+                break;
+            }
+        }
+    }
+
+    s.to_string()
+}
+
 #[derive(Debug, Clone)]
 struct TrackCryptoInfo {
-    scheme: [u8; 4], // b"cenc" or b"cbcs"
+    scheme: [u8; 4], // b"cenc", b"cbcs", b"cens", b"cbc1"
+    is_protected: u8,
     default_iv_size: u8,
     default_kid: [u8; 16],
     default_constant_iv: Option<[u8; 16]>,
@@ -110,129 +211,523 @@ struct TrackCryptoInfo {
 }
 
 #[derive(Debug, Clone)]
+struct SeigEntry {
+    is_protected: u8,
+    kid: [u8; 16],
+    crypt_byte_block: u8,
+    skip_byte_block: u8,
+    constant_iv: Option<[u8; 16]>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Fmp4CencDecryptor {
     keys: HashMap<[u8; 16], [u8; 16]>,
-    fallback_key: Option<[u8; 16]>,
     tracks: HashMap<u32, TrackCryptoInfo>,
+    scoped_tracks: HashMap<(String, String, u32), TrackCryptoInfo>,
+    dir_tracks: HashMap<(String, u32), TrackCryptoInfo>,
 }
 
 impl Fmp4CencDecryptor {
     pub fn new(keys: HashMap<[u8; 16], [u8; 16]>) -> Self {
-        let fallback_key = keys.values().next().copied();
         Self {
             keys,
-            fallback_key,
             tracks: HashMap::new(),
+            scoped_tracks: HashMap::new(),
+            dir_tracks: HashMap::new(),
         }
+    }
+
+    pub fn has_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    pub fn add_keys(&mut self, keys: HashMap<[u8; 16], [u8; 16]>) {
+        self.keys.extend(keys);
+    }
+
+    fn resolve_key(&self, kid: &[u8; 16]) -> Option<[u8; 16]> {
+        if let Some(k) = self.keys.get(kid) {
+            return Some(*k);
+        }
+        // Safe single-key fallback only when exactly one key is registered for this channel.
+        if self.keys.len() == 1 {
+            return self.keys.values().next().copied();
+        }
+        None
+    }
+
+    fn record_track(&mut self, track_id: u32, info: TrackCryptoInfo, scope: &(String, String)) {
+        self.tracks.insert(track_id, info.clone());
+        if !scope.0.is_empty() || !scope.1.is_empty() {
+            self.scoped_tracks
+                .insert((scope.0.clone(), scope.1.clone(), track_id), info.clone());
+        }
+        if !scope.0.is_empty() {
+            self.dir_tracks.insert((scope.0.clone(), track_id), info);
+        }
+    }
+
+    fn get_track_info(&self, track_id: u32, scope: &(String, String)) -> Option<&TrackCryptoInfo> {
+        if !scope.0.is_empty() || !scope.1.is_empty() {
+            if let Some(info) =
+                self.scoped_tracks
+                    .get(&(scope.0.clone(), scope.1.clone(), track_id))
+            {
+                return Some(info);
+            }
+        }
+        if !scope.0.is_empty() {
+            if let Some(info) = self.dir_tracks.get(&(scope.0.clone(), track_id)) {
+                return Some(info);
+            }
+        }
+        if let Some(info) = self.tracks.get(&track_id) {
+            return Some(info);
+        }
+        if self.tracks.len() == 1 {
+            return self.tracks.values().next();
+        }
+        None
+    }
+
+    /// Processes an fMP4 init segment (`moov`), media segment (`moof`+`mdat`),
+    /// or combined `moov`+`moof`+`mdat` segment. Non-fMP4 payloads pass through unchanged.
+    pub fn process_segment(&mut self, data: &[u8], segment_url: &str) -> Vec<u8> {
+        if data.len() < 16 {
+            return data.to_vec();
+        }
+        let first_type = &data[4..8];
+        if !matches!(
+            first_type,
+            b"ftyp" | b"styp" | b"moov" | b"moof" | b"sidx" | b"emsg" | b"free" | b"skip" | b"prft"
+        ) {
+            return data.to_vec();
+        }
+        let boxes: Vec<BoxSpan> = iter_box_spans(data).collect();
+        if boxes.is_empty() {
+            return data.to_vec();
+        }
+        let has_moov = boxes.iter().any(|b| &b.kind == b"moov");
+        let has_moof = boxes.iter().any(|b| &b.kind == b"moof");
+        if !has_moov && !has_moof {
+            return data.to_vec();
+        }
+
+        let scope = segment_scope(segment_url);
+        let after_init = if has_moov {
+            self.process_init_boxes(data, &boxes, &scope)
+        } else {
+            None
+        };
+
+        let media_src = after_init.as_deref().unwrap_or(data);
+        if has_moof {
+            let media_boxes: Vec<BoxSpan> = iter_box_spans(media_src).collect();
+            if let Some(decrypted) = self.process_media_boxes(media_src, &media_boxes, &scope) {
+                return decrypted;
+            }
+        }
+
+        after_init.unwrap_or_else(|| data.to_vec())
     }
 
     /// Processes an fMP4 init segment (`moov`), recording track crypto metadata
     /// and stripping `pssh` / `sinf` encryption boxes so standard players accept it.
     pub fn process_init_segment(&mut self, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len());
-        for (box_type, payload) in iter_boxes(data) {
-            if &box_type == b"moov" {
-                let cleaned = self.rewrite_moov(payload);
-                pack_box(&mut out, b"moov", &cleaned);
-            } else if &box_type != b"pssh" {
-                pack_box(&mut out, &box_type, payload);
-            }
+        let boxes: Vec<BoxSpan> = iter_box_spans(data).collect();
+        if boxes.is_empty() {
+            return data.to_vec();
         }
-        if out.is_empty() {
-            data.to_vec()
-        } else {
-            out
-        }
+        let scope = (String::new(), String::new());
+        self.process_init_boxes(data, &boxes, &scope)
+            .unwrap_or_else(|| data.to_vec())
     }
 
-    /// Decrypts an fMP4 media segment (`moof` + `mdat`) in-place using parsed `senc` IVs.
+    /// Decrypts an fMP4 media segment (`moof` + `mdat`) using parsed `senc` IVs or CBCS constant IVs.
     pub fn decrypt_media_segment(&self, data: &[u8]) -> Vec<u8> {
-        let boxes: Vec<([u8; 4], &[u8])> = iter_boxes(data).collect();
-        let mut out = Vec::with_capacity(data.len());
-        let mut pending_senc: Option<(u32, Vec<SampleAux>)> = None;
-
-        for (box_type, payload) in boxes {
-            if &box_type == b"moof" {
-                let (track_id, aux) = parse_moof_senc(payload, &self.tracks);
-                if let Some(tid) = track_id {
-                    pending_senc = Some((tid, aux));
-                }
-                pack_box(&mut out, &box_type, payload);
-            } else if &box_type == b"mdat" {
-                let mut mdat = payload.to_vec();
-                if let Some((tid, aux)) = pending_senc.take() {
-                    if let Some(info) = self.tracks.get(&tid) {
-                        if let Some(key) = self
-                            .keys
-                            .get(&info.default_kid)
-                            .or(self.fallback_key.as_ref())
-                        {
-                            decrypt_mdat_samples(&mut mdat, info, key, &aux);
-                        }
-                    }
-                }
-                pack_box(&mut out, b"mdat", &mdat);
-            } else if &box_type != b"pssh" {
-                pack_box(&mut out, &box_type, payload);
-            }
+        let boxes: Vec<BoxSpan> = iter_box_spans(data).collect();
+        if boxes.is_empty() {
+            return data.to_vec();
         }
-
-        if out.is_empty() {
-            data.to_vec()
-        } else {
-            out
-        }
+        let scope = (String::new(), String::new());
+        self.process_media_boxes(data, &boxes, &scope)
+            .unwrap_or_else(|| data.to_vec())
     }
 
-    fn rewrite_moov(&mut self, moov: &[u8]) -> Vec<u8> {
+    fn process_init_boxes(
+        &mut self,
+        data: &[u8],
+        boxes: &[BoxSpan],
+        scope: &(String, String),
+    ) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut changed = false;
+        for b in boxes {
+            if &b.kind == b"pssh" {
+                changed = true;
+                continue;
+            }
+            if &b.kind == b"moov" {
+                let (cleaned, moov_changed) = self.rewrite_moov(b.payload(data), scope);
+                pack_box(&mut out, b"moov", &cleaned);
+                changed |= moov_changed;
+            } else {
+                out.extend_from_slice(&data[b.start..b.end]);
+            }
+        }
+        changed.then_some(out)
+    }
+
+    fn process_media_boxes(
+        &self,
+        data: &[u8],
+        boxes: &[BoxSpan],
+        scope: &(String, String),
+    ) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0usize;
+        let mut any_changed = false;
+
+        while i < boxes.len() {
+            let b = boxes[i];
+            if &b.kind == b"pssh" {
+                any_changed = true;
+                i += 1;
+                continue;
+            }
+            if &b.kind == b"moof" && i + 1 < boxes.len() && &boxes[i + 1].kind == b"mdat" {
+                let m = boxes[i + 1];
+                if let Some((new_moof, new_mdat)) = self.decrypt_moof_mdat(data, b, m, scope) {
+                    out.extend_from_slice(&new_moof);
+                    out.extend_from_slice(&new_mdat);
+                    any_changed = true;
+                } else {
+                    out.extend_from_slice(&data[b.start..b.end]);
+                    out.extend_from_slice(&data[m.start..m.end]);
+                }
+                i += 2;
+                continue;
+            }
+            out.extend_from_slice(&data[b.start..b.end]);
+            i += 1;
+        }
+        any_changed.then_some(out)
+    }
+
+    fn rewrite_moov(&mut self, moov: &[u8], scope: &(String, String)) -> (Vec<u8>, bool) {
         let mut out = Vec::with_capacity(moov.len());
+        let mut changed = false;
         for (bt, payload) in iter_boxes(moov) {
             if &bt == b"pssh" {
+                changed = true;
                 continue;
             }
             if &bt == b"trak" {
-                let rewritten = self.rewrite_trak(payload);
+                let (rewritten, trak_changed) = self.rewrite_trak(payload, scope);
                 pack_box(&mut out, b"trak", &rewritten);
+                changed |= trak_changed;
             } else {
                 pack_box(&mut out, &bt, payload);
             }
         }
-        out
+        (out, changed)
     }
 
-    fn rewrite_trak(&mut self, trak: &[u8]) -> Vec<u8> {
+    fn rewrite_trak(&mut self, trak: &[u8], scope: &(String, String)) -> (Vec<u8>, bool) {
         let mut track_id = 0u32;
         for (bt, payload) in iter_boxes(trak) {
             if &bt == b"tkhd" {
                 track_id = parse_tkhd_track_id(payload).unwrap_or(0);
+                break;
             }
         }
         let mut info: Option<TrackCryptoInfo> = None;
-        let rewritten = strip_sinf_recursive(trak, &mut info);
+        let (rewritten, changed) = strip_sinf_recursive(trak, &mut info);
         if let Some(crypto) = info {
-            if track_id > 0 {
-                self.tracks.insert(track_id, crypto);
-            }
+            self.record_track(track_id, crypto, scope);
         }
-        rewritten
+        (rewritten, changed)
+    }
+
+    fn decrypt_moof_mdat(
+        &self,
+        raw: &[u8],
+        moof: BoxSpan,
+        mdat: BoxSpan,
+        scope: &(String, String),
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let moof_payload = moof.payload(raw);
+        let old_moof_size = moof.end - moof.start;
+        let mut mdat_buf = raw[mdat.start..mdat.end].to_vec();
+
+        enum MoofChild<'a> {
+            Raw([u8; 4], &'a [u8]),
+            Traf {
+                children: Vec<([u8; 4], &'a [u8])>,
+                adjust_trun: bool,
+            },
+        }
+
+        let mut moof_children: Vec<MoofChild<'_>> = Vec::new();
+        let mut decrypted_any = false;
+
+        for (btype, payload) in iter_boxes(moof_payload) {
+            if &btype == b"pssh" {
+                decrypted_any = true;
+                continue;
+            }
+            if &btype != b"traf" {
+                moof_children.push(MoofChild::Raw(btype, payload));
+                continue;
+            }
+
+            let mut track_id = 0u32;
+            let mut base_data_offset: Option<u64> = None;
+            let mut default_sample_size = 0u32;
+            let mut default_base_is_moof = false;
+            let mut truns: Vec<(Option<i32>, Vec<u32>)> = Vec::new();
+            let mut senc_payload: Option<&[u8]> = None;
+            let mut seig_entries: Vec<SeigEntry> = Vec::new();
+            let mut seig_map: Vec<u32> = Vec::new();
+
+            let mut kept_children: Vec<([u8; 4], &[u8])> = Vec::new();
+            let mut stripped_in_traf = false;
+
+            for (ctype, cbody) in iter_boxes(payload) {
+                if &ctype == b"tfhd" {
+                    if let Some((tid, bdo, def_sz, dbim)) = parse_tfhd(cbody) {
+                        track_id = tid;
+                        base_data_offset = bdo;
+                        if let Some(sz) = def_sz {
+                            default_sample_size = sz;
+                        }
+                        default_base_is_moof = dbim;
+                    }
+                    kept_children.push((ctype, cbody));
+                } else if &ctype == b"trun" {
+                    truns.push(parse_trun(cbody, default_sample_size));
+                    kept_children.push((ctype, cbody));
+                } else if &ctype == b"senc" {
+                    senc_payload = Some(cbody);
+                    stripped_in_traf = true;
+                } else if &ctype == b"uuid" && cbody.len() >= 16 && cbody[..16] == PIFF_SENC_UUID {
+                    senc_payload = Some(&cbody[16..]);
+                    stripped_in_traf = true;
+                } else if matches!(&ctype, b"saio" | b"saiz" | b"pssh") {
+                    stripped_in_traf = true;
+                } else if &ctype == b"sgpd" && cbody.len() >= 8 && &cbody[4..8] == b"seig" {
+                    seig_entries = parse_seig_sgpd(cbody);
+                    stripped_in_traf = true;
+                } else if &ctype == b"sbgp" && cbody.len() >= 8 && &cbody[4..8] == b"seig" {
+                    seig_map = parse_seig_sbgp(cbody);
+                    stripped_in_traf = true;
+                } else {
+                    kept_children.push((ctype, cbody));
+                }
+            }
+
+            let tinfo = self.get_track_info(track_id, scope);
+            if tinfo.is_none() && senc_payload.is_none() {
+                moof_children.push(MoofChild::Traf {
+                    children: kept_children,
+                    adjust_trun: false,
+                });
+                continue;
+            }
+
+            let iv_size = if let Some(info) = tinfo {
+                info.default_iv_size as usize
+            } else if let Some(sp) = senc_payload {
+                if sp.len() >= 8 {
+                    let s_flags = u32::from_be_bytes([0, sp[1], sp[2], sp[3]]);
+                    let s_cnt = u32::from_be_bytes([sp[4], sp[5], sp[6], sp[7]]) as usize;
+                    if (s_flags & 0x02) == 0 && s_cnt > 0 && sp.len() - 8 == s_cnt * 16 {
+                        16
+                    } else {
+                        8
+                    }
+                } else {
+                    8
+                }
+            } else {
+                8
+            };
+
+            let scheme = tinfo.map(|t| t.scheme).unwrap_or(*b"cenc");
+            let default_kid = tinfo.map(|t| t.default_kid).unwrap_or([0u8; 16]);
+            let default_cblk = tinfo.map(|t| t.crypt_byte_block).unwrap_or(0);
+            let default_sblk = tinfo.map(|t| t.skip_byte_block).unwrap_or(0);
+            let default_civ = tinfo.and_then(|t| t.default_constant_iv);
+
+            let senc_samples = senc_payload
+                .map(|sp| parse_senc(sp, iv_size, default_civ.unwrap_or([0u8; 16])))
+                .unwrap_or_default();
+
+            let can_decrypt = !senc_samples.is_empty()
+                || (tinfo.is_some_and(|t| t.is_protected != 0)
+                    && iv_size == 0
+                    && default_civ.is_some());
+
+            if can_decrypt && !truns.is_empty() {
+                let mut sample_idx = 0usize;
+                let mut cur_mdat_off: isize = mdat.header_len as isize;
+                for (data_offset, sizes) in &truns {
+                    if let Some(doff) = *data_offset {
+                        let abs_pos: i64 = if let Some(bdo) = base_data_offset {
+                            (bdo as i64).saturating_add(doff as i64)
+                        } else {
+                            (moof.start as i64).saturating_add(doff as i64)
+                        };
+                        cur_mdat_off = (abs_pos - (mdat.start as i64)) as isize;
+                    }
+
+                    for &sz_u32 in sizes {
+                        let sz = sz_u32 as usize;
+                        if cur_mdat_off < 0
+                            || (cur_mdat_off as usize).saturating_add(sz) > mdat_buf.len()
+                        {
+                            cur_mdat_off = cur_mdat_off.saturating_add(sz as isize);
+                            sample_idx += 1;
+                            continue;
+                        }
+
+                        let mut is_prot = tinfo.map(|t| t.is_protected).unwrap_or(1);
+                        let mut kid = default_kid;
+                        let mut cblk = default_cblk;
+                        let mut sblk = default_sblk;
+                        let mut civ = default_civ;
+
+                        if let Some(&gidx) = seig_map.get(sample_idx) {
+                            let idx0 = if gidx >= 0x10001 {
+                                Some((gidx - 0x10001) as usize)
+                            } else if gidx >= 1 {
+                                Some((gidx - 1) as usize)
+                            } else {
+                                None
+                            };
+                            if let Some(se) = idx0.and_then(|i| seig_entries.get(i)) {
+                                is_prot = se.is_protected;
+                                kid = se.kid;
+                                cblk = se.crypt_byte_block;
+                                sblk = se.skip_byte_block;
+                                if se.constant_iv.is_some() {
+                                    civ = se.constant_iv;
+                                }
+                            }
+                        }
+
+                        if is_prot != 0 {
+                            if let Some(key) = self.resolve_key(&kid) {
+                                let (iv, subs): ([u8; 16], &[(u16, u32)]) =
+                                    if let Some(s) = senc_samples.get(sample_idx) {
+                                        let iv_use = if s.iv == [0u8; 16] {
+                                            civ.unwrap_or(s.iv)
+                                        } else {
+                                            s.iv
+                                        };
+                                        (iv_use, s.subsamples.as_slice())
+                                    } else {
+                                        (civ.unwrap_or([0u8; 16]), &[])
+                                    };
+                                let start_off = cur_mdat_off as usize;
+                                let slice = &mut mdat_buf[start_off..start_off + sz];
+                                if &scheme == b"cbcs" || &scheme == b"cbc1" {
+                                    decrypt_sample_cbcs(
+                                        slice,
+                                        &key,
+                                        &iv,
+                                        subs,
+                                        if &scheme == b"cbcs" { cblk } else { 0 },
+                                        if &scheme == b"cbcs" { sblk } else { 0 },
+                                    );
+                                } else {
+                                    decrypt_sample_cenc(slice, &key, &iv, subs);
+                                }
+                                decrypted_any = true;
+                            }
+                        }
+
+                        cur_mdat_off = cur_mdat_off.saturating_add(sz as isize);
+                        sample_idx += 1;
+                    }
+                }
+            }
+
+            let adjust_trun =
+                stripped_in_traf && (base_data_offset.is_none() || default_base_is_moof);
+            if stripped_in_traf {
+                decrypted_any = true;
+            }
+            moof_children.push(MoofChild::Traf {
+                children: kept_children,
+                adjust_trun,
+            });
+        }
+
+        if !decrypted_any {
+            return None;
+        }
+
+        let build_moof = |delta: i32| -> Vec<u8> {
+            let mut inner = Vec::with_capacity(old_moof_size);
+            for child in &moof_children {
+                match child {
+                    MoofChild::Raw(bt, body) => pack_box(&mut inner, bt, body),
+                    MoofChild::Traf {
+                        children,
+                        adjust_trun,
+                    } => {
+                        let mut traf_buf = Vec::new();
+                        for (ct, cb) in children {
+                            if ct == b"trun" && *adjust_trun && delta != 0 {
+                                let patched = patch_trun_data_offset(cb, delta);
+                                pack_box(&mut traf_buf, ct, &patched);
+                            } else {
+                                pack_box(&mut traf_buf, ct, cb);
+                            }
+                        }
+                        pack_box(&mut inner, b"traf", &traf_buf);
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(inner.len() + 8);
+            pack_box(&mut out, b"moof", &inner);
+            out
+        };
+
+        let probe = build_moof(0);
+        let size_delta = (probe.len() as i64 - old_moof_size as i64) as i32;
+        let final_moof = if size_delta != 0 {
+            build_moof(size_delta)
+        } else {
+            probe
+        };
+        Some((final_moof, mdat_buf))
     }
 }
 
-#[derive(Debug, Clone)]
-struct SampleAux {
-    iv: [u8; 16],
-    subsamples: Vec<(u16, u32)>,
-    sample_size: Option<u32>,
+#[derive(Debug, Clone, Copy)]
+struct BoxSpan {
+    start: usize,
+    header_len: usize,
+    end: usize,
+    kind: [u8; 4],
 }
 
-fn iter_boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+impl BoxSpan {
+    fn payload<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        &data[self.start + self.header_len..self.end]
+    }
+}
+
+fn iter_box_spans(data: &[u8]) -> impl Iterator<Item = BoxSpan> + '_ {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
         if pos + 8 > data.len() {
             return None;
         }
         let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        let bt = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+        let kind = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
         let (header_len, total_len) = if size32 == 0 {
             (8usize, data.len() - pos)
         } else if size32 == 1 {
@@ -256,13 +751,23 @@ fn iter_boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
         if total_len < header_len || pos.checked_add(total_len)? > data.len() {
             return None;
         }
-        let payload = &data[pos + header_len..pos + total_len];
+        let span = BoxSpan {
+            start: pos,
+            header_len,
+            end: pos + total_len,
+            kind,
+        };
         pos += total_len;
-        Some((bt, payload))
+        Some(span)
     })
 }
 
+fn iter_boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    iter_box_spans(data).map(move |span| (span.kind, span.payload(data)))
+}
+
 /// True when `data` has a top-level MP4 box of the given type.
+#[allow(dead_code)]
 pub fn has_top_level_box(data: &[u8], wanted: &[u8; 4]) -> bool {
     iter_boxes(data).any(|(kind, _)| &kind == wanted)
 }
@@ -288,36 +793,41 @@ fn parse_tkhd_track_id(payload: &[u8]) -> Option<u32> {
     ]))
 }
 
-fn strip_sinf_recursive(data: &[u8], out_info: &mut Option<TrackCryptoInfo>) -> Vec<u8> {
+fn strip_sinf_recursive(data: &[u8], out_info: &mut Option<TrackCryptoInfo>) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(data.len());
+    let mut changed = false;
     for (bt, payload) in iter_boxes(data) {
         if matches!(&bt, b"mdia" | b"minf" | b"stbl") {
-            let inner = strip_sinf_recursive(payload, out_info);
+            let (inner, c) = strip_sinf_recursive(payload, out_info);
             pack_box(&mut out, &bt, &inner);
+            changed |= c;
         } else if &bt == b"stsd" && payload.len() >= 8 {
             let mut stsd = payload[..8].to_vec();
             for (entry_bt, entry_payload) in iter_boxes(&payload[8..]) {
-                if matches!(&entry_bt, b"encv" | b"enca") {
-                    let hdr_len = if &entry_bt == b"encv" {
-                        78usize
-                    } else {
-                        28usize
+                if matches!(&entry_bt, b"encv" | b"enca" | b"encs" | b"enct") {
+                    let hdr_len = match &entry_bt {
+                        b"encv" => 78usize,
+                        b"enca" => 28usize,
+                        _ => 8usize,
                     };
                     if entry_payload.len() >= hdr_len {
-                        let mut orig_fmt = entry_bt;
+                        let mut orig_fmt: Option<[u8; 4]> = None;
                         let mut entry_out = entry_payload[..hdr_len].to_vec();
                         for (sub_bt, sub_p) in iter_boxes(&entry_payload[hdr_len..]) {
                             if &sub_bt == b"sinf" {
                                 if let Some((fmt, crypto)) = parse_sinf(sub_p) {
-                                    orig_fmt = fmt;
+                                    orig_fmt = Some(fmt);
                                     *out_info = Some(crypto);
                                 }
                             } else {
                                 pack_box(&mut entry_out, &sub_bt, sub_p);
                             }
                         }
-                        pack_box(&mut stsd, &orig_fmt, &entry_out);
-                        continue;
+                        if let Some(fmt) = orig_fmt {
+                            pack_box(&mut stsd, &fmt, &entry_out);
+                            changed = true;
+                            continue;
+                        }
                     }
                 }
                 pack_box(&mut stsd, &entry_bt, entry_payload);
@@ -327,17 +837,17 @@ fn strip_sinf_recursive(data: &[u8], out_info: &mut Option<TrackCryptoInfo>) -> 
             pack_box(&mut out, &bt, payload);
         }
     }
-    out
+    (out, changed)
 }
 
 fn parse_sinf(sinf: &[u8]) -> Option<([u8; 4], TrackCryptoInfo)> {
-    let mut orig_fmt = *b"avc1";
+    let mut orig_fmt: Option<[u8; 4]> = None;
     let mut scheme = *b"cenc";
-    let mut tenc: Option<(u8, [u8; 16], Option<[u8; 16]>, u8, u8)> = None;
+    let mut tenc: Option<(u8, u8, [u8; 16], Option<[u8; 16]>, u8, u8)> = None;
 
     for (bt, p) in iter_boxes(sinf) {
         if &bt == b"frma" && p.len() >= 4 {
-            orig_fmt = [p[0], p[1], p[2], p[3]];
+            orig_fmt = Some([p[0], p[1], p[2], p[3]]);
         } else if &bt == b"schm" && p.len() >= 8 {
             scheme = [p[4], p[5], p[6], p[7]];
         } else if &bt == b"schi" {
@@ -351,28 +861,50 @@ fn parse_sinf(sinf: &[u8]) -> Option<([u8; 4], TrackCryptoInfo)> {
                         0
                     };
                     let skip_block = if version >= 1 { crypt_skip & 0x0F } else { 0 };
+                    let is_protected = sp[6];
                     let iv_size = sp[7];
                     let mut kid = [0u8; 16];
                     kid.copy_from_slice(&sp[8..24]);
-                    let const_iv = if iv_size == 0 && sp.len() >= 41 && sp[24] == 16 {
-                        let mut iv = [0u8; 16];
-                        iv.copy_from_slice(&sp[25..41]);
-                        Some(iv)
+                    let const_iv = if is_protected != 0 && iv_size == 0 && sp.len() >= 25 {
+                        let clen = sp[24] as usize;
+                        if clen > 0 && sp.len() >= 25 + clen {
+                            let mut iv = [0u8; 16];
+                            let n = clen.min(16);
+                            iv[..n].copy_from_slice(&sp[25..25 + n]);
+                            Some(iv)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
-                    tenc = Some((iv_size, kid, const_iv, crypt_block, skip_block));
+                    tenc = Some((
+                        is_protected,
+                        iv_size,
+                        kid,
+                        const_iv,
+                        crypt_block,
+                        skip_block,
+                    ));
                 }
             }
         }
     }
 
-    let (default_iv_size, default_kid, default_constant_iv, crypt_byte_block, skip_byte_block) =
-        tenc?;
+    let orig = orig_fmt?;
+    let (
+        is_protected,
+        default_iv_size,
+        default_kid,
+        default_constant_iv,
+        crypt_byte_block,
+        skip_byte_block,
+    ) = tenc?;
     Some((
-        orig_fmt,
+        orig,
         TrackCryptoInfo {
             scheme,
+            is_protected,
             default_iv_size,
             default_kid,
             default_constant_iv,
@@ -382,76 +914,190 @@ fn parse_sinf(sinf: &[u8]) -> Option<([u8; 4], TrackCryptoInfo)> {
     ))
 }
 
-fn parse_moof_senc(
-    moof: &[u8],
-    tracks: &HashMap<u32, TrackCryptoInfo>,
-) -> (Option<u32>, Vec<SampleAux>) {
-    for (bt, payload) in iter_boxes(moof) {
-        if &bt != b"traf" {
-            continue;
-        }
-        let mut track_id = None;
-        let mut default_sample_size = None;
-        let mut trun_sizes: Vec<u32> = Vec::new();
-        let mut senc_bytes: Option<&[u8]> = None;
-
-        for (tbt, tp) in iter_boxes(payload) {
-            if &tbt == b"tfhd" && tp.len() >= 8 {
-                let flags = u32::from_be_bytes([0, tp[1], tp[2], tp[3]]);
-                track_id = Some(u32::from_be_bytes([tp[4], tp[5], tp[6], tp[7]]));
-                let mut off = 8usize;
-                if (flags & 0x01) != 0 {
-                    off += 8;
-                }
-                if (flags & 0x02) != 0 {
-                    off += 4;
-                }
-                if (flags & 0x08) != 0 {
-                    off += 4;
-                }
-                if (flags & 0x10) != 0 && tp.len() >= off + 4 {
-                    default_sample_size = Some(u32::from_be_bytes([
-                        tp[off],
-                        tp[off + 1],
-                        tp[off + 2],
-                        tp[off + 3],
-                    ]));
-                }
-            } else if &tbt == b"trun" && tp.len() >= 8 {
-                trun_sizes = parse_trun_sample_sizes(tp, default_sample_size);
-            } else if &tbt == b"senc" {
-                senc_bytes = Some(tp);
-            }
-        }
-
-        if let (Some(tid), Some(senc)) = (track_id, senc_bytes) {
-            let iv_size = tracks
-                .get(&tid)
-                .map(|c| c.default_iv_size as usize)
-                .unwrap_or(8);
-            let const_iv = tracks
-                .get(&tid)
-                .and_then(|c| c.default_constant_iv)
-                .unwrap_or([0u8; 16]);
-            let mut aux = parse_senc(senc, iv_size, const_iv);
-            for (i, entry) in aux.iter_mut().enumerate() {
-                entry.sample_size = trun_sizes.get(i).copied().or(default_sample_size);
-            }
-            return (Some(tid), aux);
-        }
+fn parse_seig_sgpd(payload: &[u8]) -> Vec<SeigEntry> {
+    let mut entries = Vec::new();
+    if payload.len() < 12 || &payload[4..8] != b"seig" {
+        return entries;
     }
-    (None, Vec::new())
+    let version = payload[0];
+    let mut pos = 8usize;
+    let mut default_length = 0usize;
+    if version >= 1 {
+        if pos + 4 > payload.len() {
+            return entries;
+        }
+        default_length =
+            u32::from_be_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]])
+                as usize;
+        pos += 4;
+    }
+    if version >= 2 {
+        pos += 4;
+    }
+    if pos + 4 > payload.len() {
+        return entries;
+    }
+    let entry_count =
+        u32::from_be_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]])
+            as usize;
+    pos += 4;
+    for _ in 0..entry_count.min(4096) {
+        let desc_len = if version >= 1 && default_length == 0 {
+            if pos + 4 > payload.len() {
+                break;
+            }
+            let l = u32::from_be_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]) as usize;
+            pos += 4;
+            l
+        } else if default_length > 0 {
+            default_length
+        } else {
+            20
+        };
+        if desc_len < 20 || pos + desc_len > payload.len() {
+            break;
+        }
+        let ep = &payload[pos..pos + desc_len];
+        pos += desc_len;
+        let crypt_byte_block = (ep[1] >> 4) & 0x0F;
+        let skip_byte_block = ep[1] & 0x0F;
+        let is_protected = ep[2];
+        let iv_size = ep[3];
+        let mut kid = [0u8; 16];
+        kid.copy_from_slice(&ep[4..20]);
+        let constant_iv = if is_protected != 0 && iv_size == 0 && ep.len() >= 21 {
+            let clen = ep[20] as usize;
+            if clen > 0 && ep.len() >= 21 + clen {
+                let mut iv = [0u8; 16];
+                let n = clen.min(16);
+                iv[..n].copy_from_slice(&ep[21..21 + n]);
+                Some(iv)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        entries.push(SeigEntry {
+            is_protected,
+            kid,
+            crypt_byte_block,
+            skip_byte_block,
+            constant_iv,
+        });
+    }
+    entries
 }
 
-fn parse_trun_sample_sizes(trun: &[u8], default_size: Option<u32>) -> Vec<u32> {
-    if trun.len() < 8 {
+fn parse_seig_sbgp(payload: &[u8]) -> Vec<u32> {
+    if payload.len() < 12 || &payload[4..8] != b"seig" {
         return Vec::new();
+    }
+    let version = payload[0];
+    let mut pos = if version == 1 { 12usize } else { 8usize };
+    if pos + 4 > payload.len() {
+        return Vec::new();
+    }
+    let entry_count =
+        u32::from_be_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]])
+            as usize;
+    pos += 4;
+    let mut out = Vec::new();
+    for _ in 0..entry_count.min(4096) {
+        if pos + 8 > payload.len() {
+            break;
+        }
+        let sample_count = u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]) as usize;
+        let group_idx = u32::from_be_bytes([
+            payload[pos + 4],
+            payload[pos + 5],
+            payload[pos + 6],
+            payload[pos + 7],
+        ]);
+        pos += 8;
+        let capped = sample_count.min(65536usize.saturating_sub(out.len()));
+        out.extend(std::iter::repeat_n(group_idx, capped));
+    }
+    out
+}
+
+fn parse_tfhd(payload: &[u8]) -> Option<(u32, Option<u64>, Option<u32>, bool)> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+    let track_id = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let mut pos = 8usize;
+    let mut base_data_offset = None;
+    let mut default_sample_size = None;
+    if (flags & 0x000001) != 0 {
+        if pos + 8 > payload.len() {
+            return None;
+        }
+        base_data_offset = Some(u64::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+            payload[pos + 4],
+            payload[pos + 5],
+            payload[pos + 6],
+            payload[pos + 7],
+        ]));
+        pos += 8;
+    }
+    if (flags & 0x000002) != 0 {
+        pos += 4;
+    }
+    if (flags & 0x000008) != 0 {
+        pos += 4;
+    }
+    if (flags & 0x000010) != 0 && pos + 4 <= payload.len() {
+        default_sample_size = Some(u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]));
+    }
+    let default_base_is_moof = (flags & 0x020000) != 0;
+    Some((
+        track_id,
+        base_data_offset,
+        default_sample_size,
+        default_base_is_moof,
+    ))
+}
+
+fn parse_trun(trun: &[u8], default_size: u32) -> (Option<i32>, Vec<u32>) {
+    if trun.len() < 8 {
+        return (None, Vec::new());
     }
     let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
     let count = u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]) as usize;
     let mut off = 8usize;
+    let mut data_offset = None;
     if (flags & 0x0001) != 0 {
-        off += 4; // data_offset
+        if off + 4 > trun.len() {
+            return (None, Vec::new());
+        }
+        data_offset = Some(i32::from_be_bytes([
+            trun[off],
+            trun[off + 1],
+            trun[off + 2],
+            trun[off + 3],
+        ]));
+        off += 4;
     }
     if (flags & 0x0004) != 0 {
         off += 4; // first_sample_flags
@@ -474,7 +1120,7 @@ fn parse_trun_sample_sizes(trun: &[u8], default_size: Option<u32>) -> Vec<u32> {
             off += 4;
             v
         } else {
-            default_size.unwrap_or(0)
+            default_size
         };
         if has_flags {
             off += 4;
@@ -484,7 +1130,28 @@ fn parse_trun_sample_sizes(trun: &[u8], default_size: Option<u32>) -> Vec<u32> {
         }
         out.push(sz);
     }
+    (data_offset, out)
+}
+
+fn patch_trun_data_offset(trun: &[u8], delta: i32) -> Vec<u8> {
+    if delta == 0 || trun.len() < 12 {
+        return trun.to_vec();
+    }
+    let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
+    if (flags & 0x0001) == 0 {
+        return trun.to_vec();
+    }
+    let old_off = i32::from_be_bytes([trun[8], trun[9], trun[10], trun[11]]);
+    let new_off = old_off.saturating_add(delta);
+    let mut out = trun.to_vec();
+    out[8..12].copy_from_slice(&new_off.to_be_bytes());
     out
+}
+
+#[derive(Debug, Clone)]
+struct SampleAux {
+    iv: [u8; 16],
+    subsamples: Vec<(u16, u32)>,
 }
 
 fn parse_senc(senc: &[u8], iv_size: usize, constant_iv: [u8; 16]) -> Vec<SampleAux> {
@@ -530,46 +1197,9 @@ fn parse_senc(senc: &[u8], iv_size: usize, constant_iv: [u8; 16]) -> Vec<SampleA
                 subsamples.push((clear, enc));
             }
         }
-        out.push(SampleAux {
-            iv,
-            subsamples,
-            sample_size: None,
-        });
+        out.push(SampleAux { iv, subsamples });
     }
     out
-}
-
-fn decrypt_mdat_samples(
-    mdat: &mut [u8],
-    info: &TrackCryptoInfo,
-    key: &[u8; 16],
-    samples: &[SampleAux],
-) {
-    let mut offset = 0usize;
-    for sample in samples {
-        let sample_len = match sample.sample_size {
-            Some(sz) if sz > 0 => sz as usize,
-            _ => mdat.len().saturating_sub(offset),
-        };
-        let end = offset.saturating_add(sample_len).min(mdat.len());
-        if offset >= end {
-            break;
-        }
-        let slice = &mut mdat[offset..end];
-        if &info.scheme == b"cbcs" {
-            decrypt_sample_cbcs(
-                slice,
-                key,
-                &sample.iv,
-                &sample.subsamples,
-                info.crypt_byte_block,
-                info.skip_byte_block,
-            );
-        } else {
-            decrypt_sample_cenc(slice, key, &sample.iv, &sample.subsamples);
-        }
-        offset = end;
-    }
 }
 
 pub fn decrypt_sample_cenc(
@@ -659,6 +1289,15 @@ mod tests {
     }
 
     #[test]
+    fn segment_scope_separates_audio_and_video_init_segments() {
+        let v_init = segment_scope("https://cdn.jio.com/live/video/init-stream0.m4s");
+        let v_seg = segment_scope("https://cdn.jio.com/live/video/chunk-stream0-00042.m4s");
+        let a_init = segment_scope("https://cdn.jio.com/live/audio/init-stream1.m4s");
+        assert_eq!(v_init, v_seg);
+        assert_ne!(v_init, a_init);
+    }
+
+    #[test]
     fn cenc_ctr_roundtrip_with_subsamples() {
         let key = [0x11u8; 16];
         let iv = [0x22u8; 16];
@@ -666,7 +1305,6 @@ mod tests {
         let mut buf = original.clone();
         let subs = [(11u16, (original.len() - 11) as u32)];
 
-        // CTR encryption == decryption
         decrypt_sample_cenc(&mut buf, &key, &iv, &subs);
         assert_eq!(&buf[..11], b"CLEAR_HEAD_");
         assert_ne!(&buf[11..], &original[11..]);

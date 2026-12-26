@@ -44,6 +44,13 @@ impl DesktopPrefs {
         }
     }
 
+    /// Returns a non-persisting clone with `player_id` overridden for one-shot launches ("Ask Every Time").
+    pub fn with_player_override(&self, player_id: impl Into<String>) -> Self {
+        let mut data = self.data.clone();
+        data.insert("player_id".to_string(), Value::String(player_id.into()));
+        Self { path: None, data }
+    }
+
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.data.get(key).and_then(Value::as_str)
     }

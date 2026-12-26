@@ -1,6 +1,8 @@
 //! External media player detection and launching (mpv, VLC, Celluloid, SMPlayer, Custom, Ask).
-//! Delegates to `moviebox_tui::player` for mpv/VLC header, subtitle, resume, and IPC progress tracking.
+//! Delegates to `moviebox_tui::player` for mpv/VLC header, subtitle, resume, and IPC progress tracking,
+//! while injecting Live TV mpv/FFmpeg flags (allowed_extensions=ALL, probe limits, reconnect, title).
 
+use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
 use moviebox_tui::player::{self, PlayerKind};
@@ -55,6 +57,45 @@ pub struct PlaybackLaunch<'a> {
     pub tracker: Option<(&'a str, &'a str, usize, usize)>,
     pub max_height: Option<u64>,
     pub title: &'a str,
+    pub is_live: bool,
+}
+
+/// Inserts extra player flags right before the `--` URL separator (or before the final arg)
+/// while preserving the executable, existing arguments, and environment variables.
+fn inject_args_before_url(base: &Command, extra: &[String]) -> Command {
+    if extra.is_empty() {
+        let mut rebuilt = Command::new(base.get_program());
+        for (k, v) in base.get_envs() {
+            if let Some(val) = v {
+                rebuilt.env(k, val);
+            } else {
+                rebuilt.env_remove(k);
+            }
+        }
+        rebuilt.args(base.get_args());
+        return rebuilt;
+    }
+
+    let orig_args: Vec<OsString> = base.get_args().map(|a| a.to_os_string()).collect();
+    let split_idx = orig_args
+        .iter()
+        .position(|a| a == "--" || a == "@@")
+        .unwrap_or_else(|| orig_args.len().saturating_sub(1));
+
+    let mut rebuilt = Command::new(base.get_program());
+    for (k, v) in base.get_envs() {
+        if let Some(val) = v {
+            rebuilt.env(k, val);
+        } else {
+            rebuilt.env_remove(k);
+        }
+    }
+    rebuilt.args(&orig_args[..split_idx]);
+    for arg in extra {
+        rebuilt.arg(arg);
+    }
+    rebuilt.args(&orig_args[split_idx..]);
+    rebuilt
 }
 
 /// Launches the selected player cleanly in a detached process without blocking the UI.
@@ -92,7 +133,7 @@ pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<St
         }
     };
 
-    let mut cmd = player::command(
+    let base_cmd = player::command(
         kind,
         req.url,
         req.subtitle_path,
@@ -102,6 +143,50 @@ pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<St
         req.tracker,
         req.max_height,
     );
+
+    let mut extra_args: Vec<String> = Vec::new();
+    match kind {
+        PlayerKind::Mpv => {
+            if !req.title.trim().is_empty() {
+                extra_args.push(format!("--force-media-title={}", req.title.trim()));
+            }
+            // Override tiny user mpv.conf probe limits so HLS/DASH/proxied streams open reliably.
+            extra_args.push("--demuxer-lavf-probesize=2097152".to_string());
+            extra_args.push(format!(
+                "--demuxer-lavf-analyzeduration={}",
+                if req.is_live { "5" } else { "3" }
+            ));
+            if req.is_live {
+                for flag in [
+                    "--ytdl=no",
+                    "--hwdec=auto-safe",
+                    "--framedrop=vo",
+                    "--demuxer-lavf-o-add=allowed_extensions=ALL",
+                    "--alang=hi,hin,en,eng",
+                    "--network-timeout=25",
+                    "--cache=yes",
+                    "--cache-secs=30",
+                    "--demuxer-readahead-secs=20",
+                    "--demuxer-max-bytes=48MiB",
+                    "--force-seekable=no",
+                    "--stream-lavf-o-add=reconnect=1",
+                    "--stream-lavf-o-add=reconnect_streamed=1",
+                    "--stream-lavf-o-add=reconnect_on_network_error=1",
+                    "--stream-lavf-o-add=reconnect_delay_max=5",
+                ] {
+                    extra_args.push(flag.to_string());
+                }
+            }
+        }
+        PlayerKind::Vlc => {
+            if !req.title.trim().is_empty() {
+                extra_args.push(format!("--meta-title={}", req.title.trim()));
+            }
+        }
+        _ => {}
+    }
+
+    let mut cmd = inject_args_before_url(&base_cmd, &extra_args);
     player::configure_detached_process(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -216,5 +301,20 @@ mod tests {
     fn split_shell_words_handles_quotes() {
         let parts = split_shell_words(r#""/opt/My Player/mpv" --fs "{url}""#);
         assert_eq!(parts, vec!["/opt/My Player/mpv", "--fs", "{url}"]);
+    }
+
+    #[test]
+    fn injects_live_flags_before_double_dash() {
+        let mut base = Command::new("mpv");
+        base.arg("--fs").arg("--").arg("http://127.0.0.1:9999/p/1/abc");
+        let rebuilt = inject_args_before_url(&base, &["--ytdl=no".to_string()]);
+        let args: Vec<String> = rebuilt
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["--fs", "--ytdl=no", "--", "http://127.0.0.1:9999/p/1/abc"]
+        );
     }
 }
