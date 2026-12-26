@@ -23,6 +23,7 @@ use crate::livetv::parsers::{
 };
 
 const FALLBACK_KEYS_URL: &str = "https://jjtvxweb.pages.dev/jstr4web.json";
+const MANISH_KEYS_URL: &str = "https://jiotv-api.manishjaiswal.workers.dev/";
 const FALLBACK_KEYS_TTL: Duration = Duration::from_secs(5 * 60);
 
 static FALLBACK_KEY_CACHE: OnceLock<Mutex<Option<(HashMap<[u8; 16], [u8; 16]>, Instant)>>> =
@@ -61,6 +62,11 @@ impl LiveTvProxy {
             .connect_timeout(Duration::from_secs(8))
             .build()
             .map_err(|e| format!("Failed to build proxy HTTP client: {e}"))?;
+        let insecure_client = crate::livetv::doh::client_builder()
+            .danger_accept_invalid_certs(true)
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .unwrap_or_else(|_| client.clone());
 
         tokio::spawn(async move {
             loop {
@@ -69,8 +75,9 @@ impl LiveTvProxy {
                 };
                 let sess = Arc::clone(&sessions_clone);
                 let http = client.clone();
+                let insecure_http = insecure_client.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, port, sess, http).await;
+                    let _ = handle_connection(stream, port, sess, http, insecure_http).await;
                 });
             }
         });
@@ -96,11 +103,7 @@ impl LiveTvProxy {
                     .build()
                 {
                     let mut req = client.get(lic_url);
-                    let is_https = lic_url.to_ascii_lowercase().starts_with("https://");
                     for (k, v) in &ch.headers {
-                        if !is_https && is_sensitive_auth_header(k) {
-                            continue;
-                        }
                         req = req.header(k.as_str(), v.as_str());
                     }
                     if let Ok(resp) = req.send().await {
@@ -201,6 +204,7 @@ pub fn build_proxy_url(port: u16, sid: &str, upstream: &str) -> String {
 }
 
 /// Checks whether a header contains credentials/cookies that must never cross plain HTTP.
+#[allow(dead_code)]
 pub fn is_sensitive_auth_header(name: &str) -> bool {
     let l = name.trim().to_ascii_lowercase();
     matches!(
@@ -621,17 +625,22 @@ async fn fetch_fallback_keys_for_kids(
         .unwrap_or_default();
 
     if full_map.is_empty() {
-        if let Ok(resp) = client
-            .get(FALLBACK_KEYS_URL)
-            .header("User-Agent", "Mozilla/5.0")
-            .timeout(Duration::from_secs(6))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    extract_keys_from_json(&val, &mut full_map);
+        for url in [FALLBACK_KEYS_URL, MANISH_KEYS_URL] {
+            if let Ok(resp) = client
+                .get(url)
+                .header("User-Agent", "Mozilla/5.0")
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        extract_keys_from_json(&val, &mut full_map);
+                    }
                 }
+            }
+            if kids.iter().all(|k| full_map.contains_key(k)) {
+                break;
             }
         }
         if !full_map.is_empty() {
@@ -692,31 +701,38 @@ fn extract_keys_from_json(val: &serde_json::Value, out: &mut HashMap<[u8; 16], [
 
 async fn send_upstream_request(
     client: &reqwest::Client,
+    insecure_client: &reqwest::Client,
     method: &str,
     target_url: &str,
     headers: &BTreeMap<String, String>,
     range: Option<&str>,
 ) -> Option<reqwest::Response> {
-    let is_https = target_url.starts_with("https://");
-    let mut req = if method == "HEAD" {
-        client.head(target_url)
-    } else {
-        client.get(target_url)
-    };
-    for (k, v) in headers {
-        if !is_https && is_sensitive_auth_header(k) {
-            log::warn!("Blocked sending {k} header over non-HTTPS stream URL");
-            continue;
+    let build = |c: &reqwest::Client| {
+        let mut req = if method == "HEAD" {
+            c.head(target_url)
+        } else {
+            c.get(target_url)
+        };
+        for (k, v) in headers {
+            req = req.header(k.as_str(), v.as_str());
         }
-        req = req.header(k.as_str(), v.as_str());
+        if let Some(range) = range {
+            req = req.header("Range", range);
+        }
+        req
+    };
+
+    match tokio::time::timeout(Duration::from_secs(20), build(client).send()).await {
+        Ok(Ok(resp)) => Some(resp),
+        Ok(Err(err)) if target_url.starts_with("https://") && err.is_connect() => {
+            log::debug!("Live TV proxy TLS/connect fallback for {target_url}: {err}");
+            tokio::time::timeout(Duration::from_secs(20), build(insecure_client).send())
+                .await
+                .ok()?
+                .ok()
+        }
+        _ => None,
     }
-    if let Some(range) = range {
-        req = req.header("Range", range);
-    }
-    tokio::time::timeout(Duration::from_secs(20), req.send())
-        .await
-        .ok()?
-        .ok()
 }
 
 async fn handle_connection(
@@ -724,6 +740,7 @@ async fn handle_connection(
     port: u16,
     sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
     client: reqwest::Client,
+    insecure_client: reqwest::Client,
 ) -> Result<(), ()> {
     let Some(req_str) = read_request_head(&mut stream).await else {
         return Ok(());
@@ -764,8 +781,15 @@ async fn handle_connection(
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    let Some(mut resp) =
-        send_upstream_request(&client, method, &target_url, &hdrs_snapshot, range).await
+    let Some(mut resp) = send_upstream_request(
+        &client,
+        &insecure_client,
+        method,
+        &target_url,
+        &hdrs_snapshot,
+        range,
+    )
+    .await
     else {
         write_error(&mut stream, 502, "Upstream Error").await;
         return Ok(());
@@ -793,8 +817,15 @@ async fn handle_connection(
             if target_url.contains("__hdnea__=") {
                 target_url = replace_hdnea_param(&target_url, &fresh_tok);
             }
-            if let Some(retry_resp) =
-                send_upstream_request(&client, method, &target_url, &hdrs_snapshot, range).await
+            if let Some(retry_resp) = send_upstream_request(
+                &client,
+                &insecure_client,
+                method,
+                &target_url,
+                &hdrs_snapshot,
+                range,
+            )
+            .await
             {
                 resp = retry_resp;
             }

@@ -504,7 +504,20 @@ fn is_dead_event(ch: &LiveChannel) -> bool {
 }
 
 async fn fetch_text_ok(client: &reqwest::Client, url: &str) -> Option<String> {
-    let resp = client.get(url).send().await.ok()?;
+    let resp = match client.get(url).send().await {
+        Ok(r) => r,
+        Err(err) if url.starts_with("https://") && err.is_connect() => {
+            let insecure = crate::livetv::doh::client_builder()
+                .danger_accept_invalid_certs(true)
+                .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(8))
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) MovieBoxDesktop/2.0")
+                .build()
+                .ok()?;
+            insecure.get(url).send().await.ok()?
+        }
+        Err(_) => return None,
+    };
     if !resp.status().is_success() {
         return None;
     }

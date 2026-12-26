@@ -20,7 +20,12 @@ fn load_app_icon() -> Option<egui::IconData> {
 /// so `moviebox_tui::net` uses public DNS primary and honors saved DoH settings.
 fn init_desktop_network_env() {
     let saved_prefs = prefs::DesktopPrefs::load_default();
-    let doh_provider = saved_prefs.doh_provider().trim();
+    let raw_doh = saved_prefs.doh_provider().trim();
+    let doh_provider = if raw_doh.is_empty() {
+        "cloudflare"
+    } else {
+        raw_doh
+    };
     let doh_custom = saved_prefs.doh_custom_url().trim();
     livetv::doh::set_active(doh_provider, doh_custom);
 
@@ -29,7 +34,7 @@ fn init_desktop_network_env() {
         if std::env::var_os("MOVIEBOX_DESKTOP").is_none() {
             std::env::set_var("MOVIEBOX_DESKTOP", "1");
         }
-        if std::env::var_os("MOVIEBOX_DOH").is_none() && !doh_provider.is_empty() {
+        if std::env::var_os("MOVIEBOX_DOH").is_none() {
             let val = if livetv::doh::is_active() { "1" } else { "0" };
             std::env::set_var("MOVIEBOX_DOH", val);
         }

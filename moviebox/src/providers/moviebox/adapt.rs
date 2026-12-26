@@ -725,7 +725,7 @@ pub fn is_deprecation_notice_url(url: &str) -> bool {
         || lower.contains("please_update")
         || lower.contains("update_app")
         || (lower.contains("aoneroom.com/other/") && lower.contains("upgrade"))
-        || lower.contains("macdn.aoneroom.com")
+        || (lower.contains("macdn.aoneroom.com") && lower.contains("/other/"))
 }
 
 /// Detects both known deprecation/upgrade notice URLs and heuristic trap clips

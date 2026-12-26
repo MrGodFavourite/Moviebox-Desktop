@@ -114,14 +114,20 @@ impl DetailsState {
     }
 
     pub fn current_season_number(&self) -> usize {
+        if !self.details.is_series() {
+            return 0;
+        }
         self.details
             .seasons
             .get(self.season_index)
             .map(|s| s.number)
-            .unwrap_or(if self.details.is_series() { 1 } else { 0 })
+            .unwrap_or(1)
     }
 
     pub fn current_episode_number(&self) -> usize {
+        if !self.details.is_series() {
+            return 0;
+        }
         self.details
             .seasons
             .get(self.season_index)

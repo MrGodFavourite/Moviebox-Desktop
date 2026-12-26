@@ -163,7 +163,7 @@ impl AppState {
         self.modals.selected_player = non_empty(prefs.player_id(), "mpv");
         self.modals.custom_player_cmd = prefs.custom_player_cmd().to_string();
         self.modals.custom_download_dir = prefs.download_dir().to_string();
-        self.modals.doh_provider = non_empty(prefs.doh_provider(), "system");
+        self.modals.doh_provider = non_empty(prefs.doh_provider(), "cloudflare");
         self.modals.doh_custom_url = prefs.doh_custom_url().to_string();
         crate::livetv::doh::set_active(&self.modals.doh_provider, &self.modals.doh_custom_url);
     }

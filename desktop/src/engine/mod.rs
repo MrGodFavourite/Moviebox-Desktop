@@ -391,7 +391,11 @@ async fn handle_command(
                             .as_deref()
                             .map(|u| moviebox_tui::service::upgrade_poster_url(u).into_owned()),
                         season: 0,
-                        episode: 1,
+                        episode: if item.media_type == moviebox_tui::providers::models::MediaType::Series {
+                            1
+                        } else {
+                            0
+                        },
                         progress: None,
                     })
                     .collect();
@@ -461,7 +465,7 @@ async fn handle_command(
                         None => (season.max(1), episode.max(1)),
                     }
                 } else {
-                    (season, episode.max(1))
+                    (0, 0)
                 };
                 let sid = details.id.value.clone();
                 let d_for_streams = details.clone();

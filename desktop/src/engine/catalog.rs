@@ -34,8 +34,8 @@ pub async fn load_local_library() -> (Vec<HomeCard>, Vec<HomeCard>) {
                         MediaType::Movie
                     },
                     poster_url: item.cover_url.clone(),
-                    season: item.season,
-                    episode: item.episode.max(1),
+                    season: if item.stype == 2 { item.season } else { 0 },
+                    episode: if item.stype == 2 { item.episode.max(1) } else { 0 },
                     progress: item.progress_percentage(),
                 }
             })
@@ -64,7 +64,7 @@ pub async fn load_local_library() -> (Vec<HomeCard>, Vec<HomeCard>) {
                     },
                     poster_url: item.cover_url.clone(),
                     season: 0,
-                    episode: 1,
+                    episode: if item.stype == 2 { 1 } else { 0 },
                     progress: None,
                 }
             })
@@ -106,7 +106,7 @@ pub async fn fetch_home(
                             media_type: item.media_type,
                             poster_url,
                             season: 0,
-                            episode: 1,
+                            episode: if item.media_type == MediaType::Series { 1 } else { 0 },
                             progress: None,
                         }
                     })
@@ -162,7 +162,7 @@ pub async fn fetch_home(
                             media_type: item.media_type,
                             poster_url: item.poster_url,
                             season: 0,
-                            episode: 1,
+                            episode: if item.media_type == MediaType::Series { 1 } else { 0 },
                             progress: None,
                         })
                         .collect();

@@ -1117,9 +1117,12 @@ impl MovieBoxApp {
         if self.state.screen != Screen::Details {
             self.state.previous_screen = self.state.screen;
         }
+        let is_series = card.media_type == MediaType::Series;
+        let init_season = if is_series { card.season } else { 0 };
+        let init_episode = if is_series { card.episode.max(1) } else { 0 };
         let mut details = DetailsState::new(placeholder, false);
-        details.want_season = card.season;
-        details.want_episode = card.episode.max(1);
+        details.want_season = init_season;
+        details.want_episode = init_episode;
         self.state.details = Some(details);
         self.state.screen = Screen::Details;
         self.details_req = self.new_req();
@@ -1127,8 +1130,8 @@ impl MovieBoxApp {
             req: self.details_req,
             provider: card.provider,
             subject_id: card.id,
-            season: card.season,
-            episode: card.episode.max(1),
+            season: init_season,
+            episode: init_episode,
         });
     }
 }
