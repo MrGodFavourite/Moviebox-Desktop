@@ -603,13 +603,14 @@ class DialogManager:
             btn.connect("clicked", lambda *_: (close_menu(), fn()))
             vbox.pack_start(btn, False, False, 0)
 
-        add_section("THIS TITLE")
-        add_action("Favorite / Unfavorite  (f)", lambda: self.send("f"))
-        add_action("Download  (d)", lambda: self.send("d"))
+        if not self.standalone:
+            add_section("THIS TITLE")
+            add_action("Favorite / Unfavorite  (f)", lambda: self.send("f"))
+            add_action("Download  (d)", lambda: self.send("d"))
 
         add_section("GO TO")
-        add_action("Search  (/)", lambda: self.send("/"))
         if not self.standalone:
+            add_action("Search  (/)", lambda: self.send("/"))
             add_action("Browse  (/browse)", lambda: self.send("/browse\r"))
             add_action("Watch History  (/history)", lambda: self.send("/history\r"))
             add_action("Favorites  (/favorites)", lambda: self.send("/favorites\r"))

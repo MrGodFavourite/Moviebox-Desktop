@@ -949,16 +949,19 @@ class LiveTvProxy:
                             last_exc = None
                         except ssl.SSLCertVerificationError as exc:
                             last_exc = exc
-                            if verify_ssl:
+                            if verify_ssl and not sess.is_jiotv:
                                 # Many third-party IPTV relays use self-signed or expired certs
                                 verify_ssl = False
+                                req_hdrs = {k: v for k, v in req_hdrs.items() if k.lower() not in ("cookie", "authorization")}
                                 continue
                             self.send_error(502, f"Upstream TLS failed: {exc}")
                             return
                         except Exception as exc:
                             last_exc = exc
-                            if verify_ssl and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                            if (verify_ssl and not sess.is_jiotv
+                                    and "CERTIFICATE_VERIFY_FAILED" in str(exc)):
                                 verify_ssl = False
+                                req_hdrs = {k: v for k, v in req_hdrs.items() if k.lower() not in ("cookie", "authorization")}
                                 continue
                             if attempt < max_attempts - 1:
                                 time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])

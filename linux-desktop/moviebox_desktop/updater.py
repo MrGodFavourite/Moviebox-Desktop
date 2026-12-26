@@ -221,7 +221,7 @@ class UpdateManager:
         dlg.show_all()
 
         def worker() -> None:
-            dest = Path(tempfile.gettempdir()) / release.asset.name
+            dest = Path(tempfile.mkdtemp(prefix="mb-update-")) / release.asset.name
             try:
                 req = urllib.request.Request(
                     release.asset.download_url,
@@ -245,6 +245,8 @@ class UpdateManager:
                     GLib.idle_add(dlg.destroy)
                     return
 
+                if release.asset.size_bytes and done != release.asset.size_bytes:
+                    raise OSError("incomplete download")
                 GLib.idle_add(dlg.destroy)
                 GLib.idle_add(self._install_package, dest)
             except Exception as exc:

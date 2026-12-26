@@ -64,6 +64,10 @@ def install_addon_direct(config_dir: Path, raw_url: str) -> tuple[bool, str]:
 
     entry = {
         "id": str(data["id"]),
+        **{f"provides_{kind}": kind in {r if isinstance(r, str) else r.get("name")
+                                       for r in data.get("resources") or []}
+           for kind in ("meta", "stream")},
+        "provides_catalog": bool(data.get("catalogs")),
         "name": str(data["name"]),
         "version": str(data.get("version") or "0.0.0"),
         "manifest_url": url,
@@ -71,7 +75,7 @@ def install_addon_direct(config_dir: Path, raw_url: str) -> tuple[bool, str]:
         "description": str(data.get("description") or ""),
     }
 
-    addons_file = config_dir / "addons.json"
+    addons_file = config_dir / "addons_config.json"
     config_dir.mkdir(parents=True, exist_ok=True)
     existing: list[dict] = []
     if addons_file.is_file():

@@ -30,6 +30,9 @@ MENU = ["Search", "Browse", "Favorite / Unfavorite", "Download", "Watch History"
         "Addons & Sources", "Settings"]
 
 
+ICONS = "⌕◎♡↓◷▭✦⚙"
+
+
 def rgb(value: str) -> tuple[float, ...]:
     return tuple(int(value[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
@@ -121,7 +124,10 @@ class TvWindow(Gtk.Window):
         except (OSError, ValueError):
             pass
         if self.live:
-            self.area.queue_draw()
+            sig = (len(self.live._all_channels), self.live.status_lbl.get_text())
+            if sig != getattr(self, "live_sig", None):
+                self.live_sig = sig
+                self.area.queue_draw()
         return True
 
     def rows(self) -> list:
@@ -134,8 +140,9 @@ class TvWindow(Gtk.Window):
 
     def channels(self) -> list:
         q = self.live_query.lower()
-        return [c for c in self.live._all_channels
-                if (self.live_cat == "All" or c.category == self.live_cat) and q in c.name.lower()]
+        kids = self.live_cat == "Kids"
+        return [c for c, kid in zip(self.live._all_channels, self.live._kids_flags)
+                if (self.live_cat == "All" or (kid if kids else c.category == self.live_cat)) and q in c.name.lower()]
 
     # ---------------------------------------------------------------- drawing
     def box(self, c, x, y, w, h, fill=None, r=18, stroke=None, width=2) -> None:
@@ -328,7 +335,8 @@ class TvWindow(Gtk.Window):
             y = 418 + i * 99
             if i == self.menu:
                 self.box(c, 155, y, 504, 90, "#26262d", 18)
-            self.text(c, label, 184, y + 20, 37, WHITE if i == self.menu else GREY)
+            self.text(c, ICONS[i], 184, y + 20, 37, WHITE if i == self.menu else GREY)
+            self.text(c, label, 254, y + 20, 37, WHITE if i == self.menu else GREY)
             self.hit(155, y, 504, 90, lambda i=i: self.menu_select(i))
         providers = self.state.get("providers", [])
         for i, name in enumerate(providers[:5]):
@@ -367,11 +375,12 @@ class TvWindow(Gtk.Window):
         self.box(c, 158, 64, 10, 56, LIVE_RED, 4)
         self.text(c, "Live TV", 190, 58, 58, bold=True)
         self.text(c, f"{len(items)} channels", 430, 76, 36, GREY)
-        self.button(c, f"{self.live._current_region_flag}  {self.live._current_region_name}", 2180, 42, 370, 96,
+        self.button(c, f"🌐  {self.live._current_region_flag}  {self.live._current_region_name}", 2180, 42, 370, 96,
                     False, self.live._show_country_dialog, fill="#17161c")
         self.box(c, 42, 170, 2492, 150, "#17161c", 30)
-        self.text(c, self.live_query or "Search channel...", 110, 220, 36, WHITE if self.live_query else GREY)
-        cats = ["All", *sorted({ch.category for ch in self.live._all_channels})]
+        self.text(c, "⌕   " + (self.live_query or "Search channel..."), 110, 220, 36, WHITE if self.live_query else GREY)
+        cats = ["All", *sorted({ch.category for ch in self.live._all_channels}
+                               | ({"Kids"} if any(self.live._kids_flags) else set()))]
         x, start = 42, max(0, cats.index(self.live_cat) - 8 if self.live_cat in cats else 0)
         for cat in cats[start:]:
             w = 70 + len(cat) * 19
@@ -440,7 +449,7 @@ class TvWindow(Gtk.Window):
 
     def confirm_popup(self, label: str) -> None:
         # These two need text entry, so use the desktop dialogs instead.
-        mode = {"Add addon URL": "addons", "Download Folder": "menu"}.get(label)
+        mode = {"Add addon URL": "addons-web", "Download Folder": "menu"}.get(label)
         if mode:
             self.engine.key("\x1b")
             self.open_dialog(mode)
@@ -448,13 +457,12 @@ class TvWindow(Gtk.Window):
             self.engine.key("\r")
 
     def open_live(self) -> None:
-        self.live = self.live or self.make_livetv(self)
+        self.live = self.live or getattr(self, "live_kept", None) or self.make_livetv(self)
         self.live_sel, self.live_query = 0, ""
         self.area.queue_draw()
 
     def close_live(self) -> None:
-        self.live.destroy()
-        self.live = None
+        self.live_kept, self.live = self.live, None  # keep its proxy running
         self.area.queue_draw()
 
     def pick_category(self, cat: str) -> None:

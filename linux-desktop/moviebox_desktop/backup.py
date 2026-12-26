@@ -56,9 +56,9 @@ class BackupManager:
                             restored += 1
         except Exception:
             pass
-        self.prefs.set("restore_checked", True)
         if restored > 0:
             self.prefs.load()
+        self.prefs.set("restore_checked", True)
         return restored
 
     def backup_sync(self) -> int:

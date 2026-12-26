@@ -351,7 +351,8 @@ def _launch_tv(
 
     def make_livetv(parent):
         # Never shown: it loads channels and handles playback for the TV screen.
-        return LiveTvWindow(parent, cache_dir, data_dir, PlayerBridge(prefs, runtime_dir), lambda _m: None, prefs)
+        return LiveTvWindow(parent, cache_dir, data_dir, PlayerBridge(parent, runtime_dir, data_dir, prefs, lambda _s: None,
+                                                             lambda _m: None, lambda: None), lambda _m: None, prefs)
 
     def open_dialog(mode: str) -> None:
         cmd = winsupport.self_command() if winsupport.IS_WINDOWS else [find_self_executable()]
@@ -450,10 +451,12 @@ def _run_standalone_livetv() -> int:
 
 def _run_standalone_dialog(mode: str) -> int:
     """On-demand GTK3 helper for --menu, --player, or --addons-web (exits immediately when closed)."""
+    import threading
+
     import gi
 
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk
+    from gi.repository import GLib, Gtk
 
     from .dialogs import DialogManager, export_diagnostics_async, run_self_test_async
     from .doh import DOH_CLOUDFLARE, configure_doh
@@ -572,7 +575,15 @@ def _run_standalone_dialog(mode: str) -> int:
 
     dm.show_menu()
     if dm._menu_dlg is not None:
-        dm._menu_dlg.connect("destroy", lambda *_: Gtk.main_quit())
+        def quit_when_idle() -> bool:
+            jobs = {"mb-updater", "mb-upd-dl", "mb-upd-install", "mb-selftest", "mb-diag"}
+            if any(t.name in jobs for t in threading.enumerate()) or any(
+                    w.get_visible() for w in Gtk.Window.list_toplevels() if w is not anchor):
+                return True
+            Gtk.main_quit()
+            return False
+
+        dm._menu_dlg.connect("destroy", lambda *_: GLib.timeout_add(500, quit_when_idle))
         Gtk.main()
     updater.cancel()
     player.shutdown()
@@ -620,6 +631,12 @@ def _run_open_player(url: str) -> int:
         resume_seconds=resume_sec,
         state_path=state_file,
     )
+    # Stay alive until the player closes, so the resume position gets saved.
+    import threading
+
+    for t in threading.enumerate():
+        if t.name in ("mb-player-exit", "mb-mpv-sync"):
+            t.join()
     return 0
 
 
