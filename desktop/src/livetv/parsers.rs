@@ -1,11 +1,27 @@
-//! Live TV playlist parsers (M3U with #EXTVLCOPT/#KODIPROP/pipe headers, iptv-org, IN_GEO)
-//! and Kids channel detection.
+//! Live TV playlist parsers (M3U with #EXTVLCOPT/#KODIPROP/#EXTHTTP/pipe headers,
+//! JioTV multi-worker + Manish Worker + dynamic __hdnea__ cookie refresh,
+//! India IN_GEO, AnyFilm TV, iptv-org) and Kids channel detection.
 
 use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::livetv::clearkey::normalize_hex_key;
 use crate::livetv::models::{CountryItem, LiveChannel, default_countries};
+
+pub const JIO_USER_AGENT: &str = "PlayTV/7.1.5 (Linux;Android 8.1.0) ExoPlayerLib/2.11.7";
+const JIO_COOKIE_TTL: Duration = Duration::from_secs(15 * 60);
+
+const DEAD_EVENT_WORDS: &[&str] = &[
+    "no live",
+    "match ended",
+    "event ended",
+    "coming soon",
+    "offline",
+    "not started",
+];
+
+static JIO_COOKIE_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 
 pub fn is_kids_channel(name: &str, category: &str) -> bool {
     let cat_l = category.to_ascii_lowercase();
@@ -40,6 +56,112 @@ pub fn is_kids_channel(name: &str, category: &str) -> bool {
     KEYWORDS.iter().any(|kw| name_l.contains(kw))
 }
 
+/// Extracts an `__hdnea__=...` Akamai/JioTV token from a cookie string or URL.
+pub fn extract_hdnea_token(raw: &str) -> Option<String> {
+    let idx = raw.find("__hdnea__=")?;
+    let rest = raw.get(idx..)?;
+    let end = rest
+        .find([';', '&', ' ', '\r', '\n', '"', '\''])
+        .unwrap_or(rest.len());
+    let token = rest.get(..end)?.trim();
+    if token.len() > "__hdnea__=".len() {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+/// Strips `__hdnea__=...` query parameters so duplicate channels with different tokens dedupe cleanly.
+fn strip_hdnea_param(url: &str) -> String {
+    let Some(idx) = url.find("__hdnea__=") else {
+        return url.to_string();
+    };
+    let prefix = url.get(..idx).unwrap_or(url);
+    let rest = url.get(idx..).unwrap_or("");
+    let suffix = rest.find('&').and_then(|amp| rest.get(amp + 1..)).unwrap_or("");
+    let cleaned_prefix = prefix.trim_end_matches(['?', '&']);
+    if suffix.is_empty() {
+        cleaned_prefix.to_string()
+    } else if cleaned_prefix.contains('?') {
+        format!("{cleaned_prefix}&{suffix}")
+    } else {
+        format!("{cleaned_prefix}?{suffix}")
+    }
+}
+
+/// Fetches (and caches for 15 min) the dynamic JioTV `__hdnea__` cookie token over verified HTTPS.
+pub async fn get_active_dynamic_jio_cookie(client: &reqwest::Client) -> Option<String> {
+    let cache = JIO_COOKIE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((tok, ts)) = guard.as_ref() {
+            if ts.elapsed() < JIO_COOKIE_TTL {
+                return Some(tok.clone());
+            }
+        }
+    }
+
+    let ms = unix_millis();
+    let url = format!("https://allinonereborn2.online/jstrweb2/cookies.json?t={ms}");
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let items: serde_json::Value = resp.json().await.ok()?;
+    let mut found = None;
+    if let Some(arr) = items.as_array() {
+        for item in arr {
+            if let Some(cookie_str) = item.get("cookie").and_then(|v| v.as_str()) {
+                if let Some(tok) = extract_hdnea_token(cookie_str) {
+                    found = Some(tok);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(tok) = &found {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((tok.clone(), Instant::now()));
+        }
+    }
+    found
+}
+
+/// Ensures a JioTV channel has the required `PlayTV/7.1.5` User-Agent and dynamic `__hdnea__` cookie
+/// before handing it to `LiveTvProxy` (which only forwards `Cookie` over verified HTTPS).
+pub async fn ensure_jiotv_headers(channel: &mut LiveChannel) {
+    let has_ua = channel
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("user-agent"));
+    if !has_ua {
+        channel
+            .headers
+            .insert("User-Agent".to_string(), JIO_USER_AGENT.to_string());
+    }
+
+    let has_cookie = channel
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("cookie"))
+        || channel.stream_url.contains("__hdnea__=");
+    if !has_cookie {
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+        {
+            if let Some(tok) = get_active_dynamic_jio_cookie(&client).await {
+                channel.headers.insert("Cookie".to_string(), tok);
+            }
+        }
+    }
+}
+
 /// Splits pipe-delimited stream headers: `https://host/a.m3u8|User-Agent=Foo&Referer=Bar`.
 pub fn split_pipe_headers(raw_url: &str) -> (String, BTreeMap<String, String>) {
     let mut headers = BTreeMap::new();
@@ -64,9 +186,10 @@ pub fn split_pipe_headers(raw_url: &str) -> (String, BTreeMap<String, String>) {
     (url_part.trim().to_string(), headers)
 }
 
-/// Parses an M3U / M3U8 playlist supporting `#EXTINF`, `#EXTVLCOPT`, `#KODIPROP`
-/// (including ClearKey `kid:key` and license URLs), and pipe-delimited headers.
+/// Parses an M3U / M3U8 playlist supporting `#EXTINF`, `#EXTVLCOPT`, `#KODIPROP`,
+/// `#EXTHTTP` JSON headers, ClearKey `kid:key`/license URLs, and pipe-delimited headers.
 pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec<LiveChannel> {
+    let is_jio_source = source_tag.eq_ignore_ascii_case("jiotv");
     let mut channels = Vec::new();
     let mut cur_name = String::new();
     let mut cur_id = String::new();
@@ -102,6 +225,20 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                     cur_headers.insert("Referer".to_string(), val);
                 } else if kl == "http-origin" {
                     cur_headers.insert("Origin".to_string(), val);
+                } else if kl == "http-cookie" {
+                    cur_headers.insert("Cookie".to_string(), val);
+                }
+            }
+        } else if let Some(json_str) = line.strip_prefix("#EXTHTTP:") {
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(json_str.trim())
+            {
+                for (k, v) in map {
+                    if let Some(vs) = v.as_str() {
+                        if !k.trim().is_empty() && !vs.trim().is_empty() {
+                            cur_headers.insert(k.trim().to_string(), vs.trim().to_string());
+                        }
+                    }
                 }
             }
         } else if let Some(prop) = line.strip_prefix("#KODIPROP:") {
@@ -127,11 +264,25 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                     }
                 }
             }
+        } else if line.contains("__hdnea__=")
+            && !line.starts_with("http://")
+            && !line.starts_with("https://")
+            && !line.starts_with('#')
+        {
+            if let Some(tok) = extract_hdnea_token(line) {
+                cur_headers.insert("Cookie".to_string(), tok);
+            }
         } else if !line.starts_with('#') {
             let (url, pipe_hdrs) = split_pipe_headers(line);
             if url.starts_with("http://") || url.starts_with("https://") {
                 for (k, v) in pipe_hdrs {
                     cur_headers.insert(k, v);
+                }
+                let lower_u = url.to_ascii_lowercase();
+                let is_jio =
+                    is_jio_source || lower_u.contains("jio.com") || lower_u.contains("bpk-tv");
+                if is_jio && !cur_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+                    cur_headers.insert("User-Agent".to_string(), JIO_USER_AGENT.to_string());
                 }
                 let name = if cur_name.trim().is_empty() {
                     format!("Channel {}", channels.len() + 1)
@@ -155,6 +306,7 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
                     clearkey_key: cur_key.take(),
                     clearkey_license_url: cur_lic_url.take(),
                     is_kids: kids,
+                    is_jiotv: is_jio,
                     source_tag: source_tag.to_string(),
                 });
             }
@@ -175,7 +327,166 @@ fn extract_attr(line: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Fetches the list of countries from iptv-org with built-in fallback.
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn is_dead_event(ch: &LiveChannel) -> bool {
+    let combined = format!("{} {}", ch.name, ch.category).to_ascii_lowercase();
+    DEAD_EVENT_WORDS.iter().any(|w| combined.contains(w))
+}
+
+async fn fetch_text_ok(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.text().await.ok()
+}
+
+/// Fetches JioTV channels: primary multi-worker M3U playlists, falling back to Manish Worker JSON.
+async fn fetch_jiotv_channels(client: &reqwest::Client) -> Vec<LiveChannel> {
+    const JIO_URLS: &[&str] = &[
+        "https://master.ranasufyan5205007.workers.dev/jiotvplus.m3u?token=jiotvplus",
+        "https://master.ranasufyan5205007.workers.dev/jiotv.m3u?token=jiotv",
+    ];
+    for &u in JIO_URLS {
+        if let Some(txt) = fetch_text_ok(client, u).await {
+            if txt.contains("#EXTM3U") || txt.contains("#EXTINF") {
+                let parsed = parse_m3u(&txt, "JioTV", "jiotv");
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+
+    // Secondary fallback: Manish Worker JSON
+    let ms = unix_millis();
+    let manish_url = format!("https://jiotv-api.manishjaiswal.workers.dev/?t={ms}");
+    let Some(raw) = fetch_text_ok(client, &manish_url).await else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let items = val
+        .as_array()
+        .or_else(|| val.get("channels").and_then(|v| v.as_array()));
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (idx, it) in arr.iter().enumerate() {
+        let Some(url) = it
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        else {
+            continue;
+        };
+        let name = it
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("JioTV Channel")
+            .to_string();
+        let cat = it
+            .get("category")
+            .or_else(|| it.get("group"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("JioTV")
+            .to_string();
+        let logo = it
+            .get("logo")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let id = it
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("jio_manish_{idx}"));
+
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), JIO_USER_AGENT.to_string());
+        if let Some(cookie) = it
+            .get("cookie")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.insert("Cookie".to_string(), cookie.to_string());
+        }
+
+        let (kid, key) = it
+            .get("drm")
+            .or_else(|| it.get("clearkey"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.split_once(':'))
+            .map(|(a, b)| (normalize_hex_key(a), normalize_hex_key(b)))
+            .unwrap_or((None, None));
+
+        let kids = is_kids_channel(&name, &cat);
+        out.push(LiveChannel {
+            id,
+            name,
+            stream_url: url.to_string(),
+            logo_url: logo,
+            category: cat,
+            headers,
+            clearkey_kid: kid,
+            clearkey_key: key,
+            clearkey_license_url: None,
+            is_kids: kids,
+            is_jiotv: true,
+            source_tag: "jiotv_manish".to_string(),
+        });
+    }
+    out
+}
+
+async fn fetch_first_playlist(
+    client: &reqwest::Client,
+    urls: &[String],
+    default_cat: &str,
+    tag: &str,
+    force_category: bool,
+    filter_dead: bool,
+) -> Vec<LiveChannel> {
+    for u in urls {
+        if let Some(txt) = fetch_text_ok(client, u).await {
+            if txt.contains("#EXTM3U") || txt.contains("#EXTINF") {
+                let mut parsed = parse_m3u(&txt, default_cat, tag);
+                if filter_dead {
+                    parsed.retain(|c| !is_dead_event(c));
+                }
+                if force_category {
+                    for c in &mut parsed {
+                        c.category = default_cat.to_string();
+                    }
+                }
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Fetches the list of countries from iptv-org with built-in fallback (IN_GEO + AF + major regions).
 pub async fn fetch_countries() -> Vec<CountryItem> {
     let mut out = default_countries();
     let mut seen: HashSet<String> = out.iter().map(|c| c.code.clone()).collect();
@@ -225,78 +536,105 @@ pub async fn fetch_countries() -> Vec<CountryItem> {
 /// Fetches Live TV channels for `country_code` over verified HTTPS sources.
 pub async fn fetch_channels_for_country(country_code: &str) -> Result<Vec<LiveChannel>, String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(18))
+        .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(8))
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) MovieBoxDesktop/2.0")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let sources: Vec<(String, &'static str, &'static str)> =
-        if country_code.eq_ignore_ascii_case("IN_GEO") {
-            vec![
-                (
-                    "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/dishtv.m3u"
-                        .to_string(),
-                    "DishTV",
-                    "dishtv",
-                ),
-                (
-                    "https://raw.githubusercontent.com/himanshu-temp/m3u/main/lgtv.m3u".to_string(),
-                    "LG TV",
-                    "lgtv",
-                ),
-                (
-                    "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/waves.m3u"
-                        .to_string(),
-                    "Waves",
-                    "waves",
-                ),
-                (
-                    "https://raw.githubusercontent.com/sayanpal514-hue/FANCODE-AUTO-UPDATED-PLAYLIST/main/fancode.m3u"
-                        .to_string(),
-                    "Cricket Live",
-                    "fancode",
-                ),
-                (
-                    "https://iptv-org.github.io/iptv/countries/in.m3u".to_string(),
-                    "Entertainment",
-                    "iptvorg_in",
-                ),
-            ]
-        } else {
-            let code_l = country_code.trim().to_ascii_lowercase();
-            vec![(
-                format!("https://iptv-org.github.io/iptv/countries/{code_l}.m3u"),
-                "General",
-                "iptvorg",
-            )]
-        };
+    let merged: Vec<LiveChannel> = if country_code.eq_ignore_ascii_case("IN_GEO") {
+        let ts = unix_millis();
+        let fancode_urls = vec![
+            "https://fancodeyash.mehengipadegi.workers.dev/".to_string(),
+            format!("https://raw.githubusercontent.com/sayanpal514-hue/FANCODE-AUTO-UPDATED-PLAYLIST/main/fancode.m3u?t={ts}"),
+            format!("https://raw.githubusercontent.com/drmlive/fancode-live-events/refs/heads/main/fancode.m3u?t={ts}"),
+        ];
+        let sunxt_urls = vec![format!(
+            "https://raw.githubusercontent.com/alexandermail371/cricfytv/refs/heads/main/sunxt.m3u?t={ts}"
+        )];
+        let dishtv_urls = vec![
+            "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/dishtv.m3u".to_string(),
+        ];
+        let waves_urls = vec![
+            "https://playlists-by-playztv.pages.dev/wavesno.m3u".to_string(),
+            "https://raw.githubusercontent.com/alex4528y/m3u/refs/heads/main/waves.m3u".to_string(),
+        ];
+        let dangal_urls = vec!["https://playlists-by-playztv.pages.dev/dangalp.m3u".to_string()];
+        let lgtv_urls = vec![
+            "https://raw.githubusercontent.com/himanshu-temp/m3u/main/lgtv.m3u".to_string(),
+        ];
+        let iptv_in_urls = vec!["https://iptv-org.github.io/iptv/countries/in.m3u".to_string()];
 
-    let mut all = Vec::new();
-    let mut seen_urls = HashSet::new();
+        let (fancode, cricket, sunxt, dishtv, waves, dangal, lgtv, jiotv, iptv_in) = tokio::join!(
+            fetch_first_playlist(&client, &fancode_urls, "FanCode", "fancode", true, true),
+            fetch_cricket_live(&client),
+            fetch_first_playlist(&client, &sunxt_urls, "SunXT", "sunxt", false, false),
+            fetch_first_playlist(&client, &dishtv_urls, "DishTV", "dishtv", false, false),
+            fetch_first_playlist(&client, &waves_urls, "Waves", "waves", false, false),
+            fetch_first_playlist(&client, &dangal_urls, "Waves", "dangal", false, false),
+            fetch_first_playlist(&client, &lgtv_urls, "LG TV", "lgtv", false, false),
+            fetch_jiotv_channels(&client),
+            fetch_first_playlist(&client, &iptv_in_urls, "Entertainment", "iptvorg_in", false, false),
+        );
 
-    for (url, default_cat, tag) in sources {
-        let Ok(resp) = client.get(&url).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
+        let mut all = Vec::new();
+        for batch in [
+            fancode, cricket, sunxt, dishtv, waves, dangal, lgtv, jiotv, iptv_in,
+        ] {
+            all.extend(batch);
         }
-        let Ok(text) = resp.text().await else {
-            continue;
-        };
-        for ch in parse_m3u(&text, default_cat, tag) {
-            if seen_urls.insert(ch.stream_url.clone()) {
-                all.push(ch);
-            }
+        all
+    } else if country_code.eq_ignore_ascii_case("AF") {
+        let af_urls = vec![
+            "https://raw.githubusercontent.com/dhasap/dhanytv/main/dhanytv.m3u".to_string(),
+            "https://tv-api.isplay.my.id/api/v1/playlist.m3u".to_string(),
+        ];
+        fetch_first_playlist(&client, &af_urls, "Global", "anyfilm", false, false).await
+    } else {
+        let code_l = country_code.trim().to_ascii_lowercase();
+        let urls = vec![format!("https://iptv-org.github.io/iptv/countries/{code_l}.m3u")];
+        fetch_first_playlist(&client, &urls, "General", "iptvorg", false, false).await
+    };
+
+    let mut out = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for ch in merged {
+        let dedup_key = strip_hdnea_param(&ch.stream_url);
+        if seen_urls.insert(dedup_key) {
+            out.push(ch);
         }
     }
 
-    if all.is_empty() {
+    if out.is_empty() {
         Err(format!("No channels found for {country_code}"))
     } else {
-        Ok(all)
+        Ok(out)
     }
+}
+
+async fn fetch_cricket_live(client: &reqwest::Client) -> Vec<LiveChannel> {
+    let u1 = vec![
+        "https://raw.githubusercontent.com/srhady/willow-event/refs/heads/main/primevideo_sports.m3u"
+            .to_string(),
+    ];
+    let u2 = vec![
+        "https://raw.githubusercontent.com/srhady/willow-event/refs/heads/main/live_sports.m3u"
+            .to_string(),
+    ];
+    let u3 = vec![
+        "https://raw.githubusercontent.com/abusaeeidx/CricHd-playlists-Auto-Update-permanent/refs/heads/main/ALL.m3u"
+            .to_string(),
+    ];
+    let (a, b, c) = tokio::join!(
+        fetch_first_playlist(client, &u1, "Cricket Live", "cricket", true, true),
+        fetch_first_playlist(client, &u2, "Cricket Live", "cricket", true, true),
+        fetch_first_playlist(client, &u3, "Cricket Live", "cricket", true, true),
+    );
+    let mut out = Vec::new();
+    out.extend(a);
+    out.extend(b);
+    out.extend(c);
+    out
 }
 
 #[cfg(test)]
@@ -304,43 +642,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_m3u_with_kodiprop_extvlcopt_pipe_headers_and_kids() {
+    fn parses_m3u_with_vlcopt_kodiprop_exthttp_and_pipe_headers() {
         let sample = r#"#EXTM3U
-#EXTINF:-1 tvg-id="cn.in" tvg-logo="https://example.com/cn.png" group-title="Kids",Cartoon Network
+#EXTINF:-1 tvg-id="cn" tvg-logo="https://example.com/cn.png" group-title="Kids",Cartoon Network
 #EXTVLCOPT:http-user-agent=CustomUA/1.0
-#EXTVLCOPT:http-referrer=https://example.com/
+#EXTHTTP:{"Cookie":"__hdnea__=st=1~exp=2~acl=*~hmac=abc"}
 #KODIPROP:inputstream.adaptive.license_key=00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100
-https://cdn.example.com/cn/master.mpd|Origin=https://example.com
-#EXTINF:-1 group-title="Entertainment",Sony SAB HD
-https://cdn.example.com/sab/index.m3u8
+https://jiotv.live.cdn.jio.com/cn.mpd|Referer=https%3A%2F%2Fexample.com
 "#;
+        let list = parse_m3u(sample, "General", "jiotv");
+        assert_eq!(list.len(), 1);
+        let ch = &list[0];
+        assert_eq!(ch.name, "Cartoon Network");
+        assert!(ch.is_kids);
+        assert!(ch.is_jiotv);
+        assert!(ch.needs_proxy());
+        assert_eq!(ch.headers.get("User-Agent").map(String::as_str), Some("CustomUA/1.0"));
+        assert_eq!(ch.headers.get("Referer").map(String::as_str), Some("https://example.com"));
+        assert_eq!(
+            ch.headers.get("Cookie").map(String::as_str),
+            Some("__hdnea__=st=1~exp=2~acl=*~hmac=abc")
+        );
+        assert_eq!(ch.clearkey_kid.as_deref(), Some("00112233445566778899aabbccddeeff"));
+        assert_eq!(ch.clearkey_key.as_deref(), Some("ffeeddccbbaa99887766554433221100"));
+    }
 
-        let channels = parse_m3u(sample, "General", "test");
-        assert_eq!(channels.len(), 2);
+    #[test]
+    fn extracts_and_strips_hdnea_token() {
+        let tok = extract_hdnea_token("foo=1; __hdnea__=st=100~exp=200~hmac=deadbeef; path=/");
+        assert_eq!(tok.as_deref(), Some("__hdnea__=st=100~exp=200~hmac=deadbeef"));
 
-        let cn = &channels[0];
-        assert_eq!(cn.name, "Cartoon Network");
-        assert!(cn.is_kids);
-        assert_eq!(cn.stream_url, "https://cdn.example.com/cn/master.mpd");
-        assert_eq!(
-            cn.headers.get("User-Agent").map(String::as_str),
-            Some("CustomUA/1.0")
+        let stripped = strip_hdnea_param(
+            "https://cdn.jio.com/live/ch1.m3u8?__hdnea__=st=1~exp=2&quality=hd",
         );
-        assert_eq!(
-            cn.headers.get("Origin").map(String::as_str),
-            Some("https://example.com")
-        );
-        assert_eq!(
-            cn.clearkey_kid.as_deref(),
-            Some("00112233445566778899aabbccddeeff")
-        );
-        assert_eq!(
-            cn.clearkey_key.as_deref(),
-            Some("ffeeddccbbaa99887766554433221100")
-        );
-
-        let sab = &channels[1];
-        assert_eq!(sab.name, "Sony SAB HD");
-        assert!(!sab.is_kids);
+        assert_eq!(stripped, "https://cdn.jio.com/live/ch1.m3u8?quality=hd");
     }
 }

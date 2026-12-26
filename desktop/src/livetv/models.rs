@@ -30,12 +30,26 @@ pub struct LiveChannel {
     #[serde(default)]
     pub is_kids: bool,
     #[serde(default)]
+    pub is_jiotv: bool,
+    #[serde(default)]
     pub source_tag: String,
 }
 
 impl LiveChannel {
     pub fn identity_key(&self) -> String {
         format!("{}|{}|{}", self.id, self.stream_url, self.name)
+    }
+
+    pub fn needs_proxy(&self) -> bool {
+        if !self.headers.is_empty()
+            || self.clearkey_kid.is_some()
+            || self.clearkey_license_url.is_some()
+            || self.is_jiotv
+        {
+            return true;
+        }
+        let lower = self.stream_url.to_ascii_lowercase();
+        lower.contains("jio.com") || lower.contains("bpk-tv")
     }
 }
 
@@ -99,12 +113,17 @@ pub fn default_countries() -> Vec<CountryItem> {
     vec![
         CountryItem {
             code: "IN_GEO".to_string(),
-            name: "India Geo-Locked".to_string(),
+            name: "India Geo-Locked (JioTV + Sports + India)".to_string(),
             flag: "IN".to_string(),
         },
         CountryItem {
+            code: "AF".to_string(),
+            name: "AnyFilm TV (Global)".to_string(),
+            flag: "GL".to_string(),
+        },
+        CountryItem {
             code: "IN".to_string(),
-            name: "India (Global)".to_string(),
+            name: "India (iptv-org)".to_string(),
             flag: "IN".to_string(),
         },
         CountryItem {
@@ -148,14 +167,14 @@ pub fn default_countries() -> Vec<CountryItem> {
             flag: "KR".to_string(),
         },
         CountryItem {
-            code: "PK".to_string(),
-            name: "Pakistan".to_string(),
-            flag: "PK".to_string(),
-        },
-        CountryItem {
             code: "BD".to_string(),
             name: "Bangladesh".to_string(),
             flag: "BD".to_string(),
+        },
+        CountryItem {
+            code: "PK".to_string(),
+            name: "Pakistan".to_string(),
+            flag: "PK".to_string(),
         },
     ]
 }

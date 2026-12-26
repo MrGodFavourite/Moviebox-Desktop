@@ -227,11 +227,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState, images: &Image
                                 Pos2::new(tile_rect.min.x + canvas.s(28.0), tile_rect.min.y + canvas.s(22.0)),
                                 Pos2::new(tile_rect.max.x - canvas.s(28.0), tile_rect.max.y - canvas.s(76.0)),
                             );
-                            let tex = if !ch.logo.is_empty() {
-                                images.get_or_request(&ch.logo)
-                            } else {
-                                None
-                            };
+                            let tex = ch
+                                .logo_url
+                                .as_deref()
+                                .filter(|u| !u.is_empty())
+                                .and_then(|u| images.get_or_request(u));
 
                             if let Some(tex) = tex {
                                 canvas.draw_panel(p, logo_box, 12.0, Color32::WHITE, None);

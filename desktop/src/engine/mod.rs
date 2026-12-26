@@ -794,7 +794,13 @@ async fn handle_command(
             }
         }
 
-        EngineCommand::PlayLiveChannel { channel, prefs } => {
+        EngineCommand::PlayLiveChannel { mut channel, prefs } => {
+            if channel.is_jiotv
+                || channel.stream_url.to_ascii_lowercase().contains("jio.com")
+                || channel.stream_url.to_ascii_lowercase().contains("bpk-tv")
+            {
+                crate::livetv::parsers::ensure_jiotv_headers(&mut channel).await;
+            }
             let proxy_url = if channel.needs_proxy() {
                 let mut guard = proxy_slot.lock().await;
                 if guard.is_none() {
@@ -809,9 +815,9 @@ async fn handle_command(
                 guard
                     .as_ref()
                     .map(|p| p.register_channel(&channel))
-                    .unwrap_or_else(|| channel.url.clone())
+                    .unwrap_or_else(|| channel.stream_url.clone())
             } else {
-                channel.url.clone()
+                channel.stream_url.clone()
             };
 
             let title = channel.name.clone();
