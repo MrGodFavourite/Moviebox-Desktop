@@ -86,6 +86,14 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    moviebox_tui::logging::init();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("panic: {info}");
+        moviebox_tui::logging::flush();
+        default_hook(info);
+    }));
+
     let opts = LaunchOptions {
         start_livetv: args.iter().any(|a| a == "--livetv" || a == "--live-tv"),
         start_menu: args.iter().any(|a| a == "--menu" || a == "--search"),
@@ -105,9 +113,14 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "MovieBox Desktop",
         native_options,
         Box::new(move |cc| Ok(Box::new(MovieBoxApp::new(cc, opts)?))),
-    )
+    );
+    if let Err(err) = &result {
+        log::error!("startup failed: {err}");
+    }
+    moviebox_tui::logging::flush();
+    result
 }

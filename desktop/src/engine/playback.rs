@@ -206,6 +206,16 @@ where
     F: FnMut(DownloadProgress),
 {
     let source = resolve_release(service, release, ResolutionIntent::Download, &[]).await?;
+    let lower_url = source.url.to_ascii_lowercase();
+    let is_hls = lower_url
+        .split(['?', '#'])
+        .next()
+        .is_some_and(|p| p.ends_with(".m3u8"));
+    if is_hls || moviebox_tui::player::is_dash_url(&source.url) {
+        return Err(
+            "This is a segmented (DASH/HLS) stream, which cannot be downloaded here.".to_string(),
+        );
+    }
     let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir);
     let safe_title = moviebox_tui::download::safe_file_stem(&details.title);
     let (target_dir, file_stem) = moviebox_tui::download::resolve_media_target(
@@ -215,6 +225,23 @@ where
         season,
         episode,
     );
+    // Keep different dubs and qualities of one title in separate files.
+    let mut tags = Vec::new();
+    if let Some(lang) = release.language.as_deref().map(str::trim) {
+        if !lang.is_empty() {
+            tags.push(lang.to_string());
+        }
+    }
+    let height = release.resolution_u64();
+    if height > 0 {
+        tags.push(format!("{height}p"));
+    }
+    let file_stem = if tags.is_empty() {
+        file_stem.to_string()
+    } else {
+        let suffix = moviebox_tui::download::safe_file_stem(&tags.join(" "));
+        format!("{file_stem} - {suffix}")
+    };
     tokio::fs::create_dir_all(&target_dir)
         .await
         .map_err(|e| format!("Cannot create download directory: {e}"))?;
@@ -253,7 +280,7 @@ where
 
     match outcome {
         DownloadOutcome::Completed { .. } => Ok(destination),
-        DownloadOutcome::Paused { .. } => Err("Download paused.".to_string()),
+        DownloadOutcome::Paused { .. } => Err("Cancelled.".to_string()),
     }
 }
 

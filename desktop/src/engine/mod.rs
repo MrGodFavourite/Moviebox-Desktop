@@ -43,6 +43,7 @@ pub enum EngineCommand {
         provider: ProviderKind,
     },
     SyncProgress,
+    CancelDownload,
     Search {
         req: u64,
         provider: ProviderKind,
@@ -154,7 +155,7 @@ pub enum EngineEvent {
         req: u64,
         error: String,
     },
-    SuggestionsLoaded(Vec<String>),
+    SuggestionsLoaded(String, Vec<String>),
     DetailsLoaded {
         req: u64,
         details: MediaDetails,
@@ -283,6 +284,9 @@ async fn emit_library(tx: &Sender<EngineEvent>, ctx: &egui::Context) {
     );
 }
 
+/// Cancel flag of the running download.
+static DOWNLOAD_CANCEL: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+
 async fn run_engine_loop(
     mut cmd_rx: UnboundedReceiver<EngineCommand>,
     evt_tx: Sender<EngineEvent>,
@@ -303,6 +307,17 @@ async fn run_engine_loop(
         let proxy_slot = Arc::clone(&livetv_proxy);
         let server_slot = Arc::clone(&addon_server);
         let sidecar_slot = Arc::clone(&playback_sidecar);
+
+        // Read-modify-write settings commands run one at a time, in order.
+        if matches!(
+            cmd,
+            EngineCommand::SaveConfig(_)
+                | EngineCommand::ToggleAddon { .. }
+                | EngineCommand::RemoveAddon { .. }
+        ) {
+            handle_command(cmd, service, tx, ctx, proxy_slot, server_slot, sidecar_slot).await;
+            continue;
+        }
 
         tokio::spawn(async move {
             handle_command(cmd, service, tx, ctx, proxy_slot, server_slot, sidecar_slot).await;
@@ -332,6 +347,14 @@ async fn handle_command(
 
             let home_evt = catalog::fetch_home(&service, req, provider).await;
             emit(&tx, &ctx, home_evt);
+        }
+
+        EngineCommand::CancelDownload => {
+            if let Ok(slot) = DOWNLOAD_CANCEL.lock() {
+                if let Some(flag) = slot.as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
         }
 
         EngineCommand::SyncProgress => {
@@ -397,7 +420,7 @@ async fn handle_command(
 
         EngineCommand::Suggest { query } => {
             if let Ok(suggestions) = service.suggest(&query).await {
-                emit(&tx, &ctx, EngineEvent::SuggestionsLoaded(suggestions));
+                emit(&tx, &ctx, EngineEvent::SuggestionsLoaded(query, suggestions));
             }
         }
 
@@ -608,6 +631,9 @@ async fn handle_command(
                 Some(PathBuf::from(custom_dir.trim()))
             };
             let cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut slot) = DOWNLOAD_CANCEL.lock() {
+                *slot = Some(Arc::clone(&cancel));
+            }
             let tx_prog = tx.clone();
             let ctx_prog = ctx.clone();
             let mut last_pct: i32 = -1;

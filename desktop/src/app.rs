@@ -12,7 +12,7 @@ use moviebox_tui::providers::models::{MediaDetails, MediaType, ProviderKind, Pro
 use crate::engine::{EngineBridge, EngineCommand, EngineEvent};
 use crate::media::images::ImageCache;
 use crate::prefs::DesktopPrefs;
-use crate::state::details::DetailsState;
+use crate::state::details::{DetailsState, FilterKind};
 use crate::state::home::{
     HomeCard, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SEARCH, TOP_SETTINGS,
 };
@@ -39,6 +39,9 @@ pub struct MovieBoxApp {
     details_req: u64,
     live_req: u64,
     last_sync: Instant,
+    /// A player launch is in progress; further Play requests are ignored.
+    play_pending: bool,
+    last_play: Option<Instant>,
 }
 
 const SYNC_EVERY: Duration = Duration::from_secs(15);
@@ -71,6 +74,8 @@ impl MovieBoxApp {
             details_req: 0,
             live_req: 0,
             last_sync: Instant::now(),
+            play_pending: false,
+            last_play: None,
         };
 
         let req = app.new_home_req();
@@ -99,6 +104,18 @@ impl MovieBoxApp {
     fn new_home_req(&mut self) -> u64 {
         self.home_req = self.new_req();
         self.home_req
+    }
+
+    fn claim_playback(&mut self) -> bool {
+        let just_played = self
+            .last_play
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if self.play_pending || just_played {
+            return false;
+        }
+        self.play_pending = true;
+        self.last_play = Some(Instant::now());
+        true
     }
 
     fn init_livetv(&mut self) {
@@ -228,22 +245,25 @@ impl MovieBoxApp {
                         self.state.show_toast(error);
                     }
                 }
-                EngineEvent::SuggestionsLoaded(list) => {
-                    self.state.menu.suggestions = list;
+                EngineEvent::SuggestionsLoaded(query, list) => {
+                    if query == self.state.menu.query.trim() {
+                        self.state.menu.suggestions = list;
+                    }
                 }
                 EngineEvent::DetailsLoaded {
                     req,
                     details,
                     is_favorite,
                 } => {
-                    if req == self.details_req {
-                        if let Some(ds) = self.state.details.as_mut() {
-                            ds.details = details;
-                            ds.is_favorite = is_favorite;
-                            ds.loading_details = false;
-                            ds.select_wanted_episode();
-                            ds.clamp_indices();
-                        }
+                    if req == self.details_req
+                        && let Some(ds) = self.state.details.as_mut()
+                    {
+                        ds.details = details;
+                        ds.is_favorite = is_favorite;
+                        ds.loading_details = false;
+                        ds.select_current_dub();
+                        ds.select_wanted_episode();
+                        ds.clamp_indices();
                     }
                 }
                 EngineEvent::DetailsFailed { req, error } => {
@@ -261,14 +281,14 @@ impl MovieBoxApp {
                     streams,
                     subtitles,
                 } => {
-                    if req == self.details_req {
-                        if let Some(ds) = self.state.details.as_mut() {
-                            ds.streams = streams;
-                            ds.subtitles = subtitles;
-                            ds.loading_streams = false;
-                            ds.error = None;
-                            ds.clamp_indices();
-                        }
+                    if req == self.details_req
+                        && let Some(ds) = self.state.details.as_mut()
+                    {
+                        ds.streams = streams;
+                        ds.subtitles = subtitles;
+                        ds.loading_streams = false;
+                        ds.error = None;
+                        ds.clamp_indices();
                     }
                 }
                 EngineEvent::StreamsFailed { req, error } => {
@@ -281,6 +301,7 @@ impl MovieBoxApp {
                     }
                 }
                 EngineEvent::PlaybackResult(res) => {
+                    self.play_pending = false;
                     if let Some(ds) = self.state.details.as_mut() {
                         ds.resolving_playback = false;
                     }
@@ -290,18 +311,17 @@ impl MovieBoxApp {
                     }
                 }
                 EngineEvent::DownloadProgress(msg) => {
-                    if let Some(ds) = self.state.details.as_mut() {
-                        ds.download_status = Some(msg);
-                    }
+                    self.state.download_status = Some(msg);
                 }
                 EngineEvent::DownloadFinished(res) => {
-                    if let Some(ds) = self.state.details.as_mut() {
-                        ds.download_status = None;
-                    }
+                    self.state.download_status = None;
                     match res {
                         Ok(path) => self
                             .state
                             .show_toast(format!("Download complete: {}", path.display())),
+                        Err(err) if err == "Cancelled." || err == "Download paused." => {
+                            self.state.show_toast("Download cancelled.")
+                        }
                         Err(err) => self.state.show_toast(format!("Download failed: {err}")),
                     }
                 }
@@ -425,19 +445,28 @@ impl MovieBoxApp {
                 return;
             }
 
-            // Allow vertical arrow navigation in Quick Menu even while search input is focused.
-            if self.state.menu.open && text_focused {
+            if self.state.menu.open && self.state.modals.active == ActiveModal::None {
+                let len = MenuItem::ALL.len();
                 if i.key_pressed(Key::ArrowDown) {
-                    self.state.menu.selected_side =
-                        (self.state.menu.selected_side + 1) % MenuItem::ALL.len();
-                } else if i.key_pressed(Key::ArrowUp) {
-                    self.state.menu.selected_side = if self.state.menu.selected_side == 0 {
-                        MenuItem::ALL.len() - 1
-                    } else {
-                        self.state.menu.selected_side - 1
-                    };
+                    self.state.menu.selected_side = (self.state.menu.selected_side + 1) % len;
+                    return;
                 }
-                return;
+                if i.key_pressed(Key::ArrowUp) {
+                    self.state.menu.selected_side =
+                        (self.state.menu.selected_side + len - 1) % len;
+                    return;
+                }
+                // Enter submits the typed search unless a side item was chosen.
+                if i.key_pressed(Key::Enter)
+                    && (!text_focused
+                        || self.state.menu.query.trim().is_empty()
+                        || self.state.menu.selected_side != 0)
+                {
+                    if let Some(&item) = MenuItem::ALL.get(self.state.menu.selected_side) {
+                        intent = UiIntent::SelectMenuItem(item);
+                    }
+                    return;
+                }
             }
 
             // Do not hijack typing keys while a text input has focus.
@@ -458,37 +487,30 @@ impl MovieBoxApp {
                 return;
             }
 
-            if i.key_pressed(Key::M) || i.key_pressed(Key::Slash) {
-                if self.state.modals.active == ActiveModal::None {
-                    if self.state.menu.open {
-                        intent = UiIntent::CloseQuickMenu;
-                    } else {
-                        intent = UiIntent::OpenQuickMenu;
-                    }
-                    return;
-                }
-            }
-
-            // If Quick Menu is open, arrows navigate side items
-            if self.state.menu.open {
-                if i.key_pressed(Key::ArrowDown) {
-                    self.state.menu.selected_side =
-                        (self.state.menu.selected_side + 1) % MenuItem::ALL.len();
-                } else if i.key_pressed(Key::ArrowUp) {
-                    self.state.menu.selected_side = if self.state.menu.selected_side == 0 {
-                        MenuItem::ALL.len() - 1
-                    } else {
-                        self.state.menu.selected_side - 1
-                    };
-                } else if i.key_pressed(Key::Enter) {
-                    if let Some(&item) = MenuItem::ALL.get(self.state.menu.selected_side) {
-                        intent = UiIntent::SelectMenuItem(item);
-                    }
+            if (i.key_pressed(Key::M) || i.key_pressed(Key::Slash))
+                && self.state.modals.active == ActiveModal::None
+            {
+                if self.state.menu.open {
+                    intent = UiIntent::CloseQuickMenu;
+                } else {
+                    intent = UiIntent::OpenQuickMenu;
                 }
                 return;
             }
 
+            if self.state.menu.open {
+                return;
+            }
+
             if self.state.modals.active != ActiveModal::None {
+                return;
+            }
+
+            if i.modifiers.is_none()
+                && i.key_pressed(Key::X)
+                && self.state.download_status.is_some()
+            {
+                intent = UiIntent::CancelDownload;
                 return;
             }
 
@@ -543,6 +565,58 @@ impl MovieBoxApp {
                         } else if i.key_pressed(Key::Enter) {
                             if let Some(rel) = ds.selected_release().cloned() {
                                 intent = UiIntent::PlayRelease(rel);
+                            }
+                        } else if i.modifiers.is_none() {
+                            let seasons = ds.details.seasons.len();
+                            let episodes = ds
+                                .details
+                                .seasons
+                                .get(ds.season_index)
+                                .map(|s| s.episodes.len())
+                                .unwrap_or(0);
+                            let dubs = ds.details.dubs.len();
+                            let next_filter = |kind: FilterKind, current: &Option<String>| {
+                                let options = ds.filter_options(kind);
+                                let pos = options
+                                    .iter()
+                                    .position(|(v, _, _)| v == current)
+                                    .unwrap_or(0);
+                                let value = options[(pos + 1) % options.len()].0.clone();
+                                UiIntent::SetStreamFilter(kind, value)
+                            };
+                            if i.key_pressed(Key::ArrowLeft) && ds.episode_index > 0 {
+                                intent = UiIntent::SelectEpisode(ds.episode_index - 1);
+                            } else if i.key_pressed(Key::ArrowRight)
+                                && ds.episode_index + 1 < episodes
+                            {
+                                intent = UiIntent::SelectEpisode(ds.episode_index + 1);
+                            } else if i.key_pressed(Key::OpenBracket) && ds.season_index > 0 {
+                                intent = UiIntent::SelectSeason(ds.season_index - 1);
+                            } else if i.key_pressed(Key::CloseBracket)
+                                && ds.season_index + 1 < seasons
+                            {
+                                intent = UiIntent::SelectSeason(ds.season_index + 1);
+                            } else if i.key_pressed(Key::L) && dubs > 1 {
+                                let next = if ds.language_index + 1 < dubs {
+                                    ds.language_index + 1
+                                } else {
+                                    0
+                                };
+                                intent = UiIntent::SelectLanguage(next);
+                            } else if i.key_pressed(Key::S) {
+                                intent = next_filter(FilterKind::Source, &ds.filter.source);
+                            } else if i.key_pressed(Key::Q) {
+                                intent = next_filter(FilterKind::Quality, &ds.filter.quality);
+                            } else if i.key_pressed(Key::K) {
+                                intent = next_filter(FilterKind::Language, &ds.filter.language);
+                            } else if i.key_pressed(Key::C) {
+                                intent = UiIntent::ClearStreamFilters;
+                            } else if i.key_pressed(Key::F) {
+                                intent = UiIntent::ToggleFavoriteCurrent;
+                            } else if i.key_pressed(Key::D) {
+                                if let Some(rel) = ds.selected_release().cloned() {
+                                    intent = UiIntent::DownloadRelease(rel);
+                                }
                             }
                         }
                     }
@@ -661,6 +735,7 @@ impl MovieBoxApp {
                 }
             }
             UiIntent::SearchQueryChanged(q) => {
+                self.state.menu.selected_side = 0;
                 if q.trim().len() >= 2 {
                     self.engine.send(EngineCommand::Suggest {
                         query: q.trim().to_string(),
@@ -692,6 +767,7 @@ impl MovieBoxApp {
             }
             UiIntent::OpenModal(modal) => {
                 self.state.menu.close();
+                self.state.modals.pending_confirm = None;
                 self.state.modals.active = modal;
                 if modal == ActiveModal::Addons {
                     self.engine.send(EngineCommand::LoadAddons);
@@ -708,6 +784,7 @@ impl MovieBoxApp {
                 {
                     self.engine.send(EngineCommand::StopAddonWebServer);
                 }
+                self.state.modals.pending_confirm = None;
                 self.state.modals.active = ActiveModal::None;
             }
             UiIntent::ToggleFullscreen => {
@@ -758,6 +835,9 @@ impl MovieBoxApp {
                 }
             }
             UiIntent::PlayRelease(release) => {
+                if self.state.details.is_none() || !self.claim_playback() {
+                    return;
+                }
                 if let Some(ds) = self.state.details.as_mut() {
                     ds.resolving_playback = true;
                     let details = ds.details.clone();
@@ -776,12 +856,22 @@ impl MovieBoxApp {
                     });
                 }
             }
-            UiIntent::DownloadRelease(release) => {
-                if let Some(ds) = self.state.details.as_mut() {
+            UiIntent::DownloadRelease(mut release) => {
+                if self.state.download_status.is_some() {
+                    self.state
+                        .show_toast("A download is already running (X cancels it).");
+                } else if let Some(ds) = self.state.details.as_ref() {
+                    if release.language.is_none() {
+                        release.language = ds
+                            .details
+                            .dubs
+                            .get(ds.language_index)
+                            .map(|d| d.language.clone());
+                    }
                     let details = ds.details.clone();
                     let s = ds.current_season_number();
                     let e = ds.current_episode_number();
-                    ds.download_status = Some("Starting download...".into());
+                    self.state.download_status = Some("Starting download...".into());
                     self.engine.send(EngineCommand::DownloadRelease {
                         details,
                         release,
@@ -790,6 +880,9 @@ impl MovieBoxApp {
                         custom_dir: self.state.prefs.download_dir().to_string(),
                     });
                 }
+            }
+            UiIntent::CancelDownload => {
+                self.engine.send(EngineCommand::CancelDownload);
             }
             UiIntent::SelectLiveTvCountry(code, name, flag) => {
                 self.state.livetv.country_code = code.clone();
@@ -811,6 +904,9 @@ impl MovieBoxApp {
                 });
             }
             UiIntent::PlayLiveChannel(channel) => {
+                if !self.claim_playback() {
+                    return;
+                }
                 self.state
                     .show_toast(format!("Starting {}...", channel.name));
                 self.engine.send(EngineCommand::PlayLiveChannel {

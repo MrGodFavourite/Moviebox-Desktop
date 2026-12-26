@@ -63,12 +63,30 @@ pub fn render(
         400.0,
     );
 
-    if let Some(status) = &det_state.download_status {
+    canvas.draw_text_ellipsis(
+        painter,
+        canvas.pos(600.0, 81.0),
+        Align2::LEFT_CENTER,
+        "Left/Right episode  [ ] season  L language  S/Q/K filters  C clear  F fav  D download",
+        theme::font_regular(canvas.s(20.0)),
+        theme::TEXT_MUTED,
+        940.0,
+    );
+
+    if let Some(status) = &state.download_status {
+        let cancel_rect = canvas.rect(DESIGN_W - 980.0, 56.0, 900.0, 50.0);
+        if ui
+            .interact(cancel_rect, ui.id().with("det_dl_cancel"), Sense::click())
+            .clicked()
+        {
+            intent = UiIntent::CancelDownload;
+        }
+        let status = format!("{status}  (X or click to cancel)");
         canvas.draw_text_ellipsis(
             painter,
             canvas.pos(DESIGN_W - 80.0, 81.0),
             Align2::RIGHT_CENTER,
-            status,
+            &status,
             theme::font_medium(canvas.s(24.0)),
             theme::FOCUS_CYAN,
             900.0,

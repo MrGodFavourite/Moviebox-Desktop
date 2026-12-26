@@ -74,6 +74,7 @@ pub enum UiIntent {
     ToggleFavoriteCurrent,
     PlayRelease(Release),
     DownloadRelease(Release),
+    CancelDownload,
     // Live TV actions
     SelectLiveTvCountry(String, String, String),
     PlayLiveChannel(LiveChannel),
@@ -115,6 +116,7 @@ pub struct AppState {
     pub toast: Option<Toast>,
     pub is_fullscreen: bool,
     pub search_active_query: Option<String>,
+    pub download_status: Option<String>,
 }
 
 impl AppState {
@@ -135,6 +137,7 @@ impl AppState {
             toast: None,
             is_fullscreen: false,
             search_active_query: None,
+            download_status: None,
         };
         state.apply_prefs();
         state

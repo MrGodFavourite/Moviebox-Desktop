@@ -21,6 +21,7 @@ use crate::livetv::models::LiveChannel;
 struct ProxySession {
     headers: BTreeMap<String, String>,
     decryptor: Option<Arc<RwLock<Fmp4CencDecryptor>>>,
+    last_used: Arc<std::sync::Mutex<std::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -124,14 +125,22 @@ impl LiveTvProxy {
         };
 
         if let Ok(mut guard) = self.sessions.write() {
-            if guard.len() > 32 {
-                guard.clear();
+            // Drop only the longest-idle session, never the ones being played.
+            if guard.len() >= 32 {
+                let oldest = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_used.lock().map(|t| *t).ok())
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest {
+                    guard.remove(&key);
+                }
             }
             guard.insert(
                 sid.clone(),
                 ProxySession {
                     headers: ch.headers.clone(),
                     decryptor,
+                    last_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
                 },
             );
         }
@@ -346,7 +355,13 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let session = sessions.read().ok().and_then(|map| map.get(sid).cloned());
+    let Some(session) = sessions.read().ok().and_then(|map| map.get(sid).cloned()) else {
+        write_error(&mut stream, 403, "Unknown Session").await;
+        return Ok(());
+    };
+    if let Ok(mut used) = session.last_used.lock() {
+        *used = std::time::Instant::now();
+    }
 
     let is_https = target_url.starts_with("https://");
     let mut req = if method == "HEAD" {
@@ -354,14 +369,12 @@ async fn handle_connection(
     } else {
         client.get(&target_url)
     };
-    if let Some(sess) = &session {
-        for (k, v) in &sess.headers {
-            if !is_https && is_sensitive_auth_header(k) {
-                log::warn!("Blocked sending {k} header over non-HTTPS stream URL");
-                continue;
-            }
-            req = req.header(k.as_str(), v.as_str());
+    for (k, v) in &session.headers {
+        if !is_https && is_sensitive_auth_header(k) {
+            log::warn!("Blocked sending {k} header over non-HTTPS stream URL");
+            continue;
         }
+        req = req.header(k.as_str(), v.as_str());
     }
     let range = req_str.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -388,8 +401,8 @@ async fn handle_connection(
     let is_hls = lower_type.contains("mpegurl") || url_path.ends_with(".m3u8");
     let is_dash = lower_type.contains("dash+xml") || url_path.ends_with(".mpd");
     let decryptor = session
+        .decryptor
         .as_ref()
-        .and_then(|s| s.decryptor.as_ref())
         .filter(|_| !url_path.ends_with(".ts"));
 
     let mut header = format!(

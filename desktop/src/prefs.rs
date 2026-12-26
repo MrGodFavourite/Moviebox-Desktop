@@ -33,6 +33,8 @@ impl DesktopPrefs {
                     }
                 } else {
                     log::warn!("desktop_prefs.json was not a JSON object; using defaults");
+                    // Keep the damaged file: the next save replaces the original.
+                    let _ = std::fs::copy(&path, path.with_extension("json.bak"));
                 }
             }
         }

@@ -56,7 +56,6 @@ pub struct DetailsState {
     pub stream_index: usize,
     pub filter: StreamFilter,
     pub open_filter: Option<FilterKind>,
-    pub download_status: Option<String>,
     /// Season/episode requested by the card that opened this screen (0 = first).
     pub want_season: usize,
     pub want_episode: usize,
@@ -81,11 +80,21 @@ impl DetailsState {
             stream_index: 0,
             filter: StreamFilter::default(),
             open_filter: None,
-            download_status: None,
             want_season: 0,
             want_episode: 0,
             scroll_to_focus: false,
         }
+    }
+
+    /// Highlights the dub that matches the opened title. Out of range when none
+    /// matches, so `active_subject_id` falls back to the opened title.
+    pub fn select_current_dub(&mut self) {
+        self.language_index = self
+            .details
+            .dubs
+            .iter()
+            .position(|d| d.subject_id == self.details.id.value)
+            .unwrap_or(self.details.dubs.len());
     }
 
     pub fn select_wanted_episode(&mut self) {
@@ -220,7 +229,7 @@ impl DetailsState {
             }
         }
         if !self.details.dubs.is_empty() {
-            self.language_index = self.language_index.min(self.details.dubs.len() - 1);
+            self.language_index = self.language_index.min(self.details.dubs.len());
         }
         let vis_len = self.filtered_stream_indices().len();
         if vis_len > 0 {

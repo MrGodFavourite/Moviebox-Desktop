@@ -214,10 +214,7 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
             cur_cat = extract_attr(line, "group-title")
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_category.to_string());
-            cur_name = line
-                .rsplit_once(',')
-                .map(|(_, right)| right.trim().to_string())
-                .unwrap_or_default();
+            cur_name = extinf_name(line);
         } else if let Some(opt) = line.strip_prefix("#EXTVLCOPT:") {
             if let Some((k, v)) = opt.split_once('=') {
                 let kl = k.trim().to_ascii_lowercase();
@@ -324,6 +321,19 @@ pub fn parse_m3u(content: &str, default_category: &str, source_tag: &str) -> Vec
     }
 
     channels
+}
+
+/// Title after the first comma that is not inside a quoted attribute.
+fn extinf_name(line: &str) -> String {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => return line[i + 1..].trim().to_string(),
+            _ => {}
+        }
+    }
+    String::new()
 }
 
 fn extract_attr(line: &str, key: &str) -> Option<String> {

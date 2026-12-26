@@ -202,7 +202,7 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
         if action_btn(ui, canvas, "Backup User Data", false) {
             intent = UiIntent::BackupDataNow;
         }
-        if action_btn(ui, canvas, "Restore Backup", false) {
+        if confirm_btn(ui, canvas, state, "restore", "Restore Backup") {
             intent = UiIntent::RestoreDataNow;
         }
         if action_btn(ui, canvas, "Diagnostics / Self-Test", false) {
@@ -498,7 +498,7 @@ fn render_history(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInten
         return intent;
     }
 
-    if action_btn(ui, canvas, "Clear Watch History", false) {
+    if confirm_btn(ui, canvas, state, "clear_history", "Clear Watch History") {
         return UiIntent::ClearWatchHistory;
     }
     ui.add_space(canvas.s(14.0));
@@ -618,6 +618,41 @@ fn render_updater(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInten
         intent = UiIntent::CheckForUpdates;
     }
     intent
+}
+
+/// Needs a second click (within 10 s) before reporting `true`.
+fn confirm_btn(
+    ui: &mut Ui,
+    canvas: &Canvas,
+    state: &mut AppState,
+    key: &'static str,
+    label: &str,
+) -> bool {
+    let armed_for = state
+        .modals
+        .pending_confirm
+        .filter(|(k, at)| *k == key && at.elapsed().as_secs() < 10)
+        .map(|(_, at)| at.elapsed());
+    let text = if armed_for.is_some() {
+        format!("Click again to confirm: {label}")
+    } else {
+        label.to_string()
+    };
+    if !action_btn(ui, canvas, &text, false) {
+        return false;
+    }
+    match armed_for {
+        // Ignore the second half of an accidental double-click.
+        Some(age) if age.as_millis() >= 600 => {
+            state.modals.pending_confirm = None;
+            true
+        }
+        Some(_) => false,
+        None => {
+            state.modals.pending_confirm = Some((key, std::time::Instant::now()));
+            false
+        }
+    }
 }
 
 fn section_heading(ui: &mut Ui, canvas: &Canvas, text: &str) {

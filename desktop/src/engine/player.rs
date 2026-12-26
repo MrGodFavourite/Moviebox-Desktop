@@ -61,12 +61,21 @@ pub struct PlaybackLaunch<'a> {
 pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<String, String> {
     let preferred = prefs.player_id().trim().to_ascii_lowercase();
 
+    let warning = match (!req.headers.is_empty(), req.resume_seconds.is_some()) {
+        (true, true) => " (this player ignores resume position and stream headers)",
+        (true, false) => " (this player ignores stream headers)",
+        (false, true) => " (this player ignores resume position)",
+        (false, false) => "",
+    };
+
     if preferred == "custom" {
-        return launch_custom(prefs.custom_player_cmd(), req.url, req.subtitle_path);
+        return launch_custom(prefs.custom_player_cmd(), req.url, req.subtitle_path)
+            .map(|msg| format!("{msg}{warning}"));
     }
 
     if preferred == "celluloid" || preferred == "smplayer" {
-        return launch_generic_binary(&preferred, req.url, req.subtitle_path);
+        return launch_generic_binary(&preferred, req.url, req.subtitle_path)
+            .map(|msg| format!("{msg}{warning}"));
     }
 
     let kind = match preferred.as_str() {
@@ -98,10 +107,19 @@ pub fn launch_media(prefs: &DesktopPrefs, req: &PlaybackLaunch<'_>) -> Result<St
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to start {}: {e}", kind.label()))?;
+    reap(child);
 
     Ok(format!("Playing '{}' in {}", req.title, kind.label()))
+}
+
+/// Waits on the player in the background so it does not linger as a zombie.
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn launch_generic_binary(bin: &str, url: &str, subtitle: Option<&str>) -> Result<String, String> {
@@ -123,8 +141,10 @@ fn launch_generic_binary(bin: &str, url: &str, subtitle: Option<&str>) -> Result
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to start {bin}: {e}"))?;
+    reap(child);
     Ok(format!("Playing in {bin}"))
 }
 
@@ -158,8 +178,10 @@ fn launch_custom(template: &str, url: &str, subtitle: Option<&str>) -> Result<St
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to start custom player '{program}': {e}"))?;
+    reap(child);
     Ok(format!("Playing in {program}"))
 }
 

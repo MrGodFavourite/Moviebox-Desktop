@@ -29,6 +29,8 @@ pub struct AddonServerInfo {
 #[derive(Debug, Clone, Default)]
 pub struct ModalsState {
     pub active: ActiveModal,
+    /// Destructive action waiting for a second click.
+    pub pending_confirm: Option<(&'static str, std::time::Instant)>,
     // Addons
     pub addons: Vec<InstalledAddon>,
     pub new_addon_url: String,
