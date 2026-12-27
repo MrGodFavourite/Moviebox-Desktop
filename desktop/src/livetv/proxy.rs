@@ -995,11 +995,21 @@ async fn probe_manifest_once(
     Some((code, final_url, body))
 }
 
-/// Pre-flight manifest probe & multi-tier JioTV failover before spawning the external player.
+/// Pre-flight manifest probe & multi-tier JioTV failover before the player opens the stream.
 /// Returns a detected manifest extension hint (`.mpd` or `.m3u8`) when available.
-pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) -> Option<&'static str> {
+///
+/// `attempt` is 1 for the first try and grows on each automatic retry. For JioTV channels a
+/// retry means the previous source already passed its probe but then failed to play, so:
+/// - attempt 1: probe the current source (a token refresh and failover only if the probe fails)
+/// - attempt 2: skip the "probe passed" shortcut, force a fresh token and retry the same source
+/// - attempt 3+: give up on the current source and rotate through the alternate playlists
+pub async fn prepare_channel_for_playback(
+    ch: &mut LiveChannel,
+    attempt: usize,
+) -> Option<&'static str> {
     let lower = ch.stream_url.to_ascii_lowercase();
     let is_jio = ch.is_jiotv || lower.contains("jio.com") || lower.contains("bpk-tv");
+    let retrying = is_jio && attempt > 1;
     if is_jio {
         ensure_jiotv_headers(ch).await;
     }
@@ -1034,31 +1044,10 @@ pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) -> Option<&'stat
         .build()
         .unwrap_or_else(|_| probe_client.clone());
 
-    if let Some((200, final_u, body)) =
-        probe_manifest_once(&probe_client, &probe_insecure_client, &ch.stream_url, &ch.headers)
-            .await
-    {
-        if is_valid_probe_body(&body) {
-            return detect_manifest_ext(&final_u, &body);
-        }
-    }
-
-    if !is_jio {
-        return None;
-    }
-
-    // Tier 1: force-refresh dynamic __hdnea__ cookie and re-probe current URL
-    let fresh_tok = get_active_dynamic_jio_cookie(&api_client, true).await;
-    if let Some(tok) = &fresh_tok {
-        set_header_ci(&mut ch.headers, "Cookie", tok.clone());
-        ch.stream_url = replace_hdnea_param(&ch.stream_url, tok);
-        if let Some((200, final_u, body)) = probe_manifest_once(
-            &probe_client,
-            &probe_insecure_client,
-            &ch.stream_url,
-            &ch.headers,
-        )
-        .await
+    if !retrying {
+        if let Some((200, final_u, body)) =
+            probe_manifest_once(&probe_client, &probe_insecure_client, &ch.stream_url, &ch.headers)
+                .await
         {
             if is_valid_probe_body(&body) {
                 return detect_manifest_ext(&final_u, &body);
@@ -1066,8 +1055,45 @@ pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) -> Option<&'stat
         }
     }
 
+    if !is_jio {
+        return None;
+    }
+    log::info!("live tv: re-resolving '{}' (attempt {attempt})", ch.name);
+
+    // Tier 1: force-refresh dynamic __hdnea__ cookie and re-probe current URL
+    let fresh_tok = get_active_dynamic_jio_cookie(&api_client, true).await;
+    if let Some(tok) = &fresh_tok {
+        set_header_ci(&mut ch.headers, "Cookie", tok.clone());
+        ch.stream_url = replace_hdnea_param(&ch.stream_url, tok);
+        // From attempt 3 the current source has failed twice with fresh tokens: skip it.
+        if attempt < 3 {
+            if let Some((200, final_u, body)) = probe_manifest_once(
+                &probe_client,
+                &probe_insecure_client,
+                &ch.stream_url,
+                &ch.headers,
+            )
+            .await
+            {
+                if is_valid_probe_body(&body) {
+                    return detect_manifest_ext(&final_u, &body);
+                }
+            }
+        }
+    }
+
     // Tier 2: failover across alternate JioTV playlists & Manish Worker JSON
-    let candidates = fetch_jiotv_failover_candidates(&api_client, ch).await;
+    let mut candidates = fetch_jiotv_failover_candidates(&api_client, ch).await;
+    if attempt >= 3 {
+        // Compare sources without their tokens, drop the one that keeps failing, and start from
+        // a different alternate on each further retry.
+        let current = replace_hdnea_param(&ch.stream_url, "__hdnea__=x");
+        candidates.retain(|c| replace_hdnea_param(&c.stream_url, "__hdnea__=x") != current);
+        if !candidates.is_empty() {
+            let shift = (attempt - 3) % candidates.len();
+            candidates.rotate_left(shift);
+        }
+    }
     for mut cand in candidates {
         if !cand
             .headers
@@ -1092,6 +1118,7 @@ pub async fn prepare_channel_for_playback(ch: &mut LiveChannel) -> Option<&'stat
         .await
         {
             if is_valid_probe_body(&body) {
+                log::info!("live tv: '{}' switched to an alternate source (attempt {attempt})", ch.name);
                 ch.stream_url = cand.stream_url;
                 ch.headers = cand.headers;
                 if cand.clearkey_raw.is_some() {
