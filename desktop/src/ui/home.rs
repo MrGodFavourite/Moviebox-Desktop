@@ -223,7 +223,10 @@ pub fn render(
         );
     } else {
         let active_row = state.home.focused_row.unwrap_or(0).min(rows.len() - 1);
-        let first_visible = active_row.saturating_sub(1);
+        // Always place the focused row in slot 0 (y=279, fully visible) and peek the
+        // next row below in slot 1 (y=925), so scrolling or pressing Down brings lower
+        // poster rows fully above the bottom bar instead of leaving them clipped.
+        let first_visible = active_row;
         let slot_ys = [279.0_f32, 925.0_f32];
 
         for (slot_idx, &row_y) in slot_ys.iter().enumerate() {

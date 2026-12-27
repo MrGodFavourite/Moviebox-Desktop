@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
-use crate::livetv::clearkey::{decode_hex_16, parse_clearkey_map, Fmp4CencDecryptor};
+use crate::livetv::clearkey::{decode_hex_16, parse_clearkey_map, swap_guid_endianness, Fmp4CencDecryptor};
 use crate::livetv::models::LiveChannel;
 use crate::livetv::parsers::{
     append_hdnea_param, ensure_jiotv_headers, extract_hdnea_token, fetch_jiotv_failover_candidates,
@@ -704,6 +704,8 @@ async fn fetch_fallback_keys_for_kids(
         .unwrap_or_default();
 
     if full_map.is_empty() {
+        // Always load all fallback key sources into the cache so an early match for
+        // one channel never leaves later channels without Manish Worker keys.
         for url in [FALLBACK_KEYS_URL, MANISH_KEYS_URL] {
             if let Ok(resp) = client
                 .get(url)
@@ -718,9 +720,6 @@ async fn fetch_fallback_keys_for_kids(
                     }
                 }
             }
-            if kids.iter().all(|k| full_map.contains_key(k)) {
-                break;
-            }
         }
         if !full_map.is_empty() {
             if let Ok(mut g) = cache.lock() {
@@ -731,7 +730,10 @@ async fn fetch_fallback_keys_for_kids(
 
     let mut matched = HashMap::new();
     for kid in kids {
-        if let Some(&key) = full_map.get(kid) {
+        if let Some(&key) = full_map
+            .get(kid)
+            .or_else(|| full_map.get(&swap_guid_endianness(kid)))
+        {
             matched.insert(*kid, key);
         }
     }
@@ -1578,22 +1580,53 @@ async fn handle_connection(
             )
             .into_bytes()
         } else if has_decryptor {
-            let processed = match session.decryptor.write() {
+            let mut outcome = match session.decryptor.write() {
                 Ok(mut guard) => match guard.as_mut() {
-                    Some(dec) => dec.process_segment(&bytes, &final_url),
-                    None => bytes,
+                    Some(dec) => dec.process_segment_detailed(&bytes, &final_url, false),
+                    None => crate::livetv::clearkey::SegmentOutcome {
+                        data: bytes.clone(),
+                        missing_kids: Vec::new(),
+                        failed_decrypt: false,
+                    },
                 },
-                Err(_) => bytes,
+                Err(_) => crate::livetv::clearkey::SegmentOutcome {
+                    data: bytes.clone(),
+                    missing_kids: Vec::new(),
+                    failed_decrypt: false,
+                },
             };
+
+            // If tenc/seig referenced a KID not present in the MPD or channel playlist,
+            // look it up online (just like v24's lookup_key_fn) and retry before allowing
+            // single-key fallback.
+            if !outcome.missing_kids.is_empty() {
+                let fallback =
+                    fetch_fallback_keys_for_kids(&api_client, &outcome.missing_kids).await;
+                if let Ok(mut guard) = session.decryptor.write() {
+                    if let Some(dec) = guard.as_mut() {
+                        if !fallback.is_empty() {
+                            dec.add_keys(fallback);
+                        }
+                        outcome = dec.process_segment_detailed(&bytes, &final_url, true);
+                    }
+                }
+            }
+
             // The manifest no longer says "encrypted", so handing the player a segment we
-            // could not decrypt makes it decode ciphertext: coloured lines / "no signal" snow
-            // that never errors and so never triggers a retry. Fail the segment instead.
-            if looks_still_encrypted(&processed) {
+            // could not decrypt makes it decode ciphertext (smeared video / silent audio)
+            // without raising an error. Fail the segment for all encryption styles
+            // (including constant-IV cbcs without a senc box and PIFF UUID senc).
+            if outcome.failed_decrypt || looks_still_encrypted(&outcome.data) {
                 log::warn!("live tv: could not decrypt segment (missing or wrong key): {final_url}");
                 write_error(&mut stream, 502, "Segment could not be decrypted").await;
                 return Ok(());
             }
-            processed
+            if status.as_u16() == 206 && outcome.data.len() != bytes.len() {
+                header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n"
+                );
+            }
+            outcome.data
         } else {
             bytes
         };

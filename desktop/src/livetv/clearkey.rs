@@ -229,6 +229,27 @@ struct SeigEntry {
     constant_iv: Option<[u8; 16]>,
 }
 
+/// Result of processing an fMP4 init or media segment.
+#[derive(Debug, Clone)]
+pub struct SegmentOutcome {
+    pub data: Vec<u8>,
+    /// Protected KIDs referenced by `tenc` or `seig` that were not present in the key map.
+    pub missing_kids: Vec<[u8; 16]>,
+    /// True when at least one protected track fragment could not be decrypted (for any
+    /// scheme, including constant-IV `cbcs` without a `senc` box or PIFF UUID `senc`).
+    pub failed_decrypt: bool,
+}
+
+/// Converts between RFC 4122 big-endian UUID bytes and Microsoft/PlayReady mixed-endian GUID bytes.
+pub fn swap_guid_endianness(kid: &[u8; 16]) -> [u8; 16] {
+    [
+        kid[3], kid[2], kid[1], kid[0],
+        kid[5], kid[4],
+        kid[7], kid[6],
+        kid[8], kid[9], kid[10], kid[11], kid[12], kid[13], kid[14], kid[15],
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub struct Fmp4CencDecryptor {
     keys: HashMap<[u8; 16], [u8; 16]>,
@@ -252,20 +273,25 @@ impl Fmp4CencDecryptor {
     }
 
     pub fn has_key_for(&self, kid: &[u8; 16]) -> bool {
-        self.keys.contains_key(kid)
+        self.keys.contains_key(kid) || self.keys.contains_key(&swap_guid_endianness(kid))
     }
 
     pub fn add_keys(&mut self, keys: HashMap<[u8; 16], [u8; 16]>) {
         self.keys.extend(keys);
     }
 
-    fn resolve_key(&self, kid: &[u8; 16]) -> Option<[u8; 16]> {
+    fn resolve_key(&self, kid: &[u8; 16], allow_single_key_fallback: bool) -> Option<[u8; 16]> {
         if let Some(k) = self.keys.get(kid) {
             return Some(*k);
         }
-        // Safe single-key fallback only when the segment had no explicit KID (all zeros).
-        // Never decrypt with a mismatched KID, which corrupts video into macroblock glitches.
-        if self.keys.len() == 1 && *kid == [0u8; 16] {
+        let swapped = swap_guid_endianness(kid);
+        if let Some(k) = self.keys.get(&swapped) {
+            return Some(*k);
+        }
+        // Single-key fallback: always allowed when the segment has an all-zero KID, and
+        // allowed on the second pass (after online KID lookup) for single-key playlists
+        // that carry a placeholder KID alongside the real channel key (matches v24).
+        if self.keys.len() == 1 && (*kid == [0u8; 16] || allow_single_key_fallback) {
             return self.keys.values().next().copied();
         }
         None
@@ -308,24 +334,40 @@ impl Fmp4CencDecryptor {
     /// Processes an fMP4 init segment (`moov`), media segment (`moof`+`mdat`),
     /// or combined `moov`+`moof`+`mdat` segment. Non-fMP4 payloads pass through unchanged.
     pub fn process_segment(&mut self, data: &[u8], segment_url: &str) -> Vec<u8> {
+        self.process_segment_detailed(data, segment_url, true).data
+    }
+
+    /// Detailed variant that reports missing `tenc`/`seig` KIDs and whether any protected
+    /// fragment failed decryption, enabling dynamic online key lookup before falling back.
+    pub fn process_segment_detailed(
+        &mut self,
+        data: &[u8],
+        segment_url: &str,
+        allow_single_key_fallback: bool,
+    ) -> SegmentOutcome {
+        let passthrough = || SegmentOutcome {
+            data: data.to_vec(),
+            missing_kids: Vec::new(),
+            failed_decrypt: false,
+        };
         if data.len() < 16 {
-            return data.to_vec();
+            return passthrough();
         }
         let first_type = &data[4..8];
         if !matches!(
             first_type,
             b"ftyp" | b"styp" | b"moov" | b"moof" | b"sidx" | b"emsg" | b"free" | b"skip" | b"prft"
         ) {
-            return data.to_vec();
+            return passthrough();
         }
         let boxes: Vec<BoxSpan> = iter_box_spans(data).collect();
         if boxes.is_empty() {
-            return data.to_vec();
+            return passthrough();
         }
         let has_moov = boxes.iter().any(|b| &b.kind == b"moov");
         let has_moof = boxes.iter().any(|b| &b.kind == b"moof");
         if !has_moov && !has_moof {
-            return data.to_vec();
+            return passthrough();
         }
 
         let scope = segment_scope(segment_url);
@@ -338,12 +380,28 @@ impl Fmp4CencDecryptor {
         let media_src = after_init.as_deref().unwrap_or(data);
         if has_moof {
             let media_boxes: Vec<BoxSpan> = iter_box_spans(media_src).collect();
-            if let Some(decrypted) = self.process_media_boxes(media_src, &media_boxes, &scope) {
-                return decrypted;
-            }
+            let mut missing_kids = Vec::new();
+            let mut failed_decrypt = false;
+            let decrypted = self.process_media_boxes(
+                media_src,
+                &media_boxes,
+                &scope,
+                allow_single_key_fallback,
+                &mut missing_kids,
+                &mut failed_decrypt,
+            );
+            return SegmentOutcome {
+                data: decrypted.unwrap_or_else(|| media_src.to_vec()),
+                missing_kids,
+                failed_decrypt,
+            };
         }
 
-        after_init.unwrap_or_else(|| data.to_vec())
+        SegmentOutcome {
+            data: after_init.unwrap_or_else(|| data.to_vec()),
+            missing_kids: Vec::new(),
+            failed_decrypt: false,
+        }
     }
 
     /// Processes an fMP4 init segment (`moov`), recording track crypto metadata
@@ -365,8 +423,17 @@ impl Fmp4CencDecryptor {
             return data.to_vec();
         }
         let scope = (String::new(), String::new());
-        self.process_media_boxes(data, &boxes, &scope)
-            .unwrap_or_else(|| data.to_vec())
+        let mut missing_kids = Vec::new();
+        let mut failed_decrypt = false;
+        self.process_media_boxes(
+            data,
+            &boxes,
+            &scope,
+            true,
+            &mut missing_kids,
+            &mut failed_decrypt,
+        )
+        .unwrap_or_else(|| data.to_vec())
     }
 
     fn process_init_boxes(
@@ -398,6 +465,9 @@ impl Fmp4CencDecryptor {
         data: &[u8],
         boxes: &[BoxSpan],
         scope: &(String, String),
+        allow_single_key_fallback: bool,
+        missing_kids: &mut Vec<[u8; 16]>,
+        failed_decrypt: &mut bool,
     ) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(data.len());
         let mut i = 0usize;
@@ -412,7 +482,15 @@ impl Fmp4CencDecryptor {
             }
             if &b.kind == b"moof" && i + 1 < boxes.len() && &boxes[i + 1].kind == b"mdat" {
                 let m = boxes[i + 1];
-                if let Some((new_moof, new_mdat)) = self.decrypt_moof_mdat(data, b, m, scope) {
+                if let Some((new_moof, new_mdat)) = self.decrypt_moof_mdat(
+                    data,
+                    b,
+                    m,
+                    scope,
+                    allow_single_key_fallback,
+                    missing_kids,
+                    failed_decrypt,
+                ) {
                     out.extend_from_slice(&new_moof);
                     out.extend_from_slice(&new_mdat);
                     any_changed = true;
@@ -464,12 +542,16 @@ impl Fmp4CencDecryptor {
         (rewritten, changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decrypt_moof_mdat(
         &self,
         raw: &[u8],
         moof: BoxSpan,
         mdat: BoxSpan,
         scope: &(String, String),
+        allow_single_key_fallback: bool,
+        missing_kids: &mut Vec<[u8; 16]>,
+        failed_decrypt: &mut bool,
     ) -> Option<(Vec<u8>, Vec<u8>)> {
         let moof_payload = moof.payload(raw);
         let old_moof_size = moof.end - moof.start;
@@ -627,10 +709,10 @@ impl Fmp4CencDecryptor {
 
                         if is_prot != 0 {
                             saw_protected = true;
-                            if let Some(key) = self.resolve_key(&kid) {
+                            if let Some(key) = self.resolve_key(&kid, allow_single_key_fallback) {
                                 let (iv, subs): ([u8; 16], &[(u16, u32)]) =
                                     if let Some(s) = senc_samples.get(sample_idx) {
-                                        let iv_use = if s.iv == [0u8; 16] {
+                                        let iv_use = if iv_size == 0 || s.iv == [0u8; 16] {
                                             civ.unwrap_or(s.iv)
                                         } else {
                                             s.iv
@@ -659,6 +741,9 @@ impl Fmp4CencDecryptor {
                                 decrypted_in_traf = true;
                             } else {
                                 missing_key = true;
+                                if kid != [0u8; 16] && !missing_kids.contains(&kid) {
+                                    missing_kids.push(kid);
+                                }
                             }
                         }
 
@@ -673,6 +758,7 @@ impl Fmp4CencDecryptor {
                 || (saw_protected && !decrypted_in_traf)
                 || (tinfo.is_none() && senc_payload.is_some() && !decrypted_in_traf)
             {
+                *failed_decrypt = true;
                 return None;
             }
 
