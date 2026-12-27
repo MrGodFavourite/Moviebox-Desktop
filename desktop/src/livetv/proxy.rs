@@ -1578,13 +1578,22 @@ async fn handle_connection(
             )
             .into_bytes()
         } else if has_decryptor {
-            match session.decryptor.write() {
+            let processed = match session.decryptor.write() {
                 Ok(mut guard) => match guard.as_mut() {
                     Some(dec) => dec.process_segment(&bytes, &final_url),
                     None => bytes,
                 },
                 Err(_) => bytes,
+            };
+            // The manifest no longer says "encrypted", so handing the player a segment we
+            // could not decrypt makes it decode ciphertext: coloured lines / "no signal" snow
+            // that never errors and so never triggers a retry. Fail the segment instead.
+            if looks_still_encrypted(&processed) {
+                log::warn!("live tv: could not decrypt segment (missing or wrong key): {final_url}");
+                write_error(&mut stream, 502, "Segment could not be decrypted").await;
+                return Ok(());
             }
+            processed
         } else {
             bytes
         };
@@ -1620,6 +1629,14 @@ async fn handle_connection(
         }
     }
     Ok(())
+}
+
+/// True when an fMP4 media segment still carries its per-sample encryption box (`senc`) after
+/// the decryptor ran. A successful decrypt strips that box, so its presence means the samples
+/// are still encrypted. Only the leading bytes are searched: `moof` sits in front of the media data.
+fn looks_still_encrypted(data: &[u8]) -> bool {
+    let head = &data[..data.len().min(64 * 1024)];
+    head.windows(4).any(|w| w == b"moof") && head.windows(4).any(|w| w == b"senc")
 }
 
 async fn write_error(stream: &mut TcpStream, code: u16, msg: &str) {
