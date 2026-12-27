@@ -43,6 +43,119 @@ impl HomeCard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeFilter {
+    #[default]
+    AllMedia,
+    Movies,
+    Series,
+    Anime,
+    UhdHdr,
+}
+
+impl HomeFilter {
+    pub const ALL: [Self; 5] = [
+        Self::AllMedia,
+        Self::Movies,
+        Self::Series,
+        Self::Anime,
+        Self::UhdHdr,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllMedia => "All Media",
+            Self::Movies => "Movies",
+            Self::Series => "Series",
+            Self::Anime => "Anime",
+            Self::UhdHdr => "4K HDR",
+        }
+    }
+
+    pub fn matches(self, card: &HomeCard) -> bool {
+        match self {
+            Self::AllMedia => true,
+            Self::Movies => card.media_type == MediaType::Movie,
+            Self::Series => card.media_type == MediaType::Series,
+            Self::Anime => {
+                let lower = card.title.to_ascii_lowercase();
+                card.provider == ProviderKind::Dramachi
+                    || lower.contains("anime")
+                    || lower.contains("shingeki")
+                    || lower.contains("jujutsu")
+                    || lower.contains("naruto")
+                    || lower.contains("one piece")
+                    || lower.contains("bleach")
+                    || lower.contains("demon slayer")
+            }
+            Self::UhdHdr => {
+                let lower = card.title.to_ascii_lowercase();
+                card.provider == ProviderKind::FourKHdHub
+                    || lower.contains("4k")
+                    || lower.contains("2160")
+                    || lower.contains("hdr")
+                    || lower.contains("uhd")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeSort {
+    #[default]
+    Trending,
+    Rating,
+    Newest,
+    Title,
+}
+
+impl HomeSort {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trending => "Trending",
+            Self::Rating => "Rating",
+            Self::Newest => "Newest",
+            Self::Title => "Title A–Z",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Trending => Self::Rating,
+            Self::Rating => Self::Newest,
+            Self::Newest => Self::Title,
+            Self::Title => Self::Trending,
+        }
+    }
+}
+
+fn sort_cards(cards: &mut [HomeCard], sort: HomeSort) {
+    match sort {
+        HomeSort::Trending => {}
+        HomeSort::Rating => {
+            cards.sort_by(|a, b| {
+                let ra = a
+                    .rating
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(-1.0);
+                let rb = b
+                    .rating
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(-1.0);
+                rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        HomeSort::Newest => {
+            cards.sort_by(|a, b| b.year.cmp(&a.year));
+        }
+        HomeSort::Title => {
+            cards.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HomeRow {
     pub kind: RowKind,
@@ -74,6 +187,12 @@ pub struct HomeState {
     pub top_focus: usize,
     pub row_cols: HashMap<RowKind, usize>,
     pub row_scroll_offsets: HashMap<RowKind, f32>,
+    pub filter: HomeFilter,
+    pub sort: HomeSort,
+    /// Column count of each rendered grid, so Up/Down move by visual line.
+    pub grid_cols: HashMap<RowKind, usize>,
+    /// Set when focus moves so the next frame scrolls the card into view.
+    pub scroll_to_focus: bool,
 }
 
 impl Default for HomeState {
@@ -91,6 +210,10 @@ impl Default for HomeState {
             top_focus: TOP_SEARCH,
             row_cols: HashMap::new(),
             row_scroll_offsets: HashMap::new(),
+            filter: HomeFilter::default(),
+            sort: HomeSort::default(),
+            grid_cols: HashMap::new(),
+            scroll_to_focus: false,
         }
     }
 }
@@ -120,6 +243,14 @@ impl HomeState {
                 cards: self.favorites.clone(),
             });
         }
+        // Filter and sort here so painting, keyboard focus and Enter agree.
+        for row in &mut rows {
+            row.cards.retain(|c| self.filter.matches(c));
+            if row.kind != RowKind::ContinueWatching {
+                sort_cards(&mut row.cards, self.sort);
+            }
+        }
+        rows.retain(|row| !row.cards.is_empty());
         rows
     }
 
@@ -188,6 +319,10 @@ impl HomeState {
 
     /// Moves focus to the Favorites row; returns false when there is none.
     pub fn focus_favorites(&mut self) -> bool {
+        if !self.favorites.iter().any(|c| self.filter.matches(c)) {
+            self.filter = HomeFilter::AllMedia;
+        }
+        self.scroll_to_focus = true;
         let Some(pos) = self
             .visible_rows()
             .iter()
@@ -209,8 +344,37 @@ impl HomeState {
         row.cards.get(col).cloned()
     }
 
+    /// Moves one visual line within the focused grid; false at its edge.
+    fn move_line(&mut self, rows: &[HomeRow], down: bool) -> bool {
+        let Some(row) = self.focused_row.and_then(|r| rows.get(r)) else {
+            return false;
+        };
+        let len = row.cards.len();
+        let Some(&cols) = self.grid_cols.get(&row.kind).filter(|&&c| c > 0) else {
+            return false;
+        };
+        let cur = self.col_for(row.kind, len);
+        let next = if down {
+            if len == 0 || cur / cols >= (len - 1) / cols {
+                return false;
+            }
+            (cur + cols).min(len - 1)
+        } else {
+            if cur < cols {
+                return false;
+            }
+            cur - cols
+        };
+        self.row_cols.insert(row.kind, next);
+        true
+    }
+
     pub fn move_up(&mut self) {
+        self.scroll_to_focus = true;
         let rows = self.visible_rows();
+        if self.move_line(&rows, false) {
+            return;
+        }
         match self.focused_row {
             None => {}
             Some(0) => {
@@ -226,8 +390,9 @@ impl HomeState {
     }
 
     pub fn move_down(&mut self) {
+        self.scroll_to_focus = true;
         let rows = self.visible_rows();
-        if rows.is_empty() {
+        if rows.is_empty() || self.move_line(&rows, true) {
             return;
         }
         match self.focused_row {
@@ -245,6 +410,7 @@ impl HomeState {
     }
 
     pub fn move_left(&mut self) {
+        self.scroll_to_focus = true;
         match self.focused_row {
             None => {
                 self.top_focus = self.top_focus.saturating_sub(1);
@@ -260,6 +426,7 @@ impl HomeState {
     }
 
     pub fn move_right(&mut self) {
+        self.scroll_to_focus = true;
         match self.focused_row {
             None => {
                 if self.top_focus + 1 < TOP_COUNT {
@@ -326,5 +493,26 @@ mod tests {
         assert_eq!(home.focused_row, None);
         home.move_right();
         assert_eq!(home.top_focus, TOP_PROVIDER);
+    }
+
+    #[test]
+    fn filter_keeps_focus_and_painting_in_step() {
+        let mut series = sample_card("s");
+        series.media_type = MediaType::Series;
+        let mut home = HomeState::default();
+        home.results = vec![sample_card("m"), series];
+        home.filter = HomeFilter::Series;
+        assert_eq!(home.focused_card().map(|c| c.id), Some("s".to_string()));
+    }
+
+    #[test]
+    fn down_moves_by_grid_line() {
+        let mut home = HomeState::default();
+        home.results = (0..5).map(|i| sample_card(&i.to_string())).collect();
+        home.grid_cols.insert(RowKind::Results, 3);
+        home.move_down();
+        assert_eq!(home.col_for(RowKind::Results, 5), 3);
+        home.move_up();
+        assert_eq!(home.col_for(RowKind::Results, 5), 0);
     }
 }

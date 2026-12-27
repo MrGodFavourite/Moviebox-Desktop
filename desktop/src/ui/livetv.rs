@@ -3,7 +3,7 @@
 //! count, inline category chips, HD/4K Only & Favorites toggles, Country picker),
 //! 4-column live channel grid with 16:9 previews, and compact 28px bottom status bar.
 
-use egui::{Align2, Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::livetv::models::LiveChannel;
 use crate::media::images::ImageCache;
@@ -38,22 +38,15 @@ pub fn render(
     }
     hovered_interactive |= tb_hover;
 
-    // HD / 4K Only toggle stored in egui memory
-    let hd_id = Id::new("ltv_hd_only");
-    let mut hd_only = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(hd_id))
-        .unwrap_or(false);
-
-    let base_filtered = state.livetv.filtered_indices();
-    let filtered: Vec<usize> = if hd_only {
-        base_filtered
-            .into_iter()
-            .filter(|&i| state.livetv.channels.get(i).is_some_and(is_hd_or_4k))
-            .collect()
+    // Wheel input belongs to the country dialog while it is open.
+    let held_scroll = if state.livetv.show_country_modal {
+        ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta))
     } else {
-        base_filtered
+        Vec2::ZERO
     };
+
+    let hd_only = state.livetv.hd_only;
+    let filtered = state.livetv.filtered_indices();
 
     // --- 2. Channel Toolbar (48px) ---
     let toolbar_rect = Rect::from_min_size(
@@ -139,7 +132,11 @@ pub fn render(
         Vec2::new(country_w, 28.0),
     );
     let country_resp = ui
-        .interact(country_rect, ui.id().with("ltv_country_btn"), Sense::click())
+        .interact(
+            country_rect,
+            ui.id().with("ltv_country_btn"),
+            Sense::click(),
+        )
         .on_hover_text("Select country / playlist");
     if country_resp.hovered() {
         hovered_interactive = true;
@@ -180,9 +177,15 @@ pub fn render(
     right_x -= country_w + 8.0;
 
     // Favorites toggle
-    let fav_active = state.livetv.selected_category.eq_ignore_ascii_case("Favorites");
+    let fav_active = state
+        .livetv
+        .selected_category
+        .eq_ignore_ascii_case("Favorites");
     let fav_w = 90.0;
-    let fav_rect = Rect::from_min_size(Pos2::new(right_x - fav_w, cy - 14.0), Vec2::new(fav_w, 28.0));
+    let fav_rect = Rect::from_min_size(
+        Pos2::new(right_x - fav_w, cy - 14.0),
+        Vec2::new(fav_w, 28.0),
+    );
     let fav_resp = ui.interact(fav_rect, ui.id().with("ltv_fav_toggle"), Sense::click());
     if fav_resp.hovered() {
         hovered_interactive = true;
@@ -283,8 +286,8 @@ pub fn render(
         );
     }
     if hd_resp.clicked() {
-        hd_only = !hd_only;
-        ui.ctx().data_mut(|d| d.insert_temp(hd_id, hd_only));
+        state.livetv.hd_only = !hd_only;
+        ui.ctx().request_repaint();
         state.livetv.focused_index = 0;
     }
     right_x -= hd_w + 14.0;
@@ -357,13 +360,10 @@ pub fn render(
         Pos2::new(canvas.bounds.max.x, canvas.bounds.max.y - STATUS_H),
     );
     let player_label = {
-        let raw = state.modals.selected_player.trim();
         if cfg!(feature = "embedded-player") {
-            "libmpv".to_string()
-        } else if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
-            "mpv".to_string()
+            Some("libmpv".to_string())
         } else {
-            raw.to_string()
+            crate::ui::player_label(&state.modals.selected_player)
         }
     };
 
@@ -426,8 +426,9 @@ pub fn render(
         let inner_w = (grid_rect.width() - PAGE_MARGIN * 2.0 - 12.0).max(320.0);
         let cols = Canvas::responsive_cols(inner_w, 260.0, GRID_GUTTER, 2, 4);
         let card_w = ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+        state.livetv.grid_cols = cols;
         let preview_h = ((card_w - 20.0) * 9.0 / 16.0).round().clamp(96.0, 172.0);
-        let card_h = 36.0 + preview_h + 36.0 + 38.0;
+        let card_h = 36.0 + preview_h + 28.0 + 38.0;
 
         egui::ScrollArea::vertical()
             .id_salt("ltv_grid_scroll")
@@ -446,10 +447,18 @@ pub fn render(
                             let active_border = kb_nav && vis_idx == state.livetv.focused_index;
                             let is_fav = state.livetv.favorite_keys.contains(&ch.identity_key());
 
-                            let (tile_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(card_w, card_h),
-                                Sense::click(),
-                            );
+                            let (tile_rect, resp_tile) =
+                                ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+
+                            if vis_idx == state.livetv.focused_index && state.livetv.scroll_to_focus
+                            {
+                                resp_tile.scroll_to_me(Some(egui::Align::Center));
+                                state.livetv.scroll_to_focus = false;
+                            }
+                            if !ui.is_rect_visible(tile_rect) {
+                                continue;
+                            }
+                            let resp = resp_tile;
 
                             // Favorite star in header
                             let live_badge_w = 38.0;
@@ -560,7 +569,6 @@ pub fn render(
                             let tex = ch
                                 .logo_url
                                 .as_deref()
-                                .filter(|_| ui.is_rect_visible(tile_rect))
                                 .filter(|u| !u.is_empty())
                                 .and_then(|u| images.get_or_request(ui.ctx(), u));
                             if let Some(tex) = tex {
@@ -588,32 +596,40 @@ pub fn render(
 
                             // Resolution badge (top-right of preview)
                             let res_tag = infer_channel_resolution(&ch);
-                            let res_font = theme::font_mono(10.0);
-                            let rw = p
-                                .layout_no_wrap(res_tag.to_owned(), res_font.clone(), theme::ON_SURFACE)
-                                .size()
-                                .x
-                                + 10.0;
-                            let res_rect = Rect::from_min_size(
-                                Pos2::new(preview_rect.max.x - rw - 6.0, preview_rect.min.y + 6.0),
-                                Vec2::new(rw, 17.0),
-                            );
-                            canvas.draw_panel(
-                                p,
-                                res_rect,
-                                theme::RADIUS_BADGE,
-                                theme::BADGE_BG,
-                                Some((1.0, theme::OUTLINE_VARIANT)),
-                            );
-                            p.text(
-                                res_rect.center(),
-                                Align2::CENTER_CENTER,
-                                res_tag,
-                                res_font,
-                                theme::ON_SURFACE,
-                            );
+                            if res_tag != "LIVE" {
+                                let res_font = theme::font_mono(10.0);
+                                let rw =
+                                    p.layout_no_wrap(
+                                        res_tag.to_owned(),
+                                        res_font.clone(),
+                                        theme::ON_SURFACE,
+                                    )
+                                    .size()
+                                    .x + 10.0;
+                                let res_rect = Rect::from_min_size(
+                                    Pos2::new(
+                                        preview_rect.max.x - rw - 6.0,
+                                        preview_rect.min.y + 6.0,
+                                    ),
+                                    Vec2::new(rw, 17.0),
+                                );
+                                canvas.draw_panel(
+                                    p,
+                                    res_rect,
+                                    theme::RADIUS_BADGE,
+                                    theme::BADGE_BG,
+                                    Some((1.0, theme::OUTLINE_VARIANT)),
+                                );
+                                p.text(
+                                    res_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    res_tag,
+                                    res_font,
+                                    theme::ON_SURFACE,
+                                );
+                            }
 
-                            // Program / category line + progress bar
+                            // Category line
                             let prog_y = preview_rect.max.y + 12.0;
                             let prog_title = if ch.category.trim().is_empty() {
                                 "Live Broadcast"
@@ -629,26 +645,6 @@ pub fn render(
                                 theme::ON_SURFACE_VARIANT,
                                 card_w - 24.0,
                             );
-                            let bar_y = prog_y + 11.0;
-                            let track_rect = Rect::from_min_size(
-                                Pos2::new(tile_rect.min.x + 12.0, bar_y),
-                                Vec2::new(card_w - 24.0, 3.0),
-                            );
-                            p.rect_filled(
-                                track_rect,
-                                egui::CornerRadius::same(2),
-                                theme::SURFACE_CONTAINER_HIGHEST,
-                            );
-                            let fill_rect = Rect::from_min_size(
-                                track_rect.min,
-                                Vec2::new(track_rect.width() * 0.62, 3.0),
-                            );
-                            p.rect_filled(
-                                fill_rect,
-                                egui::CornerRadius::same(2),
-                                theme::SECONDARY,
-                            );
-
                             // Footer row: stream format/bitrate + inline Play in mpv button
                             let foot_cy = tile_rect.max.y - 22.0;
                             let stream_meta = infer_stream_meta(&ch);
@@ -690,17 +686,13 @@ pub fn render(
                                 p,
                                 Pos2::new(play_btn_rect.min.x + 21.0, play_btn_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                &format!("Play in {player_label}"),
+                                &player_label
+                                    .as_ref()
+                                    .map_or_else(|| "Play".to_string(), |n| format!("Play in {n}")),
                                 theme::font_bold(11.0),
                                 play_fg,
                                 play_btn_w - 26.0,
                             );
-
-                            if vis_idx == state.livetv.focused_index && state.livetv.scroll_to_focus
-                            {
-                                resp.scroll_to_me(Some(egui::Align::Center));
-                                state.livetv.scroll_to_focus = false;
-                            }
 
                             if star_resp.clicked() {
                                 intent = UiIntent::ToggleLiveFavorite(ch);
@@ -720,10 +712,12 @@ pub fn render(
     draw_status_bar(ui, canvas, state, filtered.len());
 
     // --- 5. Country Picker Modal Overlay (fluid desktop dialog) ---
+    ui.input_mut(|i| i.smooth_scroll_delta += held_scroll);
     if state.livetv.show_country_modal {
         let modal_w = (canvas.width() - 64.0).clamp(360.0, 480.0);
         let modal_h = (canvas.height() - 80.0).clamp(340.0, 540.0);
-        let modal_rect = Rect::from_center_size(canvas.bounds.center(), Vec2::new(modal_w, modal_h));
+        let modal_rect =
+            Rect::from_center_size(canvas.bounds.center(), Vec2::new(modal_w, modal_h));
         ui.painter().rect_filled(
             canvas.bounds,
             egui::CornerRadius::ZERO,
@@ -744,7 +738,11 @@ pub fn render(
             theme::SURFACE_CONTAINER,
             Some((1.0, theme::OUTLINE_VARIANT)),
         );
-        ui.interact(modal_rect, ui.id().with("ltv_country_block"), Sense::click());
+        ui.interact(
+            modal_rect,
+            ui.id().with("ltv_country_block"),
+            Sense::click(),
+        );
 
         let inner = modal_rect.shrink(20.0);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -848,17 +846,11 @@ fn draw_status_bar(ui: &Ui, canvas: &Canvas, state: &AppState, visible_count: us
     );
 
     let backend = if cfg!(feature = "embedded-player") {
-        "libmpv: ready"
+        "Player: built-in"
     } else {
-        "mpv: external"
+        "Player: external"
     };
-    let hwdec = if cfg!(target_os = "windows") {
-        "HW: D3D11VA"
-    } else {
-        "HW: VA-API"
-    };
-    let doh = format!("DoH: {}", state.modals.doh_provider);
-    let right_text = format!("{backend}   ·   {hwdec}   ·   {doh}");
+    let right_text = format!("{backend}   ·   DoH: {}", state.modals.doh_provider);
     canvas.draw_text_ellipsis(
         p,
         Pos2::new(bar.max.x - PAGE_MARGIN, cy),
@@ -884,15 +876,6 @@ fn ordered_categories(raw: &[String]) -> Vec<String> {
         }
     }
     out
-}
-
-fn is_hd_or_4k(ch: &LiveChannel) -> bool {
-    let lower = ch.name.to_ascii_lowercase();
-    lower.contains("hd")
-        || lower.contains("4k")
-        || lower.contains("uhd")
-        || lower.contains("1080")
-        || lower.contains("720")
 }
 
 fn infer_channel_resolution(ch: &LiveChannel) -> &'static str {

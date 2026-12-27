@@ -19,6 +19,9 @@ pub struct LiveTvState {
     pub loading: bool,
     pub error: Option<String>,
     pub scroll_to_focus: bool,
+    pub hd_only: bool,
+    /// Columns in the rendered grid, used by Up/Down.
+    pub grid_cols: usize,
 }
 
 impl Default for LiveTvState {
@@ -38,6 +41,8 @@ impl Default for LiveTvState {
             loading: false,
             error: None,
             scroll_to_focus: false,
+            hd_only: false,
+            grid_cols: 4,
         }
     }
 }
@@ -75,10 +80,19 @@ impl LiveTvState {
             .iter()
             .enumerate()
             .filter(|(_, ch)| {
+                if self.hd_only && !is_hd_or_4k(ch) {
+                    return false;
+                }
                 let cat_ok = match cat {
                     "All" => true,
                     "Favorites" => self.favorite_keys.contains(&ch.identity_key()),
-                    "Kids" => ch.is_kids || ch.category.split(';').any(|c| c.trim().eq_ignore_ascii_case("Kids")),
+                    "Kids" => {
+                        ch.is_kids
+                            || ch
+                                .category
+                                .split(';')
+                                .any(|c| c.trim().eq_ignore_ascii_case("Kids"))
+                    }
                     other => ch
                         .category
                         .split(';')
@@ -128,4 +142,13 @@ impl LiveTvState {
         self.focused_index = next as usize;
         self.scroll_to_focus = true;
     }
+}
+
+fn is_hd_or_4k(ch: &LiveChannel) -> bool {
+    let lower = ch.name.to_ascii_lowercase();
+    lower.contains("hd")
+        || lower.contains("4k")
+        || lower.contains("uhd")
+        || lower.contains("1080")
+        || lower.contains("720")
 }

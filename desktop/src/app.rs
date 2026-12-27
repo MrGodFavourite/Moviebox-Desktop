@@ -484,6 +484,13 @@ impl MovieBoxApp {
                     && self.state.livetv.show_country_modal
                 {
                     self.state.livetv.show_country_modal = false;
+                } else if let Some(ds) = self
+                    .state
+                    .details
+                    .as_mut()
+                    .filter(|d| d.open_filter.is_some())
+                {
+                    ds.open_filter = None;
                 } else if self.state.screen != Screen::Home
                     || self.state.search_active_query.is_some()
                 {
@@ -499,8 +506,7 @@ impl MovieBoxApp {
                     return;
                 }
                 if i.key_pressed(Key::ArrowUp) {
-                    self.state.menu.selected_side =
-                        (self.state.menu.selected_side + len - 1) % len;
+                    self.state.menu.selected_side = (self.state.menu.selected_side + len - 1) % len;
                     return;
                 }
                 // Enter submits the typed search unless a side item was chosen.
@@ -605,6 +611,10 @@ impl MovieBoxApp {
                 }
                 Screen::Details => {
                     if let Some(ds) = self.state.details.as_mut() {
+                        if i.key_pressed(Key::F5) {
+                            intent = UiIntent::SelectEpisode(ds.episode_index);
+                            return;
+                        }
                         // Keyboard-only access to the buttons and filter pills above the list.
                         if i.modifiers.is_none() {
                             match ds.zone {
@@ -731,18 +741,25 @@ impl MovieBoxApp {
                     if self.state.livetv.show_country_modal {
                         return;
                     }
-                    if i.key_pressed(Key::ArrowLeft) {
+                    let cols = self.state.livetv.grid_cols.max(1) as isize;
+                    if i.key_pressed(Key::F5) {
+                        intent = UiIntent::SelectLiveTvCountry(
+                            self.state.livetv.country_code.clone(),
+                            self.state.livetv.country_name.clone(),
+                            self.state.livetv.country_flag.clone(),
+                        );
+                    } else if i.key_pressed(Key::ArrowLeft) {
                         self.state.livetv.move_grid(-1);
                     } else if i.key_pressed(Key::ArrowRight) {
                         self.state.livetv.move_grid(1);
                     } else if i.key_pressed(Key::ArrowUp) {
-                        self.state.livetv.move_grid(-4);
+                        self.state.livetv.move_grid(-cols);
                     } else if i.key_pressed(Key::ArrowDown) {
-                        self.state.livetv.move_grid(4);
+                        self.state.livetv.move_grid(cols);
                     } else if i.key_pressed(Key::PageUp) {
-                        self.state.livetv.move_grid(-12);
+                        self.state.livetv.move_grid(-3 * cols);
                     } else if i.key_pressed(Key::PageDown) {
-                        self.state.livetv.move_grid(12);
+                        self.state.livetv.move_grid(3 * cols);
                     } else if i.key_pressed(Key::Home) {
                         self.state.livetv.move_grid(-(i32::MAX as isize));
                     } else if i.key_pressed(Key::End) {
@@ -777,18 +794,21 @@ impl MovieBoxApp {
                     self.state.screen = Screen::Home;
                 } else if self.state.search_active_query.is_some() {
                     self.state.search_active_query = None;
+                    self.state.menu.query.clear();
                     self.state.home.clear_results();
                     self.load_home();
                 }
             }
             UiIntent::ReloadHome => {
                 self.state.search_active_query = None;
+                self.state.menu.query.clear();
                 self.load_home();
             }
             UiIntent::SwitchProvider(next) => {
                 self.state.active_provider = next;
                 self.state.config.active_provider = next;
                 self.state.search_active_query = None;
+                self.state.menu.query.clear();
                 self.state.home.clear_results();
                 self.engine
                     .send(EngineCommand::SaveConfig(self.state.config.clone()));
@@ -877,6 +897,7 @@ impl MovieBoxApp {
             }
             UiIntent::OpenModal(modal) => {
                 self.state.menu.close();
+                self.state.revert_modal_drafts();
                 self.state.modals.pending_confirm = None;
                 self.state.modals.active = modal;
                 if modal == ActiveModal::Addons {
@@ -897,6 +918,7 @@ impl MovieBoxApp {
                 self.state.modals.pending_confirm = None;
                 self.state.modals.pending_playback = None;
                 self.state.modals.active = ActiveModal::None;
+                self.state.revert_modal_drafts();
             }
             UiIntent::ToggleFullscreen => {
                 self.state.is_fullscreen = !self.state.is_fullscreen;
@@ -952,7 +974,13 @@ impl MovieBoxApp {
                 if self.state.details.is_none() {
                     return;
                 }
-                if self.state.prefs.player_id().trim().eq_ignore_ascii_case("ask") {
+                if self
+                    .state
+                    .prefs
+                    .player_id()
+                    .trim()
+                    .eq_ignore_ascii_case("ask")
+                {
                     self.state.modals.pending_playback =
                         Some(crate::state::settings::PendingPlayback::Release(release));
                     if self.state.modals.detected_players.is_empty() {
@@ -1017,9 +1045,16 @@ impl MovieBoxApp {
                     self.start_embedded(channel);
                     return;
                 }
-                if self.state.prefs.player_id().trim().eq_ignore_ascii_case("ask") {
-                    self.state.modals.pending_playback =
-                        Some(crate::state::settings::PendingPlayback::LiveChannel(channel));
+                if self
+                    .state
+                    .prefs
+                    .player_id()
+                    .trim()
+                    .eq_ignore_ascii_case("ask")
+                {
+                    self.state.modals.pending_playback = Some(
+                        crate::state::settings::PendingPlayback::LiveChannel(channel),
+                    );
                     if self.state.modals.detected_players.is_empty() {
                         self.engine.send(EngineCommand::LoadStorageAndPlayers);
                     }
@@ -1036,6 +1071,7 @@ impl MovieBoxApp {
                 } else {
                     self.state.livetv.favorite_keys.insert(key);
                 }
+                self.state.livetv.clamp_focus();
                 self.engine.send(EngineCommand::SaveLiveFavorites(
                     self.state.livetv.favorite_keys.clone(),
                 ));
@@ -1214,10 +1250,8 @@ impl MovieBoxApp {
         }
         self.state
             .show_toast(format!("Starting {}...", channel.name));
-        self.engine.send(EngineCommand::PlayLiveChannel {
-            channel,
-            prefs,
-        });
+        self.engine
+            .send(EngineCommand::PlayLiveChannel { channel, prefs });
     }
 
     fn open_details_for_card(&mut self, card: HomeCard) {
@@ -1312,6 +1346,14 @@ impl eframe::App for MovieBoxApp {
                 let avail = ui.available_rect_before_wrap();
                 let canvas = Canvas::fit(avail);
 
+                // Keep wheel input for the overlay, not the screen behind it.
+                let overlay = self.state.menu.open || self.state.modals.active != ActiveModal::None;
+                let held_scroll = if overlay {
+                    ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta))
+                } else {
+                    egui::Vec2::ZERO
+                };
+
                 // Base screen
                 let screen_intent = match self.state.screen {
                     Screen::Home => {
@@ -1327,6 +1369,8 @@ impl eframe::App for MovieBoxApp {
                 if !matches!(screen_intent, UiIntent::None) {
                     ui_intent = screen_intent;
                 }
+
+                ui.input_mut(|i| i.smooth_scroll_delta += held_scroll);
 
                 // Quick Menu overlay
                 if self.state.menu.open {
@@ -1347,7 +1391,16 @@ impl eframe::App for MovieBoxApp {
                 // Toast notification banner (bottom-right, fluid desktop coordinates)
                 if let Some(toast) = &self.state.toast {
                     let toast_w = (canvas.width() - 48.0).clamp(240.0, 420.0);
-                    let toast_h = 40.0;
+                    // Wrap long errors instead of cutting them off after one line.
+                    let mut job = egui::text::LayoutJob::simple(
+                        toast.message.clone(),
+                        theme::font_medium(13.0),
+                        theme::ON_SURFACE,
+                        toast_w - 32.0,
+                    );
+                    job.wrap.max_rows = 3;
+                    let galley = ui.painter().layout_job(job);
+                    let toast_h = galley.size().y + 24.0;
                     let toast_rect = egui::Rect::from_min_size(
                         egui::Pos2::new(
                             canvas.bounds.max.x - toast_w - 24.0,
@@ -1358,18 +1411,14 @@ impl eframe::App for MovieBoxApp {
                     canvas.draw_panel(
                         ui.painter(),
                         toast_rect,
-                        theme::RADIUS_CONTROL,
-                        theme::SURFACE_CONTAINER_HIGH,
+                        theme::RADIUS_CARD,
+                        theme::SURFACE_CONTAINER_HIGHEST,
                         Some((1.0, theme::PRIMARY)),
                     );
-                    canvas.draw_text_ellipsis(
-                        ui.painter(),
-                        toast_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        &toast.message,
-                        theme::font_medium(13.0),
+                    ui.painter().galley(
+                        toast_rect.min + egui::Vec2::new(16.0, 12.0),
+                        galley,
                         theme::ON_SURFACE,
-                        toast_w - 24.0,
                     );
                     ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 }
@@ -1380,7 +1429,6 @@ impl eframe::App for MovieBoxApp {
         }
     }
 }
-
 
 /// Action for the focused Play / Favorite / Download / Player button.
 fn details_button_intent(ds: &DetailsState) -> UiIntent {

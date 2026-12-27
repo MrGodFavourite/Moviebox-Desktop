@@ -116,12 +116,18 @@ impl MovieBoxApp {
             s.failed = true;
             s.retry_at = None;
             let short: String = reason.chars().take(120).collect();
-            s.status = Some(format!("Couldn't play {} ({short}). Press R to retry, Esc to go back.", s.channel.name));
+            s.status = Some(format!(
+                "Couldn't play {} ({short}). Press R to retry, Esc to go back.",
+                s.channel.name
+            ));
             return;
         }
         s.retries += 1;
         s.retry_at = Some(Instant::now() + RETRY_DELAY);
-        s.status = Some(format!("Stream dropped — reconnecting ({}/{MAX_RETRIES})…", s.retries));
+        s.status = Some(format!(
+            "Stream dropped — reconnecting ({}/{MAX_RETRIES})…",
+            s.retries
+        ));
     }
 
     /// Per-frame housekeeping: drain player events and fire due retries.
@@ -129,7 +135,11 @@ impl MovieBoxApp {
         if self.embed.is_none() {
             return;
         }
-        let events = self.embedded.as_mut().map(EmbeddedPlayer::poll).unwrap_or_default();
+        let events = self
+            .embedded
+            .as_mut()
+            .map(EmbeddedPlayer::poll)
+            .unwrap_or_default();
         for ev in events {
             match ev {
                 PlayerEvent::Playing => {
@@ -140,7 +150,9 @@ impl MovieBoxApp {
                 }
                 PlayerEvent::Dropped(reason) => {
                     if let Some(s) = self.embed.as_mut() {
-                        if s.playing_since.is_some_and(|t| t.elapsed() >= HEALTHY_AFTER) {
+                        if s.playing_since
+                            .is_some_and(|t| t.elapsed() >= HEALTHY_AFTER)
+                        {
                             s.retries = 0;
                         }
                     }
@@ -179,7 +191,9 @@ impl MovieBoxApp {
         let mut touched = false;
         ctx.input(|i| {
             touched = i.pointer.delta() != egui::Vec2::ZERO
-                || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }));
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }));
             if i.key_pressed(Key::Escape) || i.key_pressed(Key::Backspace) {
                 actions.push(Action::Stop);
             }
@@ -253,8 +267,12 @@ impl MovieBoxApp {
     /// Draws the video plus overlay controls. Call inside the CentralPanel.
     pub(super) fn render_embedded(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let Some(session) = self.embed.as_ref() else { return };
-        let Some(player) = self.embedded.as_ref() else { return };
+        let Some(session) = self.embed.as_ref() else {
+            return;
+        };
+        let Some(player) = self.embedded.as_ref() else {
+            return;
+        };
 
         player.paint(ui);
 
@@ -277,11 +295,13 @@ impl MovieBoxApp {
         }
 
         // Centered status / spinner.
-        let center_text = status.clone().or_else(|| buffering.then(|| "Buffering…".to_string()));
+        let center_text = status
+            .clone()
+            .or_else(|| buffering.then(|| "Buffering…".to_string()));
         if let Some(text) = center_text {
             egui::Area::new("embed_status".into())
                 .order(egui::Order::Foreground)
-                .fixed_pos(rect.center() - egui::vec2(220.0, 30.0))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(&ctx, |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_black_alpha(190))
@@ -314,8 +334,10 @@ impl MovieBoxApp {
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
             .show(&ctx, |ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(rect.width(), 64.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(150));
+                let (r, _) =
+                    ui.allocate_exact_size(egui::vec2(rect.width(), 64.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(r, 0.0, Color32::from_black_alpha(150));
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(r.shrink2(egui::vec2(24.0, 14.0)))
@@ -325,12 +347,25 @@ impl MovieBoxApp {
                     action = Some(Action::Stop);
                 }
                 child.add_space(12.0);
-                child.label(egui::RichText::new(&name).size(22.0).strong().color(theme::TEXT_WHITE));
+                child.label(
+                    egui::RichText::new(&name)
+                        .size(22.0)
+                        .strong()
+                        .color(theme::TEXT_WHITE),
+                );
                 child.add_space(10.0);
-                child.label(egui::RichText::new("● LIVE").size(14.0).color(theme::LIVE_RED));
+                child.label(
+                    egui::RichText::new("● LIVE")
+                        .size(14.0)
+                        .color(theme::LIVE_RED),
+                );
                 if height > 0 {
                     child.add_space(10.0);
-                    child.label(egui::RichText::new(format!("{height}p")).size(14.0).color(theme::TEXT_MUTED));
+                    child.label(
+                        egui::RichText::new(format!("{height}p"))
+                            .size(14.0)
+                            .color(theme::TEXT_MUTED),
+                    );
                 }
             });
 
@@ -339,8 +374,10 @@ impl MovieBoxApp {
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(rect.min.x, rect.max.y - 72.0))
             .show(&ctx, |ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(rect.width(), 72.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(150));
+                let (r, _) =
+                    ui.allocate_exact_size(egui::vec2(rect.width(), 72.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(r, 0.0, Color32::from_black_alpha(150));
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(r.shrink2(egui::vec2(24.0, 16.0)))
@@ -349,14 +386,20 @@ impl MovieBoxApp {
                 if child.button("⏮ Prev").clicked() {
                     action = Some(Action::Prev);
                 }
-                if child.button(if paused { "▶ Play" } else { "⏸ Pause" }).clicked() {
+                if child
+                    .button(if paused { "▶ Play" } else { "⏸ Pause" })
+                    .clicked()
+                {
                     action = Some(Action::Pause);
                 }
                 if child.button("Next ⏭").clicked() {
                     action = Some(Action::Next);
                 }
                 child.add_space(18.0);
-                if child.button(if muted { "Unmute" } else { "Mute" }).clicked() {
+                if child
+                    .button(if muted { "Unmute" } else { "Mute" })
+                    .clicked()
+                {
                     action = Some(Action::Mute);
                 }
                 let mut vol = volume as f32;

@@ -48,8 +48,21 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     }
 
     let modal_w = (canvas.width() - 64.0).clamp(440.0, 740.0);
-    let modal_h = (canvas.height() - 64.0).clamp(360.0, 620.0);
+    let wanted_h = match active {
+        ActiveModal::BrowsePresets => 220.0,
+        ActiveModal::AskPlayer | ActiveModal::Diagnostics => 440.0,
+        _ => 620.0,
+    };
+    let modal_h = (canvas.height() - 64.0).clamp(360.0, 620.0).min(wanted_h);
     let modal_rect = Rect::from_center_size(canvas.bounds.center(), Vec2::new(modal_w, modal_h));
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 18],
+        blur: 48,
+        spread: 0,
+        color: Color32::from_black_alpha(170),
+    };
+    ui.painter()
+        .add(shadow.as_shape(modal_rect, canvas.radius(theme::RADIUS_CARD)));
     canvas.draw_panel(
         ui.painter(),
         modal_rect,
@@ -280,7 +293,10 @@ fn render_addons(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     }
 
     ui.add_space(16.0);
-    section_heading(ui, &format!("Installed Addons ({})", state.modals.addons.len()));
+    section_heading(
+        ui,
+        &format!("Installed Addons ({})", state.modals.addons.len()),
+    );
     if state.modals.addons.is_empty() {
         ui.label(
             egui::RichText::new("No Stremio addons installed yet.")
@@ -304,11 +320,7 @@ fn render_addons(ui: &mut Ui, state: &mut AppState) -> UiIntent {
                     if action_btn(ui, "Remove", false) {
                         intent = UiIntent::RemoveAddon(addon.manifest_url.clone());
                     }
-                    if action_btn(
-                        ui,
-                        if addon.enabled { "Disable" } else { "Enable" },
-                        false,
-                    ) {
+                    if action_btn(ui, if addon.enabled { "Disable" } else { "Enable" }, false) {
                         intent = UiIntent::ToggleAddon(addon.manifest_url.clone());
                     }
                 });
@@ -357,7 +369,10 @@ fn render_player_picker(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     }
 
     ui.add_space(10.0);
-    section_heading(ui, "Custom Player Command (optional, supports {url} and {sub})");
+    section_heading(
+        ui,
+        "Custom Player Command (optional, supports {url} and {sub})",
+    );
     ui.add(
         egui::TextEdit::singleline(&mut state.modals.custom_player_cmd)
             .hint_text("mpv --fs \"{url}\"")

@@ -180,6 +180,30 @@ impl AppState {
         );
     }
 
+    /// Drops settings edited in a dialog but never saved, so the UI shows what is in use.
+    pub fn revert_modal_drafts(&mut self) {
+        let saved_player = self.prefs.player_id().to_string();
+        self.modals.selected_player = if saved_player.trim().is_empty() {
+            match moviebox_tui::player::detect().first() {
+                Some(moviebox_tui::player::PlayerKind::Mpv) => "mpv",
+                Some(moviebox_tui::player::PlayerKind::Vlc) => "vlc",
+                _ => "auto",
+            }
+            .to_string()
+        } else {
+            saved_player
+        };
+        self.modals.custom_player_cmd = self.prefs.custom_player_cmd().to_string();
+        self.modals.custom_download_dir = self.prefs.download_dir().to_string();
+        let doh = self.prefs.doh_provider();
+        self.modals.doh_provider = if doh.trim().is_empty() {
+            "cloudflare".to_string()
+        } else {
+            doh.to_string()
+        };
+        self.modals.doh_custom_url = self.prefs.doh_custom_url().to_string();
+    }
+
     pub fn show_toast(&mut self, message: impl Into<String>) {
         self.toast = Some(Toast::new(message, Duration::from_secs(4)));
     }

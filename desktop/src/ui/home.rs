@@ -2,11 +2,11 @@
 //! shared 56px top nav bar, filter & sort toolbar, 4-column 16:9 Continue Watching grid,
 //! 6-column 2:3 Trending / Library poster grid, and compact 28px footer.
 
-use egui::{Align2, Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use moviebox_tui::providers::models::{MediaType, ProviderKind};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use moviebox_tui::providers::models::ProviderKind;
 
 use crate::media::images::ImageCache;
-use crate::state::home::{HomeCard, HomeRow, RowKind};
+use crate::state::home::{HomeCard, HomeFilter, RowKind};
 use crate::state::{AppState, UiIntent};
 use crate::ui::canvas::Canvas;
 use crate::ui::icons;
@@ -17,92 +17,6 @@ const TOOLBAR_H: f32 = 44.0;
 const FOOTER_H: f32 = 28.0;
 const PAGE_MARGIN: f32 = 24.0;
 const GRID_GUTTER: f32 = 16.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum HomeFilter {
-    #[default]
-    AllMedia,
-    Movies,
-    Series,
-    Anime,
-    UhdHdr,
-}
-
-impl HomeFilter {
-    const ALL: [Self; 5] = [
-        Self::AllMedia,
-        Self::Movies,
-        Self::Series,
-        Self::Anime,
-        Self::UhdHdr,
-    ];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::AllMedia => "All Media",
-            Self::Movies => "Movies",
-            Self::Series => "Series",
-            Self::Anime => "Anime",
-            Self::UhdHdr => "4K HDR",
-        }
-    }
-
-    fn matches(self, card: &HomeCard) -> bool {
-        match self {
-            Self::AllMedia => true,
-            Self::Movies => card.media_type == MediaType::Movie,
-            Self::Series => card.media_type == MediaType::Series,
-            Self::Anime => {
-                let lower = card.title.to_ascii_lowercase();
-                card.provider == ProviderKind::Dramachi
-                    || lower.contains("anime")
-                    || lower.contains("shingeki")
-                    || lower.contains("jujutsu")
-                    || lower.contains("naruto")
-                    || lower.contains("one piece")
-                    || lower.contains("bleach")
-                    || lower.contains("demon slayer")
-            }
-            Self::UhdHdr => {
-                let lower = card.title.to_ascii_lowercase();
-                card.provider == ProviderKind::FourKHdHub
-                    || lower.contains("4k")
-                    || lower.contains("2160")
-                    || lower.contains("hdr")
-                    || lower.contains("uhd")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum HomeSort {
-    #[default]
-    Trending,
-    Rating,
-    Newest,
-    Title,
-}
-
-impl HomeSort {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Trending => "Trending",
-            Self::Rating => "Rating",
-            Self::Newest => "Newest",
-            Self::Title => "Title A–Z",
-        }
-    }
-
-    const fn next(self) -> Self {
-        match self {
-            Self::Trending => Self::Rating,
-            Self::Rating => Self::Newest,
-            Self::Newest => Self::Title,
-            Self::Title => Self::Trending,
-        }
-    }
-}
 
 pub fn render(
     ui: &mut Ui,
@@ -124,32 +38,12 @@ pub fn render(
     }
     hovered_interactive |= tb_hover;
 
-    // Read persisted Home filter & sort state from egui memory
-    let filter_id = Id::new("mb_home_filter");
-    let sort_id = Id::new("mb_home_sort");
-    let mut active_filter = ui
-        .ctx()
-        .data(|d| d.get_temp::<HomeFilter>(filter_id))
-        .unwrap_or_default();
-    let mut active_sort = ui
-        .ctx()
-        .data(|d| d.get_temp::<HomeSort>(sort_id))
-        .unwrap_or_default();
+    let mut active_filter = state.home.filter;
+    let active_sort = state.home.sort;
+    let filtered_rows = state.home.visible_rows();
+    let scroll_now = std::mem::take(&mut state.home.scroll_to_focus);
 
-    let raw_rows = state.home.visible_rows();
-    let filtered_rows: Vec<(usize, HomeRow)> = raw_rows
-        .into_iter()
-        .enumerate()
-        .map(|(row_idx, mut row)| {
-            row.cards.retain(|c| active_filter.matches(c));
-            if row.kind != RowKind::ContinueWatching {
-                sort_cards(&mut row.cards, active_sort);
-            }
-            (row_idx, row)
-        })
-        .collect();
-
-    let total_titles: usize = filtered_rows.iter().map(|(_, r)| r.cards.len()).sum();
+    let total_titles: usize = filtered_rows.iter().map(|r| r.cards.len()).sum();
 
     // --- 2. Filter & Sort Toolbar (44px) ---
     let toolbar_rect = Rect::from_min_size(
@@ -181,7 +75,11 @@ pub fn render(
             .x;
         let w = tw + 24.0;
         let rect = Rect::from_min_size(Pos2::new(px, cy - 13.0), Vec2::new(w, 26.0));
-        let resp = ui.interact(rect, ui.id().with(("home_filter", filter as u8)), Sense::click());
+        let resp = ui.interact(
+            rect,
+            ui.id().with(("home_filter", filter as u8)),
+            Sense::click(),
+        );
         if resp.hovered() {
             hovered_interactive = true;
         }
@@ -215,7 +113,9 @@ pub fn render(
         );
         if resp.clicked() {
             active_filter = filter;
-            ui.ctx().data_mut(|d| d.insert_temp(filter_id, active_filter));
+            state.home.filter = filter;
+            state.home.settle();
+            ui.ctx().request_repaint();
         }
         px += w + 8.0;
     }
@@ -279,8 +179,8 @@ pub fn render(
         );
     }
     if sort_resp.clicked() {
-        active_sort = active_sort.next();
-        ui.ctx().data_mut(|d| d.insert_temp(sort_id, active_sort));
+        state.home.sort = active_sort.next();
+        ui.ctx().request_repaint();
     }
 
     // --- 3. Fluid Vertical Scrollable Content Area ---
@@ -297,20 +197,22 @@ pub fn render(
                 let inner_w = (body_rect.width() - PAGE_MARGIN * 2.0 - 12.0).max(320.0);
                 ui.add_space(20.0);
 
-                let has_any_cards = filtered_rows.iter().any(|(_, r)| !r.cards.is_empty());
-                if !has_any_cards {
+                if filtered_rows.is_empty() {
                     ui.horizontal(|ui| {
                         ui.add_space(PAGE_MARGIN);
                         ui.vertical(|ui| {
-                            let msg = state.home.error.as_deref().unwrap_or(
-                                if state.home.loading {
-                                    "Loading catalog…"
-                                } else if active_filter != HomeFilter::AllMedia {
-                                    "No titles match the selected filter."
-                                } else {
-                                    "Press / or M to search for a movie or series."
-                                },
-                            );
+                            let msg =
+                                state
+                                    .home
+                                    .error
+                                    .as_deref()
+                                    .unwrap_or(if state.home.loading {
+                                        "Loading catalog…"
+                                    } else if active_filter != HomeFilter::AllMedia {
+                                        "No titles match the selected filter."
+                                    } else {
+                                        "Press / or M to search for a movie or series."
+                                    });
                             ui.label(
                                 egui::RichText::new(msg)
                                     .font(theme::font_regular(15.0))
@@ -326,8 +228,7 @@ pub fn render(
                                 .fill(theme::PRIMARY)
                                 .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
                                 if ui.add(reset).clicked() {
-                                    ui.ctx()
-                                        .data_mut(|d| d.insert_temp(filter_id, HomeFilter::AllMedia));
+                                    state.home.filter = HomeFilter::AllMedia;
                                 }
                             }
                         });
@@ -335,11 +236,9 @@ pub fn render(
                     return;
                 }
 
-                for (row_idx, row) in &filtered_rows {
-                    if row.cards.is_empty() {
-                        continue;
-                    }
-                    let row_focused = kb_nav && state.home.focused_row == Some(*row_idx);
+                for (row_idx, row) in filtered_rows.iter().enumerate() {
+                    let is_focus_row = state.home.focused_row == Some(row_idx);
+                    let row_focused = kb_nav && is_focus_row;
                     let selected_col = state.home.col_for(row.kind, row.cards.len());
 
                     // Section header
@@ -361,8 +260,9 @@ pub fn render(
 
                     if row.kind == RowKind::ContinueWatching {
                         let cols = Canvas::responsive_cols(inner_w, 260.0, GRID_GUTTER, 2, 4);
-                        let card_w =
-                            ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+                        let card_w = ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32)
+                            .max(180.0);
+                        state.home.grid_cols.insert(row.kind, cols);
                         let thumb_h = (card_w * 9.0 / 16.0).round();
                         let card_h = thumb_h + 56.0;
 
@@ -374,12 +274,20 @@ pub fn render(
                                     let idx = chunk_idx * cols + c_idx;
                                     let is_kb = row_focused && idx == selected_col;
                                     let (clicked, hov) = draw_continue_card(
-                                        ui, canvas, card, card_w, thumb_h, card_h, is_kb, images,
+                                        ui,
+                                        canvas,
+                                        card,
+                                        card_w,
+                                        thumb_h,
+                                        card_h,
+                                        is_kb,
+                                        images,
                                         idx,
+                                        scroll_now && is_focus_row && idx == selected_col,
                                     );
                                     hovered_interactive |= hov;
                                     if clicked {
-                                        state.home.select_card(*row_idx, row.kind, idx);
+                                        state.home.select_card(row_idx, row.kind, idx);
                                         intent = UiIntent::OpenCard(card.clone());
                                     }
                                 }
@@ -388,8 +296,9 @@ pub fn render(
                         }
                     } else {
                         let cols = Canvas::responsive_cols(inner_w, 175.0, GRID_GUTTER, 3, 6);
-                        let card_w =
-                            ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32).max(130.0);
+                        let card_w = ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32)
+                            .max(130.0);
+                        state.home.grid_cols.insert(row.kind, cols);
                         let poster_h = (card_w * 1.5).round();
                         let card_h = poster_h + 46.0;
 
@@ -401,12 +310,19 @@ pub fn render(
                                     let idx = chunk_idx * cols + c_idx;
                                     let is_kb = row_focused && idx == selected_col;
                                     let (clicked, hov) = draw_poster_card(
-                                        ui, canvas, card, card_w, poster_h, card_h, is_kb, images,
-                                        *row_idx, idx,
+                                        ui,
+                                        canvas,
+                                        card,
+                                        card_w,
+                                        poster_h,
+                                        card_h,
+                                        is_kb,
+                                        images,
+                                        scroll_now && is_focus_row && idx == selected_col,
                                     );
                                     hovered_interactive |= hov;
                                     if clicked {
-                                        state.home.select_card(*row_idx, row.kind, idx);
+                                        state.home.select_card(row_idx, row.kind, idx);
                                         intent = UiIntent::OpenCard(card.clone());
                                     }
                                 }
@@ -443,8 +359,16 @@ fn draw_continue_card(
     kb_focused: bool,
     images: &mut ImageCache,
     idx: usize,
+    scroll_here: bool,
 ) -> (bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    if scroll_here {
+        resp.scroll_to_me(Some(egui::Align::Center));
+    }
+    // Skip text layout, image requests and painting for off-screen cards.
+    if !ui.is_rect_visible(rect) {
+        return (false, false);
+    }
     let hovered = resp.hovered();
 
     let play_rect = Rect::from_min_size(
@@ -477,7 +401,6 @@ fn draw_continue_card(
     let tex = card
         .poster_url
         .as_deref()
-        .filter(|_| ui.is_rect_visible(rect))
         .and_then(|u| images.get_or_request(ui.ctx(), u));
     if let Some(tex) = tex {
         canvas.draw_image_cover(p, &tex, thumb_rect, theme::RADIUS_CONTROL);
@@ -534,7 +457,11 @@ fn draw_continue_card(
         Pos2::new(thumb_rect.min.x, thumb_rect.max.y - 3.0),
         Vec2::new(thumb_rect.width(), 3.0),
     );
-    p.rect_filled(track, egui::CornerRadius::ZERO, theme::SURFACE_CONTAINER_HIGHEST);
+    p.rect_filled(
+        track,
+        egui::CornerRadius::ZERO,
+        theme::SURFACE_CONTAINER_HIGHEST,
+    );
     if pct > 0.0 {
         let fill = Rect::from_min_size(track.min, Vec2::new((track.width() * pct).max(4.0), 3.0));
         p.rect_filled(fill, egui::CornerRadius::ZERO, theme::PRIMARY_BRIGHT);
@@ -591,15 +518,30 @@ fn draw_poster_card(
     card_h: f32,
     kb_focused: bool,
     images: &mut ImageCache,
-    _row_idx: usize,
-    _idx: usize,
+    scroll_here: bool,
 ) -> (bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    if scroll_here {
+        resp.scroll_to_me(Some(egui::Align::Center));
+    }
+    if !ui.is_rect_visible(rect) {
+        return (false, false);
+    }
     let hovered = resp.hovered();
+    let lift = ui.ctx().animate_bool(resp.id, hovered || kb_focused);
     let p = ui.painter();
 
-    // 2:3 Poster frame
-    let poster_rect = Rect::from_min_size(rect.min, Vec2::new(card_w, poster_h));
+    // 2:3 Poster frame, growing slightly with a soft shadow on hover.
+    let poster_rect = Rect::from_min_size(rect.min, Vec2::new(card_w, poster_h)).expand(3.0 * lift);
+    if lift > 0.0 {
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha((150.0 * lift) as u8),
+        };
+        p.add(shadow.as_shape(poster_rect, canvas.radius(theme::RADIUS_CARD)));
+    }
     canvas.draw_panel(
         p,
         poster_rect,
@@ -611,7 +553,6 @@ fn draw_poster_card(
     let tex = card
         .poster_url
         .as_deref()
-        .filter(|_| ui.is_rect_visible(rect))
         .and_then(|u| images.get_or_request(ui.ctx(), u));
     let inner = poster_rect.shrink(1.0);
     if let Some(tex) = tex {
@@ -652,42 +593,32 @@ fn draw_poster_card(
     );
 
     // Top-right quality badge (4K / HDR / 1080p)
-    let (badge_text, is_tertiary) = infer_quality_badge(card);
-    let badge_font = theme::font_mono(10.5);
-    let bw = p
-        .layout_no_wrap(badge_text.to_owned(), badge_font.clone(), theme::ON_SURFACE)
-        .size()
-        .x
-        + 10.0;
-    let badge_rect = Rect::from_min_size(
-        Pos2::new(poster_rect.max.x - bw - 8.0, poster_rect.min.y + 8.0),
-        Vec2::new(bw, 18.0),
-    );
-    canvas.draw_panel(
-        p,
-        badge_rect,
-        theme::RADIUS_BADGE,
-        theme::BADGE_BG,
-        Some((
-            1.0,
-            if is_tertiary {
-                theme::TERTIARY_AMBER
-            } else {
-                theme::OUTLINE_VARIANT
-            },
-        )),
-    );
-    p.text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        badge_text,
-        badge_font,
-        if is_tertiary {
-            theme::TERTIARY
-        } else {
-            theme::ON_SURFACE
-        },
-    );
+    if let Some(badge_text) = infer_quality_badge(card) {
+        let badge_font = theme::font_mono(10.5);
+        let bw = p
+            .layout_no_wrap(badge_text.to_owned(), badge_font.clone(), theme::ON_SURFACE)
+            .size()
+            .x
+            + 10.0;
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(poster_rect.max.x - bw - 8.0, poster_rect.min.y + 8.0),
+            Vec2::new(bw, 18.0),
+        );
+        canvas.draw_panel(
+            p,
+            badge_rect,
+            theme::RADIUS_BADGE,
+            theme::BADGE_BG,
+            Some((1.0, theme::TERTIARY_AMBER)),
+        );
+        p.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            badge_text,
+            badge_font,
+            theme::TERTIARY,
+        );
+    }
 
     // 1-line truncated title below poster
     let title_y = poster_rect.max.y + 15.0;
@@ -799,45 +730,18 @@ fn draw_footer(ui: &Ui, canvas: &Canvas, state: &AppState) {
     );
 }
 
-fn sort_cards(cards: &mut [HomeCard], sort: HomeSort) {
-    match sort {
-        HomeSort::Trending => {}
-        HomeSort::Rating => {
-            cards.sort_by(|a, b| {
-                let ra = a
-                    .rating
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .unwrap_or(-1.0);
-                let rb = b
-                    .rating
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .unwrap_or(-1.0);
-                rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-        HomeSort::Newest => {
-            cards.sort_by(|a, b| b.year.cmp(&a.year));
-        }
-        HomeSort::Title => {
-            cards.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-        }
-    }
-}
-
-fn infer_quality_badge(card: &HomeCard) -> (&'static str, bool) {
+fn infer_quality_badge(card: &HomeCard) -> Option<&'static str> {
     let lower = card.title.to_ascii_lowercase();
     if lower.contains("hdr") || lower.contains("dolby vision") {
-        ("HDR", true)
+        Some("HDR")
     } else if card.provider == ProviderKind::FourKHdHub
         || lower.contains("4k")
         || lower.contains("2160")
         || lower.contains("uhd")
     {
-        ("4K", true)
+        Some("4K")
     } else {
-        ("1080p", false)
+        None
     }
 }
 

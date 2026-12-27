@@ -4,13 +4,13 @@
 //! (title, max-w-prose synopsis, season/episode/language strips, inline quality/codec filter
 //! chips, and high-density interactive stream table).
 
-use egui::{Align2, Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use moviebox_tui::providers::models::{ProviderKind, Release};
 use moviebox_tui::tui::widgets::extract_nuvio_badges;
 
 use crate::media::images::ImageCache;
 use crate::platform::format_bytes;
-use crate::state::details::{quality_bucket, DetailsZone, FilterKind};
+use crate::state::details::{DetailsZone, FilterKind, QuickChip, quality_bucket};
 use crate::state::settings::ActiveModal;
 use crate::state::{AppState, UiIntent};
 use crate::ui::canvas::Canvas;
@@ -21,62 +21,6 @@ use crate::ui::topbar::{self, TOPBAR_H};
 const BREADCRUMB_H: f32 = 42.0;
 const PAGE_MARGIN: f32 = 24.0;
 const SPLIT_GAP: f32 = 24.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum QuickChip {
-    #[default]
-    All,
-    Uhd4k,
-    FullHd,
-    DolbyVision,
-    Atmos,
-}
-
-impl QuickChip {
-    const ALL: [Self; 5] = [
-        Self::All,
-        Self::Uhd4k,
-        Self::FullHd,
-        Self::DolbyVision,
-        Self::Atmos,
-    ];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Uhd4k => "4K (2160p)",
-            Self::FullHd => "1080p",
-            Self::DolbyVision => "Dolby Vision",
-            Self::Atmos => "Atmos",
-        }
-    }
-
-    fn matches(self, rel: &Release) -> bool {
-        let lower_name = rel.filename.to_ascii_lowercase();
-        let lower_src = rel.source_label().to_ascii_lowercase();
-        match self {
-            Self::All => true,
-            Self::Uhd4k => rel.resolution_i64() >= 2160 || lower_name.contains("2160"),
-            Self::FullHd => rel.resolution_i64() == 1080 || lower_name.contains("1080"),
-            Self::DolbyVision => {
-                let b = extract_nuvio_badges(rel);
-                b.hdr
-                    .is_some_and(|h| h.to_ascii_lowercase().contains("dv") || h.to_ascii_lowercase().contains("vision"))
-                    || lower_name.contains("dolby vision")
-                    || lower_name.contains(".dv.")
-                    || lower_name.contains("dovi")
-                    || lower_src.contains("dv")
-            }
-            Self::Atmos => {
-                let b = extract_nuvio_badges(rel);
-                b.audio
-                    .is_some_and(|a| a.to_ascii_lowercase().contains("atmos"))
-                    || lower_name.contains("atmos")
-                    || lower_src.contains("atmos")
-            }
-        }
-    }
-}
 
 pub fn render(
     ui: &mut Ui,
@@ -160,29 +104,6 @@ pub fn render(
             back_font,
             col,
         );
-
-        let genre = det_state
-            .details
-            .genres
-            .first()
-            .cloned()
-            .unwrap_or_else(|| {
-                if det_state.details.is_series() {
-                    "Series".to_string()
-                } else {
-                    "Movies".to_string()
-                }
-            });
-        let trail = format!("  /  {}  /  {}", genre, det_state.details.title);
-        canvas.draw_text_ellipsis(
-            p,
-            Pos2::new(back_rect.max.x + 4.0, bc_cy),
-            Align2::LEFT_CENTER,
-            &trail,
-            theme::font_regular(12.5),
-            theme::OUTLINE,
-            (bc_rect.width() * 0.45).max(160.0),
-        );
     }
     if back_resp.clicked() {
         intent = UiIntent::Back;
@@ -196,7 +117,11 @@ pub fn render(
         Pos2::new(bc_rx - dl_btn_w, bc_cy - 14.0),
         Vec2::new(dl_btn_w, 28.0),
     );
-    let dl_btn_resp = ui.interact(dl_btn_rect, ui.id().with("det_bc_downloads"), Sense::click());
+    let dl_btn_resp = ui.interact(
+        dl_btn_rect,
+        ui.id().with("det_bc_downloads"),
+        Sense::click(),
+    );
     if dl_btn_resp.hovered() {
         hovered_interactive = true;
     }
@@ -309,7 +234,11 @@ pub fn render(
         let cancel_label = format!("{status} · Cancel");
         let cw = (ui
             .painter()
-            .layout_no_wrap(cancel_label.clone(), theme::font_mono(11.5), theme::ON_SURFACE)
+            .layout_no_wrap(
+                cancel_label.clone(),
+                theme::font_mono(11.5),
+                theme::ON_SURFACE,
+            )
             .size()
             .x
             + 20.0)
@@ -340,6 +269,32 @@ pub fn render(
         if cancel_resp.clicked() {
             intent = UiIntent::CancelDownload;
         }
+        bc_rx -= cw + 8.0;
+    }
+    {
+        let p = ui.painter();
+        let genre = det_state
+            .details
+            .genres
+            .first()
+            .cloned()
+            .unwrap_or_else(|| {
+                if det_state.details.is_series() {
+                    "Series".to_string()
+                } else {
+                    "Movies".to_string()
+                }
+            });
+        let trail = format!("  /  {}  /  {}", genre, det_state.details.title);
+        canvas.draw_text_ellipsis(
+            p,
+            Pos2::new(back_rect.max.x + 4.0, bc_cy),
+            Align2::LEFT_CENTER,
+            &trail,
+            theme::font_regular(12.5),
+            theme::OUTLINE,
+            (bc_rx - back_rect.max.x - 16.0).max(0.0),
+        );
     }
 
     // --- 3. 2-Column Split (3:9 ratio on desktop) ---
@@ -359,24 +314,7 @@ pub fn render(
         Vec2::new(main_w, body_h),
     );
 
-    // Quick quality/codec filter chip persisted per-session
-    let chip_id = Id::new(("det_quick_chip", &det_state.details.id.value));
-    let mut quick_chip = ui
-        .ctx()
-        .data(|d| d.get_temp::<QuickChip>(chip_id))
-        .unwrap_or_default();
-
-    // Compute visible streams (State StreamFilter + QuickChip)
-    let state_filtered = det_state.filtered_stream_indices();
-    let visible: Vec<usize> = state_filtered
-        .into_iter()
-        .filter(|&orig_idx| {
-            det_state
-                .streams
-                .get(orig_idx)
-                .is_some_and(|rel| quick_chip.matches(rel))
-        })
-        .collect();
+    let visible: Vec<usize> = det_state.filtered_stream_indices();
 
     // --- Left Sticky Sidebar ---
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(side_rect), |ui| {
@@ -384,7 +322,7 @@ pub fn render(
             .id_salt("det_sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let sw = side_w - 6.0;
+                let sw = side_w - 14.0;
                 let poster_h = (sw * 1.5).min((body_h * 0.54).max(240.0));
                 let (poster_rect, _) =
                     ui.allocate_exact_size(Vec2::new(sw, poster_h), Sense::hover());
@@ -395,6 +333,15 @@ pub fn render(
                     theme::RADIUS_CARD,
                     theme::SURFACE_CONTAINER,
                     Some((1.0, theme::OUTLINE_VARIANT)),
+                );
+                canvas.draw_text_ellipsis(
+                    p,
+                    poster_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &det_state.details.title,
+                    theme::font_medium(14.0),
+                    theme::OUTLINE,
+                    sw - 24.0,
                 );
                 if let Some(url) = det_state.details.poster_url.as_deref() {
                     if let Some(tex) = images.get_or_request(ui.ctx(), url) {
@@ -443,23 +390,23 @@ pub fn render(
                 ui.add_space(12.0);
 
                 // Full-width Primary CTA: Play best in mpv
-                let player_name = {
-                    let raw = state.modals.selected_player.trim();
-                    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
-                        "mpv"
-                    } else {
-                        raw
-                    }
+                // Plays the highlighted stream, so say so once one is highlighted.
+                let verb = if det_state.stream_index == 0 {
+                    "Play best"
+                } else {
+                    "Play selected"
                 };
-                let play_label = format!("Play best in {player_name}");
+                let play_label = match crate::ui::player_label(&state.modals.selected_player) {
+                    Some(name) => format!("{verb} in {name}"),
+                    None => format!("{verb}…"),
+                };
                 let (play_rect, play_resp) =
                     ui.allocate_exact_size(Vec2::new(sw, 38.0), Sense::click());
                 if play_resp.hovered() {
                     hovered_interactive = true;
                 }
-                let play_kb = kb_nav
-                    && det_state.zone == DetailsZone::Buttons
-                    && det_state.button_index == 0;
+                let play_kb =
+                    kb_nav && det_state.zone == DetailsZone::Buttons && det_state.button_index == 0;
                 {
                     let p = ui.painter();
                     canvas.draw_panel(
@@ -477,25 +424,39 @@ pub fn render(
                             None
                         },
                     );
+                    let max_tw = sw - 44.0;
+                    let tw = p
+                        .layout_no_wrap(
+                            play_label.clone(),
+                            theme::font_bold(13.5),
+                            theme::ON_PRIMARY,
+                        )
+                        .size()
+                        .x
+                        .min(max_tw);
+                    let start = play_rect.center().x - (tw + 20.0) * 0.5;
                     icons::draw_play(
                         p,
-                        Pos2::new(play_rect.center().x - 62.0, play_rect.center().y),
+                        Pos2::new(start + 6.0, play_rect.center().y),
                         13.0,
                         theme::ON_PRIMARY,
                     );
-                    p.text(
-                        Pos2::new(play_rect.center().x + 8.0, play_rect.center().y),
-                        Align2::CENTER_CENTER,
+                    canvas.draw_text_ellipsis(
+                        p,
+                        Pos2::new(start + 20.0, play_rect.center().y),
+                        Align2::LEFT_CENTER,
                         &play_label,
                         theme::font_bold(13.5),
                         theme::ON_PRIMARY,
+                        max_tw,
                     );
                 }
                 if play_resp.clicked() {
-                    let target = det_state
-                        .selected_release()
-                        .cloned()
-                        .or_else(|| visible.first().and_then(|&i| det_state.streams.get(i).cloned()));
+                    let target = det_state.selected_release().cloned().or_else(|| {
+                        visible
+                            .first()
+                            .and_then(|&i| det_state.streams.get(i).cloned())
+                    });
                     if let Some(rel) = target {
                         intent = UiIntent::PlayRelease(rel);
                     }
@@ -503,54 +464,58 @@ pub fn render(
 
                 ui.add_space(8.0);
 
-                // Full-width Secondary CTA: Switch player
-                let (sw_rect, sw_resp) =
-                    ui.allocate_exact_size(Vec2::new(sw, 34.0), Sense::click());
-                if sw_resp.hovered() {
-                    hovered_interactive = true;
-                }
-                let sw_kb = kb_nav
-                    && det_state.zone == DetailsZone::Buttons
-                    && det_state.button_index == 3;
-                {
+                // Secondary row: Download | Player (keyboard button_index 2 and 3)
+                let (row, _) = ui.allocate_exact_size(Vec2::new(sw, 34.0), Sense::hover());
+                let half = (sw - 8.0) * 0.5;
+                for (slot, label, index) in [(0.0_f32, "Download", 2), (1.0, "Player", 3)] {
+                    let r = Rect::from_min_size(
+                        Pos2::new(row.min.x + slot * (half + 8.0), row.min.y),
+                        Vec2::new(half, 34.0),
+                    );
+                    let resp =
+                        ui.interact(r, ui.id().with(("det_side_btn", index)), Sense::click());
+                    if resp.hovered() {
+                        hovered_interactive = true;
+                    }
+                    let kb = kb_nav
+                        && det_state.zone == DetailsZone::Buttons
+                        && det_state.button_index == index;
                     let p = ui.painter();
                     canvas.draw_panel(
                         p,
-                        sw_rect,
+                        r,
                         theme::RADIUS_CONTROL,
-                        if sw_resp.hovered() {
-                            theme::SURFACE_CONTAINER_HIGH
+                        if resp.hovered() {
+                            theme::SURFACE_CONTAINER_HIGHEST
                         } else {
-                            theme::SURFACE_CONTAINER
+                            theme::SURFACE_CONTAINER_HIGH
                         },
-                        Some((
-                            if sw_kb { 2.0 } else { 1.0 },
-                            if sw_kb {
-                                theme::PRIMARY_BRIGHT
-                            } else if sw_resp.hovered() {
-                                theme::OUTLINE
-                            } else {
-                                theme::OUTLINE_VARIANT
-                            },
-                        )),
+                        Some(if kb {
+                            (2.0, theme::PRIMARY_BRIGHT)
+                        } else {
+                            (1.0, theme::OUTLINE_VARIANT)
+                        }),
                     );
                     p.text(
-                        sw_rect.center(),
+                        r.center(),
                         Align2::CENTER_CENTER,
-                        "Switch player",
+                        label,
                         theme::font_medium(13.0),
                         theme::ON_SURFACE,
                     );
-                }
-                if sw_resp.clicked() {
-                    intent = UiIntent::OpenModal(ActiveModal::PlayerPicker);
+                    if resp.clicked() {
+                        if index == 3 {
+                            intent = UiIntent::OpenModal(ActiveModal::PlayerPicker);
+                        } else if let Some(rel) = det_state.selected_release() {
+                            intent = UiIntent::DownloadRelease(rel.clone());
+                        }
+                    }
                 }
 
                 ui.add_space(14.0);
 
                 // 2x2 Metadata Grid (Rating, Runtime, Release, Audio)
-                let (meta_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(sw, 112.0), Sense::hover());
+                let (meta_rect, _) = ui.allocate_exact_size(Vec2::new(sw, 112.0), Sense::hover());
                 let p = ui.painter();
                 canvas.draw_panel(
                     p,
@@ -562,11 +527,17 @@ pub fn render(
                 let mid_x = meta_rect.center().x;
                 let mid_y = meta_rect.center().y;
                 p.line_segment(
-                    [Pos2::new(mid_x, meta_rect.min.y + 10.0), Pos2::new(mid_x, meta_rect.max.y - 10.0)],
+                    [
+                        Pos2::new(mid_x, meta_rect.min.y + 10.0),
+                        Pos2::new(mid_x, meta_rect.max.y - 10.0),
+                    ],
                     Stroke::new(1.0, theme::OUTLINE_VARIANT),
                 );
                 p.line_segment(
-                    [Pos2::new(meta_rect.min.x + 10.0, mid_y), Pos2::new(meta_rect.max.x - 10.0, mid_y)],
+                    [
+                        Pos2::new(meta_rect.min.x + 10.0, mid_y),
+                        Pos2::new(meta_rect.max.x - 10.0, mid_y),
+                    ],
                     Stroke::new(1.0, theme::OUTLINE_VARIANT),
                 );
 
@@ -615,13 +586,19 @@ pub fn render(
                     (
                         "RUNTIME",
                         runtime_val,
-                        Rect::from_min_max(Pos2::new(mid_x, meta_rect.min.y), Pos2::new(meta_rect.max.x, mid_y)),
+                        Rect::from_min_max(
+                            Pos2::new(mid_x, meta_rect.min.y),
+                            Pos2::new(meta_rect.max.x, mid_y),
+                        ),
                         theme::ON_SURFACE,
                     ),
                     (
                         "RELEASE",
                         release_val,
-                        Rect::from_min_max(Pos2::new(meta_rect.min.x, mid_y), Pos2::new(mid_x, meta_rect.max.y)),
+                        Rect::from_min_max(
+                            Pos2::new(meta_rect.min.x, mid_y),
+                            Pos2::new(mid_x, meta_rect.max.y),
+                        ),
                         theme::ON_SURFACE,
                     ),
                     (
@@ -661,7 +638,13 @@ pub fn render(
     // Title (36px bold) + inline stream count pill
     {
         let p = ui.painter();
-        let count_label = format!("{} streams", visible.len());
+        let count_label = if det_state.loading_streams && det_state.streams.is_empty() {
+            "Searching…".to_string()
+        } else if visible.len() == 1 {
+            "1 stream".to_string()
+        } else {
+            format!("{} streams", visible.len())
+        };
         let count_font = theme::font_mono(12.0);
         let count_w = p
             .layout_no_wrap(count_label.clone(), count_font.clone(), theme::ON_SURFACE)
@@ -705,7 +688,7 @@ pub fn render(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        let desc_h = 56.0;
+        let desc_h = if canvas.height() < 640.0 { 38.0 } else { 56.0 };
         let desc_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw.min(680.0), desc_h));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(desc_rect), |ui| {
             ui.set_clip_rect(desc_rect);
@@ -900,13 +883,16 @@ pub fn render(
             .x;
         let w = tw + 22.0;
         let rect = Rect::from_min_size(Pos2::new(cx, chip_cy - 13.0), Vec2::new(w, 26.0));
-        let resp = ui.interact(rect, ui.id().with(("det_qchip", chip as u8)), Sense::click());
+        let resp = ui.interact(
+            rect,
+            ui.id().with(("det_qchip", chip as u8)),
+            Sense::click(),
+        );
         if resp.hovered() {
             hovered_interactive = true;
         }
-        let active = chip == quick_chip && !det_state.filter.is_active();
-        let selected = chip == quick_chip && chip != QuickChip::All;
-        let is_on = active || selected;
+        let is_on = chip == det_state.filter.quick
+            && (chip != QuickChip::All || !det_state.filter.is_active());
         let p = ui.painter();
         canvas.draw_panel(
             p,
@@ -942,20 +928,39 @@ pub fn render(
             },
         );
         if resp.clicked() {
-            quick_chip = chip;
-            ui.ctx().data_mut(|d| d.insert_temp(chip_id, quick_chip));
-            if chip == QuickChip::All && det_state.filter.is_active() {
+            if chip == QuickChip::All {
                 intent = UiIntent::ClearStreamFilters;
+            } else if let Some(ds) = state.details.as_mut() {
+                ds.filter.quick = chip;
+                ds.stream_index = 0;
+                ui.ctx().request_repaint();
             }
         }
         cx += w + 6.0;
     }
 
     // Right-aligned Source & Language filter dropdown pills (preserves addon/language filtering)
+    let chips_w: f32 = QuickChip::ALL
+        .iter()
+        .map(|c| {
+            ui.painter()
+                .layout_no_wrap(c.label().to_owned(), chip_font.clone(), theme::ON_SURFACE)
+                .size()
+                .x
+                + 28.0
+        })
+        .sum();
+    // Three dropdowns need roughly 390px beside the chips.
+    let wrap = chips_w + 390.0 > rw;
+    let drop_cy = if wrap { chip_cy + 32.0 } else { chip_cy };
     let mut fx = rx + rw;
-    for (fi, kind) in [FilterKind::Language, FilterKind::Source]
-        .into_iter()
-        .enumerate()
+    for (fi, kind) in [
+        FilterKind::Language,
+        FilterKind::Quality,
+        FilterKind::Source,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let val = match kind {
             FilterKind::Source => det_state.filter.source.as_deref(),
@@ -969,17 +974,16 @@ pub fn render(
             .size()
             .x
             + 24.0)
-            .min(180.0);
-        let rect = Rect::from_min_size(Pos2::new(fx - w, chip_cy - 13.0), Vec2::new(w, 26.0));
-        if rect.min.x < cx + 8.0 {
-            break;
-        }
+            .min(124.0);
+        let rect = Rect::from_min_size(Pos2::new(fx - w, drop_cy - 13.0), Vec2::new(w, 26.0));
         let resp = ui.interact(rect, ui.id().with(("det_adv_f", fi)), Sense::click());
         if resp.hovered() {
             hovered_interactive = true;
         }
         let is_open = det_state.open_filter == Some(kind);
         let narrowed = val.is_some();
+        let kb =
+            kb_nav && det_state.zone == DetailsZone::Filters && det_state.filter_index == 2 - fi;
         let p = ui.painter();
         canvas.draw_panel(
             p,
@@ -991,8 +995,10 @@ pub fn render(
                 theme::SURFACE_CONTAINER
             },
             Some((
-                1.0,
-                if narrowed || is_open {
+                if kb { 2.0 } else { 1.0 },
+                if kb {
+                    theme::PRIMARY_BRIGHT
+                } else if narrowed || is_open {
                     theme::PRIMARY
                 } else if resp.hovered() {
                     theme::OUTLINE
@@ -1025,7 +1031,7 @@ pub fn render(
         }
         fx -= w + 6.0;
     }
-    cur_y += chip_bar_h + 10.0;
+    cur_y += chip_bar_h + 10.0 + if wrap { 32.0 } else { 0.0 };
 
     // Optional expanded Source / Language filter tray
     if let Some(open_kind) = det_state.open_filter {
@@ -1105,13 +1111,17 @@ pub fn render(
     let seeds_col_w = 72.0;
     let size_col_w = 84.0;
     let qual_col_w = 86.0;
-    let src_col_w = (rw - actions_col_w - seeds_col_w - size_col_w - qual_col_w - 32.0).max(140.0);
+    // 12px is reserved for the always-visible scrollbar so header and rows align.
+    let scrollbar_w = 12.0;
+    let src_col_w =
+        (rw - actions_col_w - seeds_col_w - size_col_w - qual_col_w - 32.0 - scrollbar_w)
+            .max(140.0);
 
     let x_src = table_rect.min.x + 16.0;
     let x_qual = x_src + src_col_w + 8.0;
     let x_size = x_qual + qual_col_w + size_col_w;
     let x_seeds = x_size + seeds_col_w;
-    let x_actions_right = table_rect.max.x - 14.0;
+    let x_actions_right = table_rect.max.x - 15.0 - scrollbar_w;
 
     {
         let p = ui.painter();
@@ -1211,7 +1221,9 @@ pub fn render(
         egui::ScrollArea::vertical()
             .id_salt("det_streams_scroll")
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for (vis_idx, &orig_idx) in visible.iter().enumerate() {
                     let Some(rel) = det_state.streams.get(orig_idx) else {
                         continue;
@@ -1225,6 +1237,15 @@ pub fn render(
                         Vec2::new(ui.available_width(), row_h),
                         Sense::click(),
                     );
+                    if vis_idx == det_state.stream_index && det_state.scroll_to_focus {
+                        row_resp.scroll_to_me(Some(egui::Align::Center));
+                        if let Some(ds) = state.details.as_mut() {
+                            ds.scroll_to_focus = false;
+                        }
+                    }
+                    if !ui.is_rect_visible(row_rect) {
+                        continue;
+                    }
                     if row_resp.hovered() {
                         hovered_interactive = true;
                     }
@@ -1259,14 +1280,17 @@ pub fn render(
                     let row_bg = if kb_selected || any_hover {
                         theme::SURFACE_CONTAINER_HIGH
                     } else if vis_idx % 2 == 1 {
-                        Color32::from_rgb(0x1A, 0x1C, 0x23)
+                        theme::ROW_STRIPE
                     } else {
                         theme::SURFACE_CONTAINER
                     };
                     p.rect_filled(row_rect, egui::CornerRadius::ZERO, row_bg);
                     p.line_segment(
                         [row_rect.left_bottom(), row_rect.right_bottom()],
-                        Stroke::new(1.0, Color32::from_rgba_premultiplied(0x3E, 0x48, 0x4F, 0x55)),
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_premultiplied(0x3E, 0x48, 0x4F, 0x55),
+                        ),
                     );
                     if kb_selected {
                         let accent = Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h));
@@ -1275,11 +1299,8 @@ pub fn render(
 
                     // Col 1: Release / Addon Source + compact badges + filename
                     let r_x_src = row_rect.min.x + 15.0;
-                    let src_text = format!(
-                        "{} · {}",
-                        provider_tag(rel.provider),
-                        rel.source_label()
-                    );
+                    let src_text =
+                        format!("{} · {}", provider_tag(rel.provider), rel.source_label());
                     let src_rect = canvas.draw_text_ellipsis(
                         p,
                         Pos2::new(r_x_src, row_rect.min.y + 18.0),
@@ -1476,13 +1497,6 @@ pub fn render(
                         }
                         intent = UiIntent::PlayRelease(rel.clone());
                     }
-
-                    if vis_idx == det_state.stream_index && det_state.scroll_to_focus {
-                        row_resp.scroll_to_me(Some(egui::Align::Center));
-                        if let Some(ds) = state.details.as_mut() {
-                            ds.scroll_to_focus = false;
-                        }
-                    }
                 }
             });
     });
@@ -1515,9 +1529,7 @@ fn provider_tag(provider: ProviderKind) -> &'static str {
     }
 }
 
-fn compact_badges(
-    b: &moviebox_tui::tui::widgets::NuvioBadgeSet,
-) -> Vec<(String, bool)> {
+fn compact_badges(b: &moviebox_tui::tui::widgets::NuvioBadgeSet) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     if let Some(h) = b.hdr {
         out.push((h.to_string(), true));

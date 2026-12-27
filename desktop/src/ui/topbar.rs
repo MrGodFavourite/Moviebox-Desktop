@@ -2,7 +2,9 @@
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
-use crate::state::home::{RowKind, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SEARCH, TOP_SETTINGS};
+use crate::state::home::{
+    RowKind, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SEARCH, TOP_SETTINGS,
+};
 use crate::state::settings::ActiveModal;
 use crate::state::{AppState, Screen, UiIntent};
 use crate::ui::canvas::Canvas;
@@ -16,11 +18,14 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
     let mut hovered_any = false;
     let painter = &ui.painter().clone();
     let kb_nav = state.keyboard_nav;
-    let on_home_top =
-        kb_nav && state.screen == Screen::Home && state.home.focused_row.is_none();
+    let on_home_top = kb_nav && state.screen == Screen::Home && state.home.focused_row.is_none();
 
     let bar_rect = Rect::from_min_size(canvas.bounds.min, Vec2::new(canvas.width(), TOPBAR_H));
-    painter.rect_filled(bar_rect, egui::CornerRadius::ZERO, theme::SURFACE_CONTAINER_LOW);
+    painter.rect_filled(
+        bar_rect,
+        egui::CornerRadius::ZERO,
+        theme::SURFACE_CONTAINER_LOW,
+    );
     painter.line_segment(
         [bar_rect.left_bottom(), bar_rect.right_bottom()],
         Stroke::new(1.0, theme::OUTLINE_VARIANT),
@@ -133,6 +138,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
                     } else {
                         state.home.focused_row = Some(0);
                         state.home.focused_row_kind = None;
+                        state.home.scroll_to_focus = true;
                     }
                 }
                 1 => intent = UiIntent::OpenLiveTv,
@@ -147,7 +153,8 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
     let mut right_x = bar_rect.max.x - 24.0;
 
     // Settings 32x32 icon button
-    let settings_rect = Rect::from_min_size(Pos2::new(right_x - 32.0, cy - 16.0), Vec2::splat(32.0));
+    let settings_rect =
+        Rect::from_min_size(Pos2::new(right_x - 32.0, cy - 16.0), Vec2::splat(32.0));
     let settings_resp = ui
         .interact(settings_rect, ui.id().with("tb_settings"), Sense::click())
         .on_hover_text("Settings (F10)");
@@ -233,7 +240,11 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
                 state.livetv.country_name.clone(),
                 state.livetv.country_flag.clone(),
             ),
-            _ => UiIntent::ReloadHome,
+            Screen::Details => state
+                .details
+                .as_ref()
+                .map_or(UiIntent::None, |d| UiIntent::SelectEpisode(d.episode_index)),
+            Screen::Home => UiIntent::ReloadHome,
         };
     }
     right_x -= 32.0 + 10.0;
@@ -242,10 +253,8 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
     let player_raw = state.modals.selected_player.trim();
     let player_display = if cfg!(feature = "embedded-player") && state.screen == Screen::LiveTv {
         "libmpv".to_string()
-    } else if player_raw.is_empty() || player_raw.eq_ignore_ascii_case("auto") {
-        "mpv".to_string()
     } else {
-        player_raw.to_string()
+        crate::ui::player_label(player_raw).unwrap_or_else(|| "Ask".to_string())
     };
     let pill_font = theme::font_mono(12.0);
     let player_w = (painter
@@ -254,7 +263,10 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
         .x
         + 26.0)
         .clamp(56.0, 120.0);
-    let player_rect = Rect::from_min_size(Pos2::new(right_x - player_w, cy - 15.0), Vec2::new(player_w, 30.0));
+    let player_rect = Rect::from_min_size(
+        Pos2::new(right_x - player_w, cy - 15.0),
+        Vec2::new(player_w, 30.0),
+    );
     let player_resp = ui
         .interact(player_rect, ui.id().with("tb_player"), Sense::click())
         .on_hover_text("Switch video player (Ctrl+P)");
@@ -279,11 +291,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
             },
         )),
     );
-    painter.circle_filled(
-        Pos2::new(player_rect.min.x + 11.0, cy),
-        3.0,
-        theme::PRIMARY,
-    );
+    painter.circle_filled(Pos2::new(player_rect.min.x + 11.0, cy), 3.0, theme::PRIMARY);
     canvas.draw_text_ellipsis(
         painter,
         Pos2::new(player_rect.min.x + 20.0, cy),
@@ -311,7 +319,10 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
         .x
         + 24.0)
         .clamp(78.0, 168.0);
-    let prov_rect = Rect::from_min_size(Pos2::new(right_x - prov_w, cy - 15.0), Vec2::new(prov_w, 30.0));
+    let prov_rect = Rect::from_min_size(
+        Pos2::new(right_x - prov_w, cy - 15.0),
+        Vec2::new(prov_w, 30.0),
+    );
     let prov_resp = ui
         .interact(prov_rect, ui.id().with("tb_provider"), Sense::click())
         .on_hover_text("Click to cycle active catalog provider");
@@ -360,8 +371,12 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
     // --- Center: Inline Search Bar with `/` shortcut keycap ---
     let avail_center = (right_x - left_x - 16.0).max(160.0);
     let search_w = avail_center.min(440.0);
-    let search_x = (bar_rect.center().x - search_w * 0.5).clamp(left_x + 8.0, right_x - search_w);
-    let search_rect = Rect::from_min_size(Pos2::new(search_x, cy - 17.0), Vec2::new(search_w, 34.0));
+    // min/max, not clamp: clamp panics (and aborts) when a tiled window is very narrow.
+    let search_x = (bar_rect.center().x - search_w * 0.5)
+        .min(right_x - search_w)
+        .max(left_x + 8.0);
+    let search_rect =
+        Rect::from_min_size(Pos2::new(search_x, cy - 17.0), Vec2::new(search_w, 34.0));
     let search_hovered = ui.rect_contains_pointer(search_rect);
     let search_kb = on_home_top && state.home.top_focus == TOP_SEARCH;
 
