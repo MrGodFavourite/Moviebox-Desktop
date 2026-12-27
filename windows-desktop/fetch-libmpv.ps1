@@ -32,12 +32,32 @@ if (-not (Test-Path (Join-Path $Out "mpv.lib"))) {
     if ($LASTEXITCODE -ne 0) { throw "7z extraction failed" }
 
     $dll = Get-ChildItem -Path $tmp -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
-    $def = Get-ChildItem -Path $tmp -Recurse -Filter "mpv.def" | Select-Object -First 1
-    if (-not $dll -or -not $def) { throw "libmpv-2.dll / mpv.def missing from $($asset.name)" }
+    if (-not $dll) { throw "libmpv-2.dll missing from $($asset.name)" }
     Copy-Item $dll.FullName (Join-Path $Out "libmpv-2.dll") -Force
 
-    # MinGW packages ship a .def, not an MSVC import library: generate it.
-    & lib.exe "/def:$($def.FullName)" "/name:libmpv-2.dll" "/out:$(Join-Path $Out 'mpv.lib')" /MACHINE:X64
+    # Older packages shipped an mpv.def; newer ones only ship the DLL plus a MinGW libmpv.dll.a,
+    # which MSVC cannot use reliably. So use mpv.def when present, otherwise build one from the
+    # DLL's export table with dumpbin (same folder as lib.exe, so it is on PATH after msvc-dev-cmd).
+    $def = Get-ChildItem -Path $tmp -Recurse -Filter "mpv.def" | Select-Object -First 1
+    if ($def) {
+        $defPath = $def.FullName
+    } else {
+        Write-Host "mpv.def not in package; generating it from libmpv-2.dll exports..."
+        $dump = & dumpbin.exe /nologo /exports $dll.FullName
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin failed (run after ilammy/msvc-dev-cmd)" }
+        $names = foreach ($line in $dump) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)') { $Matches[1] }
+        }
+        $names = @($names | Where-Object { $_ -like "mpv_*" } | Sort-Object -Unique)
+        if ($names.Count -lt 20) { throw "Only found $($names.Count) mpv_* exports in libmpv-2.dll; dumpbin output format may have changed" }
+        $defPath = Join-Path $tmp "mpv.def"
+        $lines = @("LIBRARY libmpv-2.dll", "EXPORTS") + $names
+        Set-Content -Path $defPath -Value $lines -Encoding ascii
+        Write-Host "Generated mpv.def with $($names.Count) exports."
+    }
+
+    # Build the MSVC import library from the .def.
+    & lib.exe "/def:$defPath" "/name:libmpv-2.dll" "/out:$(Join-Path $Out 'mpv.lib')" /MACHINE:X64
     if ($LASTEXITCODE -ne 0) { throw "lib.exe failed (run from a Developer PowerShell / after ilammy/msvc-dev-cmd)" }
     Remove-Item -Recurse -Force $tmp
 }
