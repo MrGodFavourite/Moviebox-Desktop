@@ -39,6 +39,7 @@ pub fn render(
 
     let mut hovered_interactive = false;
     let mut intent = UiIntent::None;
+    let kb_nav = state.keyboard_nav;
 
     // --- Top bar: MOVIEBOX logo + cyan dot ---
     painter.text(
@@ -53,8 +54,7 @@ pub fn render(
     // --- Top bar: Centered search pill ---
     let search_rect = canvas.rect(791.0, 134.0, 625.0, 73.0);
     let search_hovered = pointer_pos.is_some_and(|p| search_rect.contains(p));
-    let search_focused =
-        (state.home.focused_row.is_none() && state.home.top_focus == TOP_SEARCH) || search_hovered;
+    let search_kb = kb_nav && state.home.focused_row.is_none() && state.home.top_focus == TOP_SEARCH;
     if search_hovered {
         hovered_interactive = true;
     }
@@ -62,11 +62,13 @@ pub fn render(
         painter,
         search_rect,
         37.0,
-        theme::PILL_BG,
+        if search_hovered { theme::CHIP } else { theme::PILL_BG },
         Some((
-            if search_focused { 5.0 } else { 2.0 },
-            if search_focused {
+            if search_kb { 3.0 } else if search_hovered { 1.5 } else { 1.0 },
+            if search_kb {
                 theme::FOCUS_CYAN
+            } else if search_hovered {
+                theme::LINE_HOVER
             } else {
                 theme::LINE
             },
@@ -127,19 +129,21 @@ pub fn render(
     for (top_idx, label, x, w) in tab_specs {
         let rect = canvas.rect(x, 140.0, w, 61.0);
         let hovered = pointer_pos.is_some_and(|p| rect.contains(p));
-        let focused =
-            (state.home.focused_row.is_none() && state.home.top_focus == top_idx) || hovered;
+        let kb_focused =
+            kb_nav && state.home.focused_row.is_none() && state.home.top_focus == top_idx;
         let is_provider = top_idx == TOP_PROVIDER;
         if hovered {
             hovered_interactive = true;
         }
-        let fill = if is_provider || focused {
+        let fill = if is_provider || hovered || kb_focused {
             theme::TAB_ACTIVE
         } else {
             egui::Color32::TRANSPARENT
         };
-        let stroke = if focused {
-            Some((4.0, theme::FOCUS_CYAN))
+        let stroke = if kb_focused {
+            Some((2.5, theme::FOCUS_CYAN))
+        } else if hovered {
+            Some((1.0, theme::LINE_HOVER))
         } else {
             None
         };
@@ -150,7 +154,7 @@ pub fn render(
             Align2::CENTER_CENTER,
             &label,
             theme::font_medium(canvas.s(28.0)),
-            if is_provider || focused {
+            if is_provider || hovered || kb_focused {
                 theme::TEXT_WHITE
             } else {
                 theme::TEXT_MUTED
@@ -234,7 +238,7 @@ pub fn render(
             let Some(row) = rows.get(row_idx) else {
                 break;
             };
-            let is_row_focused = state.home.focused_row == Some(row_idx);
+            let is_row_focused = kb_nav && state.home.focused_row == Some(row_idx);
             let row_intent = draw_poster_row(
                 ctx,
                 painter,
@@ -301,8 +305,8 @@ fn draw_poster_row(
     let first_card_idx = selected.saturating_sub(1);
     let scroll_x = (first_card_idx as f32) * stride;
 
-    // Clip posters strictly to the horizontal row viewport (never overlapping bottom bar at y=1328).
-    let clip_h = (1328.0 - (y + 52.0)).clamp(0.0, 560.0);
+    // Clip posters strictly to the horizontal row viewport (never overlapping bottom bar at y=1385).
+    let clip_h = (1385.0 - (y + 52.0)).clamp(0.0, 560.0);
     let clip_rect = canvas.rect(0.0, y + 52.0, DESIGN_W, clip_h);
     let row_painter = painter.with_clip_rect(clip_rect);
 
@@ -383,16 +387,16 @@ fn draw_poster_card(
     images: &mut ImageCache,
 ) {
     let border_w = if focused {
-        6.0
+        4.0
     } else if hovered {
-        3.0
+        2.5
     } else {
-        2.0
+        1.5
     };
     let border_color = if focused {
         theme::FOCUS_CYAN
     } else if hovered {
-        theme::TEXT_MUTED
+        theme::TEXT_WHITE
     } else {
         theme::LINE
     };
@@ -433,8 +437,8 @@ fn draw_poster_card(
         Some((border_w, border_color)),
     );
 
-    // Rating badge (top-right on focused poster)
-    if focused {
+    // Rating badge (top-right on focused or hovered poster)
+    if focused || hovered {
         if let Some(rating) = card.rating.as_deref() {
             let badge_w = canvas.s(118.0);
             let badge_h = canvas.s(44.0);
@@ -488,25 +492,24 @@ fn draw_poster_card(
 }
 
 fn draw_bottom_bar(painter: &Painter, canvas: &Canvas, state: &AppState) {
-    let bar = canvas.rect(0.0, 1328.0, DESIGN_W, 121.0);
+    let bar = canvas.rect(0.0, 1389.0, DESIGN_W, 60.0);
     painter.rect_filled(bar, egui::CornerRadius::ZERO, theme::PANEL_DARK);
     painter.line_segment(
         [bar.left_top(), bar.right_top()],
-        egui::Stroke::new(canvas.s(2.0).max(1.0), theme::LINE),
+        egui::Stroke::new(canvas.s(1.0).max(1.0), theme::LINE),
     );
 
     let center_y = bar.center().y;
 
     if let Some(card) = state.home.focused_card() {
-        let title_upper = card.title.to_uppercase();
         let title_rect = canvas.draw_text_ellipsis(
             painter,
             Pos2::new(canvas.pos(68.0, 0.0).x, center_y),
             Align2::LEFT_CENTER,
-            &title_upper,
-            theme::font_bold(canvas.s(32.0)),
+            &card.title,
+            theme::font_medium(canvas.s(22.0)),
             theme::TEXT_WHITE,
-            780.0,
+            820.0,
         );
 
         let mut parts: Vec<String> = Vec::with_capacity(4);
@@ -520,37 +523,34 @@ fn draw_bottom_bar(painter: &Painter, canvas: &Canvas, state: &AppState) {
 
         let meta_str = parts
             .into_iter()
-            .map(|p| format!("   •   {p}"))
+            .map(|p| format!("  •  {p}"))
             .collect::<String>();
 
         canvas.draw_text_ellipsis(
             painter,
-            Pos2::new(title_rect.max.x + canvas.s(10.0), center_y),
+            Pos2::new(title_rect.max.x + canvas.s(8.0), center_y),
             Align2::LEFT_CENTER,
             &meta_str,
-            theme::font_regular(canvas.s(28.0)),
+            theme::font_regular(canvas.s(20.0)),
             theme::TEXT_MUTED,
             640.0,
         );
     }
 
-    // Desktop key hints on the right (never TV "OK / MENU" labels).
-    draw_key_hints(
+    canvas.draw_text_ellipsis(
         painter,
-        canvas,
-        &[
-            ("Enter", "Open"),
-            ("M", "Menu"),
-            ("Ctrl+T", "Live TV"),
-            ("F11", "Fullscreen"),
-        ],
-        DESIGN_W - 68.0,
-        center_y,
+        Pos2::new(canvas.pos(DESIGN_W - 68.0, 0.0).x, center_y),
+        Align2::RIGHT_CENTER,
+        "M Menu   •   Ctrl+T Live TV   •   F11 Fullscreen",
+        theme::font_regular(canvas.s(19.0)),
+        theme::TEXT_DIM,
+        760.0,
     );
 }
 
 /// Right-aligned row of key-cap hints. Pill widths come from the measured text, so
 /// labels never collide with their key caps or overflow the pill.
+#[allow(dead_code)]
 pub fn draw_key_hints(
     painter: &Painter,
     canvas: &Canvas,

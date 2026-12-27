@@ -3,6 +3,22 @@
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
+/// Right-pointing filled play triangle centered at `center`.
+pub fn draw_play(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let half_h = size * 0.36;
+    let left_x = center.x - size * 0.24;
+    let right_x = center.x + size * 0.34;
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(left_x, center.y - half_h),
+            Pos2::new(right_x, center.y),
+            Pos2::new(left_x, center.y + half_h),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 /// Magnifying-glass search icon centered at `center`.
 pub fn draw_search(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size * 0.30;

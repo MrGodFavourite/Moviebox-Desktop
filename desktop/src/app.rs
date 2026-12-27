@@ -561,6 +561,19 @@ impl MovieBoxApp {
                 return;
             }
 
+            if i.key_pressed(Key::ArrowUp)
+                || i.key_pressed(Key::ArrowDown)
+                || i.key_pressed(Key::ArrowLeft)
+                || i.key_pressed(Key::ArrowRight)
+                || i.key_pressed(Key::PageUp)
+                || i.key_pressed(Key::PageDown)
+                || i.key_pressed(Key::Home)
+                || i.key_pressed(Key::End)
+                || i.key_pressed(Key::Tab)
+            {
+                self.state.keyboard_nav = true;
+            }
+
             match self.state.screen {
                 Screen::Home => {
                     if i.key_pressed(Key::ArrowLeft) {
@@ -1267,6 +1280,15 @@ impl eframe::App for MovieBoxApp {
             self.engine.send(EngineCommand::SyncProgress);
         }
         ctx.request_repaint_after(SYNC_EVERY);
+
+        let pointer_active = ctx.input(|i| {
+            i.pointer.primary_clicked()
+                || i.pointer.secondary_clicked()
+                || i.pointer.delta().length_sq() > 4.0
+        });
+        if pointer_active {
+            self.state.keyboard_nav = false;
+        }
 
         self.tick_embedded(ctx);
         if self.embed.is_some() {

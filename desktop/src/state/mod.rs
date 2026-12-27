@@ -118,6 +118,8 @@ pub struct AppState {
     pub is_fullscreen: bool,
     pub search_active_query: Option<String>,
     pub download_status: Option<String>,
+    /// True only while navigating with keyboard arrows/keys; cleared on mouse move/click.
+    pub keyboard_nav: bool,
 }
 
 impl AppState {
@@ -139,6 +141,7 @@ impl AppState {
             is_fullscreen: false,
             search_active_query: None,
             download_status: None,
+            keyboard_nav: false,
         };
         state.apply_prefs();
         state

@@ -2,7 +2,7 @@
 //! Back button, red accent bar + Live TV title, channel count, Country button,
 //! search bar, category chips (including Kids & Favorites), and 5-column logo grid with #e50914 red focus border.
 
-use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::media::images::ImageCache;
 use crate::state::{AppState, UiIntent};
@@ -19,6 +19,8 @@ pub fn render(
     images: &mut ImageCache,
 ) -> UiIntent {
     let mut intent = UiIntent::None;
+    let mut hovered_interactive = false;
+    let kb_nav = state.keyboard_nav;
     let painter = &ui.painter().clone();
 
     painter.rect_filled(canvas.bounds, egui::CornerRadius::ZERO, theme::BG_BLACK);
@@ -26,6 +28,9 @@ pub fn render(
     // --- Header Bar ---
     let back_rect = canvas.rect(44.0, 44.0, 88.0, 88.0);
     let back_resp = ui.interact(back_rect, ui.id().with("ltv_back"), Sense::click());
+    if back_resp.hovered() {
+        hovered_interactive = true;
+    }
     canvas.draw_panel(
         painter,
         back_rect,
@@ -85,6 +90,9 @@ pub fn render(
         ui.id().with("ltv_country_btn"),
         Sense::click(),
     );
+    if country_resp.hovered() {
+        hovered_interactive = true;
+    }
     canvas.draw_panel(
         painter,
         country_rect,
@@ -261,17 +269,22 @@ pub fn render(
                             let Some(ch) = state.livetv.channels.get(chan_idx) else {
                                 continue;
                             };
-                            let focused = vis_idx == state.livetv.focused_index;
+                            let focused = kb_nav && vis_idx == state.livetv.focused_index;
                             let is_fav = state.livetv.favorite_keys.contains(&ch.identity_key());
 
                             let (tile_rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                            if resp.hovered() {
+                                hovered_interactive = true;
+                            }
                             let p = &ui.painter().clone();
 
-                            let border = if focused || resp.hovered() {
-                                Some((4.0, theme::LIVE_RED))
+                            let border = if focused {
+                                Some((3.0, theme::LIVE_RED))
+                            } else if resp.hovered() {
+                                Some((2.0, theme::LINE_HOVER))
                             } else {
-                                Some((1.5, theme::LINE))
+                                Some((1.0, theme::LINE))
                             };
                             canvas.draw_panel(p, tile_rect, 22.0, theme::PANEL, border);
 
@@ -358,7 +371,7 @@ pub fn render(
                                 (tile_w / canvas.scale) - 36.0,
                             );
 
-                            if focused && state.livetv.scroll_to_focus {
+                            if vis_idx == state.livetv.focused_index && state.livetv.scroll_to_focus {
                                 resp.scroll_to_me(Some(egui::Align::Center));
                                 state.livetv.scroll_to_focus = false;
                             }
@@ -459,6 +472,10 @@ pub fn render(
                     }
                 });
         });
+    }
+
+    if hovered_interactive {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     intent
