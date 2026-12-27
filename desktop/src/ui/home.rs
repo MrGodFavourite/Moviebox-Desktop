@@ -120,6 +120,37 @@ pub fn render(
         px += w + 8.0;
     }
 
+    // Hide or show the Continue Watching row
+    if state.home.query.trim().is_empty() {
+        let label = if state.home.hide_history {
+            "Show history"
+        } else {
+            "Hide history"
+        };
+        let rect = Rect::from_min_size(Pos2::new(px + 12.0, cy - 13.0), Vec2::new(104.0, 26.0));
+        let resp = ui.interact(rect, ui.id().with("home_history_toggle"), Sense::click());
+        hovered_interactive |= resp.hovered();
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::font_medium(12.5),
+            if resp.hovered() {
+                theme::ON_SURFACE
+            } else {
+                theme::OUTLINE
+            },
+        );
+        if resp.clicked() {
+            state.home.hide_history = !state.home.hide_history;
+            state
+                .prefs
+                .set_bool("hide_continue_watching", state.home.hide_history);
+            state.home.settle();
+            ui.ctx().request_repaint();
+        }
+    }
+
     // Right side of toolbar: Sort button + total title count
     let sort_label = format!("Sort: {}", active_sort.label());
     let sort_font = theme::font_medium(12.5);
@@ -236,53 +267,120 @@ pub fn render(
                     return;
                 }
 
+                let browsing = state.home.query.trim().is_empty();
+                if browsing {
+                    let featured = filtered_rows
+                        .iter()
+                        .find(|r| r.kind == RowKind::Results)
+                        .and_then(|r| r.cards.first());
+                    if let Some(card) = featured {
+                        let (clicked, hov) = draw_hero(ui, canvas, card, inner_w, images);
+                        hovered_interactive |= hov;
+                        if clicked {
+                            intent = UiIntent::OpenCard(card.clone());
+                        }
+                        ui.add_space(24.0);
+                    }
+                }
+
                 for (row_idx, row) in filtered_rows.iter().enumerate() {
                     let is_focus_row = state.home.focused_row == Some(row_idx);
                     let row_focused = kb_nav && is_focus_row;
                     let selected_col = state.home.col_for(row.kind, row.cards.len());
 
-                    // Section header
+                    // Section header: title, accent line, and arrows for rails
+                    let mut step = 0.0;
                     ui.horizontal(|ui| {
                         ui.add_space(PAGE_MARGIN);
-                        ui.label(
+                        let title = ui.label(
                             egui::RichText::new(&row.title)
-                                .font(theme::font_bold(20.0))
+                                .font(theme::font_bold(22.0))
                                 .color(theme::ON_SURFACE),
                         );
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!("{}", row.cards.len()))
-                                .font(theme::font_mono(12.0))
-                                .color(theme::OUTLINE),
+                        let line = Rect::from_min_size(
+                            Pos2::new(title.rect.min.x, title.rect.max.y + 3.0),
+                            Vec2::new(40.0, 3.0),
                         );
+                        ui.painter()
+                            .rect_filled(line, theme::corner_radius(2.0), theme::PRIMARY);
+                        if browsing {
+                            ui.add_space(16.0);
+                            if ui.button("  <  ").clicked() {
+                                step = -inner_w * 0.8;
+                            }
+                            if ui.button("  >  ").clicked() {
+                                step = inner_w * 0.8;
+                            }
+                        }
                     });
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
+                    let mut rail = egui::ScrollArea::horizontal()
+                        .id_salt(("home_rail", row_idx));
+                    if step != 0.0 {
+                        let now = state.home.row_scroll_offsets.get(&row.kind);
+                        let next = (now.copied().unwrap_or(0.0) + step).max(0.0);
+                        rail = rail.horizontal_scroll_offset(next);
+                    }
 
                     if row.kind == RowKind::ContinueWatching {
-                        let cols = Canvas::responsive_cols(inner_w, 260.0, GRID_GUTTER, 2, 4);
-                        let card_w = ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32)
-                            .max(180.0);
-                        state.home.grid_cols.insert(row.kind, cols);
-                        let thumb_h = (card_w * 9.0 / 16.0).round();
-                        let card_h = thumb_h + 56.0;
+                        let card_w = (inner_w / 3.4).clamp(240.0, 340.0);
+                        let card_h = (card_w * 9.0 / 16.0).round();
+                        // One rail: Up/Down leave the row, Left/Right walk along it.
+                        state.home.grid_cols.insert(row.kind, row.cards.len().max(1));
 
-                        for (chunk_idx, chunk) in row.cards.chunks(cols).enumerate() {
+                        let out = rail.show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(PAGE_MARGIN);
+                                    ui.spacing_mut().item_spacing.x = GRID_GUTTER;
+                                    for (idx, card) in row.cards.iter().enumerate() {
+                                        let (clicked, removed, hov) = draw_continue_card(
+                                            ui,
+                                            canvas,
+                                            card,
+                                            card_w,
+                                            card_h,
+                                            row_focused && idx == selected_col,
+                                            images,
+                                            idx,
+                                            scroll_now && is_focus_row && idx == selected_col,
+                                        );
+                                        hovered_interactive |= hov;
+                                        if removed {
+                                            intent = UiIntent::RemoveHistory(
+                                                card.provider,
+                                                card.id.clone(),
+                                            );
+                                        } else if clicked {
+                                            state.home.select_card(row_idx, row.kind, idx);
+                                            intent = UiIntent::OpenCard(card.clone());
+                                        }
+                                    }
+                                    ui.add_space(PAGE_MARGIN);
+                                });
+                            });
+                        state
+                            .home
+                            .row_scroll_offsets
+                            .insert(row.kind, out.state.offset.x);
+                    } else if browsing {
+                        let card_w = (inner_w / 6.3).clamp(150.0, 200.0);
+                        let poster_h = (card_w * 1.5).round();
+                        state.home.grid_cols.insert(row.kind, row.cards.len().max(1));
+
+                        let out = rail.show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_space(PAGE_MARGIN);
                                 ui.spacing_mut().item_spacing.x = GRID_GUTTER;
-                                for (c_idx, card) in chunk.iter().enumerate() {
-                                    let idx = chunk_idx * cols + c_idx;
-                                    let is_kb = row_focused && idx == selected_col;
-                                    let (clicked, hov) = draw_continue_card(
+                                for (idx, card) in row.cards.iter().enumerate() {
+                                    let (clicked, hov) = draw_poster_card(
                                         ui,
                                         canvas,
                                         card,
                                         card_w,
-                                        thumb_h,
-                                        card_h,
-                                        is_kb,
+                                        poster_h,
+                                        poster_h + 46.0,
+                                        row_focused && idx == selected_col,
                                         images,
-                                        idx,
                                         scroll_now && is_focus_row && idx == selected_col,
                                     );
                                     hovered_interactive |= hov;
@@ -291,9 +389,13 @@ pub fn render(
                                         intent = UiIntent::OpenCard(card.clone());
                                     }
                                 }
+                                ui.add_space(PAGE_MARGIN);
                             });
-                            ui.add_space(GRID_GUTTER);
-                        }
+                        });
+                        state
+                            .home
+                            .row_scroll_offsets
+                            .insert(row.kind, out.state.offset.x);
                     } else {
                         let cols = Canvas::responsive_cols(inner_w, 175.0, GRID_GUTTER, 3, 6);
                         let card_w = ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32)
@@ -348,164 +450,202 @@ pub fn render(
     intent
 }
 
+/// Large featured banner: dimmed artwork behind, poster on the right.
+fn draw_hero(
+    ui: &mut Ui,
+    canvas: &Canvas,
+    card: &HomeCard,
+    inner_w: f32,
+    images: &mut ImageCache,
+) -> (bool, bool) {
+    let mut clicked = false;
+    let mut hovered = false;
+    ui.horizontal(|ui| {
+        ui.add_space(PAGE_MARGIN);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 320.0), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let button = Rect::from_min_size(
+            Pos2::new(rect.min.x + 32.0, rect.max.y - 72.0),
+            Vec2::new(150.0, 40.0),
+        );
+        let resp = ui.interact(button, ui.id().with("hero_open"), Sense::click());
+        clicked = resp.clicked();
+        hovered = resp.hovered();
+
+        let tex = card
+            .poster_url
+            .as_deref()
+            .and_then(|u| images.get_or_request(ui.ctx(), u));
+        let p = ui.painter();
+        canvas.draw_panel(p, rect, theme::RADIUS_CARD, theme::SURFACE_CONTAINER, None);
+        if let Some(tex) = tex {
+            canvas.draw_image_cover(p, &tex, rect, theme::RADIUS_CARD);
+            p.rect_filled(
+                rect,
+                canvas.radius(theme::RADIUS_CARD),
+                Color32::from_black_alpha(205),
+            );
+            let art = Rect::from_min_max(
+                Pos2::new(rect.max.x - rect.width() * 0.45, rect.min.y + 16.0),
+                rect.max - Vec2::new(24.0, 16.0),
+            );
+            canvas.draw_image_contain(p, &tex, art, theme::RADIUS_CARD);
+        }
+
+        let text_w = rect.width() * 0.5 - 32.0;
+        canvas.draw_text_ellipsis(
+            p,
+            Pos2::new(rect.min.x + 32.0, rect.max.y - 140.0),
+            Align2::LEFT_CENTER,
+            &card.title,
+            theme::font_bold(36.0),
+            theme::ON_SURFACE,
+            text_w,
+        );
+        let mut meta = card.media_label();
+        if !card.year.trim().is_empty() {
+            meta.push_str("  ·  ");
+            meta.push_str(card.year.trim());
+        }
+        canvas.draw_text_ellipsis(
+            p,
+            Pos2::new(rect.min.x + 32.0, rect.max.y - 104.0),
+            Align2::LEFT_CENTER,
+            &meta,
+            theme::font_regular(14.0),
+            theme::ON_SURFACE_VARIANT,
+            text_w,
+        );
+        let fill = if hovered {
+            theme::PRIMARY_BRIGHT
+        } else {
+            theme::PRIMARY
+        };
+        canvas.draw_panel(p, button, theme::RADIUS_PILL, fill, None);
+        p.text(
+            button.center(),
+            Align2::CENTER_CENTER,
+            "View details",
+            theme::font_bold(14.0),
+            theme::ON_PRIMARY,
+        );
+    });
+    (clicked, hovered)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_continue_card(
     ui: &mut Ui,
     canvas: &Canvas,
     card: &HomeCard,
     card_w: f32,
-    thumb_h: f32,
     card_h: f32,
     kb_focused: bool,
     images: &mut ImageCache,
     idx: usize,
     scroll_here: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if scroll_here {
         resp.scroll_to_me(Some(egui::Align::Center));
     }
-    // Skip text layout, image requests and painting for off-screen cards.
     if !ui.is_rect_visible(rect) {
-        return (false, false);
+        return (false, false, false);
     }
-    let hovered = resp.hovered();
-
-    let play_rect = Rect::from_min_size(
-        Pos2::new(rect.max.x - 40.0, rect.min.y + thumb_h + 13.0),
-        Vec2::splat(30.0),
+    let hovered = ui.rect_contains_pointer(rect);
+    let close_rect = Rect::from_min_size(
+        Pos2::new(rect.max.x - 34.0, rect.min.y + 8.0),
+        Vec2::splat(26.0),
     );
-    let play_resp = ui.interact(play_rect, ui.id().with(("cw_play", idx)), Sense::click());
-    let any_hover = hovered || play_resp.hovered();
+    let close = ui.interact(close_rect, ui.id().with(("cw_remove", idx)), Sense::click());
 
     let p = ui.painter();
-    let bg = if any_hover {
-        theme::SURFACE_CONTAINER_HIGH
-    } else {
-        theme::SURFACE_CONTAINER
-    };
-    let border = if kb_focused {
-        Some((2.0, theme::PRIMARY_BRIGHT))
-    } else if any_hover {
-        Some((1.0, theme::OUTLINE))
-    } else {
-        Some((1.0, theme::OUTLINE_VARIANT))
-    };
-    canvas.draw_panel(p, rect, theme::RADIUS_CARD, bg, border);
-
-    // 16:9 thumbnail
-    let thumb_rect = Rect::from_min_size(
-        Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
-        Vec2::new(card_w - 2.0, thumb_h - 1.0),
-    );
-    let tex = card
+    canvas.draw_panel(p, rect, theme::RADIUS_CARD, theme::SURFACE_CONTAINER, None);
+    if let Some(tex) = card
         .poster_url
         .as_deref()
-        .and_then(|u| images.get_or_request(ui.ctx(), u));
-    if let Some(tex) = tex {
-        canvas.draw_image_cover(p, &tex, thumb_rect, theme::RADIUS_CONTROL);
-    } else {
-        canvas.draw_panel(
-            p,
-            thumb_rect,
-            theme::RADIUS_CONTROL,
-            theme::SURFACE_CONTAINER_LOWEST,
-            None,
-        );
-        canvas.draw_text_ellipsis(
-            p,
-            thumb_rect.center(),
-            Align2::CENTER_CENTER,
-            &card.title,
-            theme::font_medium(13.0),
-            theme::OUTLINE,
-            thumb_rect.width() - 20.0,
-        );
+        .and_then(|u| images.get_or_request(ui.ctx(), u))
+    {
+        canvas.draw_image_cover(p, &tex, rect, theme::RADIUS_CARD);
     }
 
-    // Remaining-time badge (bottom-right of thumbnail)
-    if let Some(rem) = remaining_label(card) {
-        let badge_font = theme::font_mono(11.0);
-        let bw = p
-            .layout_no_wrap(rem.clone(), badge_font.clone(), theme::ON_SURFACE)
-            .size()
-            .x
-            + 12.0;
-        let badge_rect = Rect::from_min_size(
-            Pos2::new(thumb_rect.max.x - bw - 8.0, thumb_rect.max.y - 26.0),
-            Vec2::new(bw, 18.0),
-        );
-        canvas.draw_panel(
-            p,
-            badge_rect,
-            theme::RADIUS_BADGE,
-            theme::BADGE_BG,
-            Some((1.0, theme::OUTLINE_VARIANT)),
-        );
-        p.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            &rem,
-            badge_font,
-            theme::ON_SURFACE,
-        );
-    }
+    // Fade to black so the title stays readable on any artwork.
+    let top = rect.max.y - card_h * 0.6;
+    let clear = Color32::TRANSPARENT;
+    let dark = Color32::from_black_alpha(235);
+    let mut fade = egui::Mesh::default();
+    fade.colored_vertex(Pos2::new(rect.min.x, top), clear);
+    fade.colored_vertex(Pos2::new(rect.max.x, top), clear);
+    fade.colored_vertex(Pos2::new(rect.max.x, rect.max.y - 4.0), dark);
+    fade.colored_vertex(Pos2::new(rect.min.x, rect.max.y - 4.0), dark);
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(fade));
 
-    // Bottom progress bar along thumbnail edge
-    let pct = card.progress.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
-    let track = Rect::from_min_size(
-        Pos2::new(thumb_rect.min.x, thumb_rect.max.y - 3.0),
-        Vec2::new(thumb_rect.width(), 3.0),
-    );
-    p.rect_filled(
-        track,
-        egui::CornerRadius::ZERO,
-        theme::SURFACE_CONTAINER_HIGHEST,
-    );
-    if pct > 0.0 {
-        let fill = Rect::from_min_size(track.min, Vec2::new((track.width() * pct).max(4.0), 3.0));
-        p.rect_filled(fill, egui::CornerRadius::ZERO, theme::PRIMARY_BRIGHT);
-    }
-
-    // Title + quality/episode subtitle
-    let text_w = (card_w - 60.0).max(60.0);
+    let text_w = card_w - 28.0;
     canvas.draw_text_ellipsis(
         p,
-        Pos2::new(rect.min.x + 12.0, rect.min.y + thumb_h + 18.0),
+        Pos2::new(rect.min.x + 14.0, rect.max.y - 42.0),
         Align2::LEFT_CENTER,
         &card.title,
-        theme::font_medium(13.5),
+        theme::font_bold(15.0),
         theme::ON_SURFACE,
         text_w,
     );
-    let sub = format!("{} · {}", card.media_label(), card.provider.label());
+    let mut sub = card.media_label();
+    if let Some(rem) = remaining_label(card) {
+        sub.push_str("  ·  ");
+        sub.push_str(&rem);
+    }
     canvas.draw_text_ellipsis(
         p,
-        Pos2::new(rect.min.x + 12.0, rect.min.y + thumb_h + 38.0),
+        Pos2::new(rect.min.x + 14.0, rect.max.y - 24.0),
         Align2::LEFT_CENTER,
         &sub,
-        theme::font_regular(11.5),
-        theme::OUTLINE,
+        theme::font_regular(12.0),
+        theme::ON_SURFACE_VARIANT,
         text_w,
     );
 
-    // Inline Play icon button on right
-    let play_bg = if play_resp.hovered() {
-        theme::PRIMARY_BRIGHT
-    } else if any_hover {
-        theme::PRIMARY
-    } else {
-        theme::SURFACE_CONTAINER_HIGH
-    };
-    let play_fg = if any_hover {
-        theme::ON_PRIMARY
-    } else {
-        theme::PRIMARY
-    };
-    canvas.draw_panel(p, play_rect, theme::RADIUS_CONTROL, play_bg, None);
-    icons::draw_play(p, play_rect.center(), 13.0, play_fg);
+    let pct = card.progress.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    let track = Rect::from_min_size(
+        Pos2::new(rect.min.x + 14.0, rect.max.y - 11.0),
+        Vec2::new(text_w, 3.0),
+    );
+    p.rect_filled(track, theme::corner_radius(2.0), Color32::from_white_alpha(60));
+    if pct > 0.0 {
+        let fill = Rect::from_min_size(track.min, Vec2::new((text_w * pct).max(4.0), 3.0));
+        p.rect_filled(fill, theme::corner_radius(2.0), theme::PRIMARY);
+    }
 
-    (resp.clicked() || play_resp.clicked(), any_hover)
+    if hovered || kb_focused {
+        let c = rect.center() - Vec2::new(0.0, 12.0);
+        p.circle_filled(c, 22.0, theme::PRIMARY);
+        icons::draw_play(p, c, 16.0, theme::ON_PRIMARY);
+        canvas.draw_panel(
+            p,
+            rect,
+            theme::RADIUS_CARD,
+            Color32::TRANSPARENT,
+            Some((2.0, theme::PRIMARY)),
+        );
+        // Remove button (right-click on the card does the same).
+        let bg = if close.hovered() {
+            theme::SECONDARY
+        } else {
+            Color32::from_black_alpha(200)
+        };
+        let m = close_rect.center();
+        p.circle_filled(m, 13.0, bg);
+        let line = Stroke::new(2.0, Color32::WHITE);
+        p.line_segment([m + Vec2::new(-4.0, -4.0), m + Vec2::new(4.0, 4.0)], line);
+        p.line_segment([m + Vec2::new(-4.0, 4.0), m + Vec2::new(4.0, -4.0)], line);
+    }
+
+    let removed = close.clicked() || resp.secondary_clicked();
+    (resp.clicked(), removed, hovered)
 }
 
 #[allow(clippy::too_many_arguments)]

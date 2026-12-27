@@ -1170,6 +1170,15 @@ impl MovieBoxApp {
             UiIntent::ClearWatchHistory => {
                 self.engine.send(EngineCommand::ClearHistory);
             }
+            UiIntent::RemoveHistory(provider, id) => {
+                self.state
+                    .home
+                    .continue_watching
+                    .retain(|c| !(c.provider == provider && c.id == id));
+                self.state.home.settle();
+                self.engine
+                    .send(EngineCommand::RemoveHistory(provider, id));
+            }
             UiIntent::OpenHistoryItem(item) => {
                 self.state.modals.active = ActiveModal::None;
                 let provider =

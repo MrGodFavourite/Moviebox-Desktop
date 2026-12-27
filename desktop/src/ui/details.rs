@@ -51,17 +51,18 @@ pub fn render(
         Pos2::new(canvas.bounds.min.x, canvas.bounds.min.y + TOPBAR_H),
         Vec2::new(canvas.width(), BREADCRUMB_H),
     );
-    {
-        let p = ui.painter();
-        p.rect_filled(
-            bc_rect,
-            egui::CornerRadius::ZERO,
-            theme::SURFACE_CONTAINER_LOW,
-        );
-        p.line_segment(
-            [bc_rect.left_bottom(), bc_rect.right_bottom()],
-            Stroke::new(1.0, theme::OUTLINE_VARIANT),
-        );
+    // Cinematic backdrop: the title's artwork, darkened so text stays readable.
+    if let Some(url) = det_state.details.poster_url.as_deref() {
+        if let Some(tex) = images.get_or_request(ui.ctx(), url) {
+            let area = Rect::from_min_max(bc_rect.min, canvas.bounds.max);
+            let p = ui.painter();
+            canvas.draw_image_cover(p, &tex, area, 0.0);
+            p.rect_filled(
+                area,
+                egui::CornerRadius::ZERO,
+                Color32::from_black_alpha(220),
+            );
+        }
     }
 
     let bc_cy = bc_rect.center().y;

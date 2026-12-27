@@ -178,6 +178,8 @@ pub struct HomeState {
     pub continue_watching: Vec<HomeCard>,
     pub results: Vec<HomeCard>,
     pub favorites: Vec<HomeCard>,
+    /// Hides the Continue Watching row on Home (saved in desktop prefs).
+    pub hide_history: bool,
     pub loading: bool,
     pub error: Option<String>,
     /// `None` means focus is on the top bar (`top_focus`); `Some(idx)` is a row index.
@@ -203,6 +205,7 @@ impl Default for HomeState {
             continue_watching: Vec::new(),
             results: Vec::new(),
             favorites: Vec::new(),
+            hide_history: false,
             loading: true,
             error: None,
             focused_row: Some(0),
@@ -222,7 +225,7 @@ impl HomeState {
     pub fn visible_rows(&self) -> Vec<HomeRow> {
         let mut rows = Vec::with_capacity(3);
         let plain = self.query.trim().is_empty();
-        if plain && !self.continue_watching.is_empty() {
+        if plain && !self.hide_history && !self.continue_watching.is_empty() {
             rows.push(HomeRow {
                 kind: RowKind::ContinueWatching,
                 title: "Continue Watching".to_string(),

@@ -600,11 +600,21 @@ fn render_history(ui: &mut Ui, state: &mut AppState) -> UiIntent {
         )
         .fill(theme::SURFACE_CONTAINER_LOW)
         .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
-        .min_size(Vec2::new(ui.available_width(), 34.0))
+        .truncate()
+        .min_size(Vec2::new((ui.available_width() - 90.0).max(120.0), 34.0))
         .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
-        if ui.add(btn).clicked() {
-            intent = UiIntent::OpenHistoryItem(item);
-        }
+        ui.horizontal(|ui| {
+            let remove = ui.add(egui::Button::new("Remove").min_size(Vec2::new(76.0, 34.0)));
+            if remove.clicked() {
+                use moviebox_tui::providers::models::ProviderKind;
+                let provider =
+                    ProviderKind::parse(&item.provider).unwrap_or(ProviderKind::MovieBox);
+                intent = UiIntent::RemoveHistory(provider, item.subject_id.clone());
+            }
+            if ui.add(btn).clicked() {
+                intent = UiIntent::OpenHistoryItem(item.clone());
+            }
+        });
         ui.add_space(6.0);
     }
 

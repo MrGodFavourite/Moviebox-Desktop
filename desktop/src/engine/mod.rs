@@ -86,6 +86,7 @@ pub enum EngineCommand {
         details: MediaDetails,
     },
     ClearHistory,
+    RemoveHistory(moviebox_tui::providers::models::ProviderKind, String),
     SaveConfig(Config),
     // Addons
     LoadAddons,
@@ -873,6 +874,34 @@ async fn handle_command(
             );
 
             emit_library(&tx, &ctx).await;
+        }
+
+        EngineCommand::RemoveHistory(provider, id) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                use moviebox_tui::providers::models::ProviderKind;
+                let mut h = HistoryManager::new();
+                // Every episode of the title, so an older one does not reappear.
+                let matches: Vec<(String, usize, usize)> = h
+                    .recent
+                    .iter()
+                    .filter(|i| {
+                        i.subject_id == id
+                            && ProviderKind::parse(&i.provider).unwrap_or(ProviderKind::MovieBox)
+                                == provider
+                    })
+                    .map(|i| (i.provider.clone(), i.season, i.episode))
+                    .collect();
+                for (p, season, episode) in matches {
+                    h.remove(&p, &id, season, episode);
+                }
+            })
+            .await;
+            emit_library(&tx, &ctx).await;
+            emit(
+                &tx,
+                &ctx,
+                EngineEvent::Toast("Removed from history.".into()),
+            );
         }
 
         EngineCommand::ClearHistory => {

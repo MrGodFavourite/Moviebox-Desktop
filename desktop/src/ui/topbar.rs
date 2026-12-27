@@ -1,6 +1,6 @@
 //! Shared compact 56px desktop top navigation bar used across Home, Details, and Live TV.
 
-use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::state::home::{
     RowKind, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SEARCH, TOP_SETTINGS,
@@ -24,11 +24,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
     painter.rect_filled(
         bar_rect,
         egui::CornerRadius::ZERO,
-        theme::SURFACE_CONTAINER_LOW,
-    );
-    painter.line_segment(
-        [bar_rect.left_bottom(), bar_rect.right_bottom()],
-        Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        theme::SURFACE,
     );
 
     let cy = bar_rect.center().y;
@@ -100,7 +96,7 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
         if resp.hovered() {
             hovered_any = true;
         }
-        let fill = if active || resp.hovered() {
+        let fill = if resp.hovered() {
             theme::SURFACE_CONTAINER_HIGH
         } else {
             Color32::TRANSPARENT
@@ -113,6 +109,13 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
             None
         };
         canvas.draw_panel(painter, rect, theme::RADIUS_CONTROL, fill, stroke);
+        if active {
+            let line = Rect::from_center_size(
+                Pos2::new(rect.center().x, rect.max.y + 3.0),
+                Vec2::new(24.0, 3.0),
+            );
+            painter.rect_filled(line, theme::corner_radius(2.0), theme::PRIMARY);
+        }
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,

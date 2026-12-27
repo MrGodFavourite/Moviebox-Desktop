@@ -9,24 +9,24 @@ use egui::{
 };
 
 // --- Layered Slate Surface Tokens ---
-pub const SURFACE: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x14);
-pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x07, 0x08, 0x0D);
-pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x11, 0x14, 0x1D);
-pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x17, 0x1B, 0x26);
-pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x21, 0x26, 0x35);
-pub const SURFACE_CONTAINER_HIGHEST: Color32 = Color32::from_rgb(0x2C, 0x32, 0x45);
+pub const SURFACE: Color32 = Color32::from_rgb(0x08, 0x08, 0x0A);
+pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x03, 0x03, 0x04);
+pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x10);
+pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x17, 0x17, 0x1B);
+pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x24, 0x24, 0x2A);
+pub const SURFACE_CONTAINER_HIGHEST: Color32 = Color32::from_rgb(0x33, 0x33, 0x3B);
 
 // --- Text & Outline Roles ---
-pub const ON_SURFACE: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xF8);
-pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xBC, 0xC1, 0xD6);
-pub const OUTLINE: Color32 = Color32::from_rgb(0x8A, 0x91, 0xAB);
-pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x2E, 0x34, 0x47);
+pub const ON_SURFACE: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
+pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xC4, 0xC4, 0xCC);
+pub const OUTLINE: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x99);
+pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x24, 0x24, 0x2A);
 
 // --- Restrained Accents ---
 /// Primary (focus, active nav, primary CTA).
-pub const PRIMARY: Color32 = Color32::from_rgb(0xA9, 0x9B, 0xFF);
-pub const PRIMARY_BRIGHT: Color32 = Color32::from_rgb(0xC3, 0xB8, 0xFF);
-pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x17, 0x10, 0x3F);
+pub const PRIMARY: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
+pub const PRIMARY_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0C);
 
 /// Secondary (Live TV badge & active channel border only).
 pub const SECONDARY: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x5E);
@@ -59,8 +59,8 @@ pub const PROGRESS_FILL: Color32 = PRIMARY_BRIGHT;
 
 // --- Corner Radii Tokens (logical desktop px) ---
 pub const RADIUS_BADGE: f32 = 6.0;
-pub const RADIUS_CONTROL: f32 = 10.0;
-pub const RADIUS_CARD: f32 = 16.0;
+pub const RADIUS_CONTROL: f32 = 18.0;
+pub const RADIUS_CARD: f32 = 12.0;
 pub const RADIUS_PILL: f32 = 255.0;
 
 pub fn corner_radius(px: f32) -> CornerRadius {
@@ -105,7 +105,7 @@ pub fn install_theme(ctx: &Context) {
     visuals.widgets.active.bg_fill = SURFACE_CONTAINER_HIGHEST;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
     // Unmultiplied: the premultiplied form made selected text glow.
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xA9, 0x9B, 0xFF, 0x55);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x40);
     for w in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,

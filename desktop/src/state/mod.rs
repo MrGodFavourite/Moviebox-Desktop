@@ -98,6 +98,7 @@ pub enum UiIntent {
     CheckForUpdates,
     InstallPendingUpdate,
     ClearWatchHistory,
+    RemoveHistory(ProviderKind, String),
     OpenHistoryItem(WatchHistoryItem),
     SaveConfig,
 }
@@ -149,6 +150,7 @@ impl AppState {
 
     /// Copies saved preferences into the Live TV and modal state.
     pub fn apply_prefs(&mut self) {
+        self.home.hide_history = self.prefs.get_bool("hide_continue_watching", false);
         let prefs = &self.prefs;
         let non_empty = |v: &str, fallback: &str| {
             if v.trim().is_empty() {
