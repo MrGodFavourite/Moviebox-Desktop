@@ -43,6 +43,7 @@ Name: "installmpv"; Description: "Install &mpv video player via winget (recommen
 
 [Files]
 Source: "bin\moviebox-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "bin\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "uninstall-windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\icon.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

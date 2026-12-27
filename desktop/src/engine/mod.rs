@@ -114,6 +114,12 @@ pub enum EngineCommand {
         channel: LiveChannel,
         prefs: DesktopPrefs,
     },
+    /// Resolve a channel to a playable (proxied) URL for the embedded player.
+    ResolveLiveChannel {
+        seq: u64,
+        channel: LiveChannel,
+        attempt: usize,
+    },
     SaveLiveFavorites(HashSet<String>),
     // System / Services
     LoadStorageAndPlayers,
@@ -180,6 +186,17 @@ pub enum EngineEvent {
         error: String,
     },
     PlaybackResult(Result<String, String>),
+    /// Reply to `ResolveLiveChannel`: URL ready for the embedded player.
+    LiveStreamResolved {
+        seq: u64,
+        url: String,
+        #[allow(dead_code)]
+        title: String,
+    },
+    LiveStreamFailed {
+        seq: u64,
+        error: String,
+    },
     DownloadProgress(String),
     DownloadFinished(Result<PathBuf, String>),
     FavoriteToggled {
@@ -293,6 +310,37 @@ async fn emit_library(tx: &Sender<EngineEvent>, ctx: &egui::Context) {
 static DOWNLOAD_CANCEL: std::sync::Mutex<Vec<Arc<AtomicBool>>> = std::sync::Mutex::new(Vec::new());
 /// Monotonic sequence counter for Live TV retry tasks (also incremented on VOD PlayRelease).
 static LIVE_PLAY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Refreshes tokens/keys for `channel`, registers it with the loopback proxy when needed and
+/// returns the URL a player should open plus the prepared channel. Shared by the external
+/// player launcher and the embedded player.
+async fn resolve_live_stream(
+    channel: &LiveChannel,
+    attempt: usize,
+    proxy_slot: &Arc<tokio::sync::Mutex<Option<LiveTvProxy>>>,
+) -> Result<(String, LiveChannel), String> {
+    let mut ch = channel.clone();
+    let ext_hint = crate::livetv::proxy::prepare_channel_for_playback(&mut ch).await;
+    // Route all HTTP(S) channels through the local proxy by default (v4.0.6), but if a plain
+    // channel (not requiring proxy/DRM/headers/DoH) failed twice, allow direct playback on
+    // attempt 3 as a last-resort fallback.
+    let use_proxy = ch.needs_proxy()
+        || (attempt < 3
+            && (ch.stream_url.starts_with("http://") || ch.stream_url.starts_with("https://")));
+    let url = if use_proxy {
+        let mut guard = proxy_slot.lock().await;
+        if guard.is_none() {
+            *guard = Some(LiveTvProxy::start().await?);
+        }
+        match guard.as_ref() {
+            Some(p) => p.register_channel_async_with_hint(&ch, ext_hint).await,
+            None => ch.stream_url.clone(),
+        }
+    } else {
+        ch.stream_url.clone()
+    };
+    Ok((url, ch))
+}
 /// Prevents overlapping 15-second SyncProgress background tasks from piling up on slow disks.
 static SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -1056,39 +1104,28 @@ async fn handle_command(
             let proxy_live = Arc::clone(&proxy_slot);
 
             tokio::spawn(async move {
-                for attempt in 1..=3usize {
+                // `attempt` is the retry budget for the current failure streak (1..=3). A stream
+                // that played for a while before dying resets it, so mid-stream drops (expired
+                // tokens, upstream resets) get fresh re-resolve attempts. `total` is a hard cap.
+                let mut attempt = 0usize;
+                let mut total = 0usize;
+                loop {
+                    attempt += 1;
+                    total += 1;
+                    if total > 12 {
+                        return;
+                    }
                     if LIVE_PLAY_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
                         return;
                     }
-                    let mut ch = channel.clone();
-                    let ext_hint =
-                        crate::livetv::proxy::prepare_channel_for_playback(&mut ch).await;
-                    // Route all HTTP(S) channels through the local proxy by default (v4.0.6),
-                    // but if a plain channel (not requiring proxy/DRM/headers/DoH) failed twice,
-                    // allow direct playback on attempt 3 as a last-resort fallback.
-                    let use_proxy = ch.needs_proxy()
-                        || (attempt < 3
-                            && (ch.stream_url.starts_with("http://")
-                                || ch.stream_url.starts_with("https://")));
-                    let proxy_url = if use_proxy {
-                        let mut guard = proxy_live.lock().await;
-                        if guard.is_none() {
-                            match LiveTvProxy::start().await {
-                                Ok(p) => *guard = Some(p),
-                                Err(e) => {
-                                    emit(&tx_live, &ctx_live, EngineEvent::PlaybackResult(Err(e)));
-                                    return;
-                                }
+                    let (proxy_url, ch) =
+                        match resolve_live_stream(&channel, attempt, &proxy_live).await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                emit(&tx_live, &ctx_live, EngineEvent::PlaybackResult(Err(e)));
+                                return;
                             }
-                        }
-                        if let Some(p) = guard.as_ref() {
-                            p.register_channel_async_with_hint(&ch, ext_hint).await
-                        } else {
-                            ch.stream_url.clone()
-                        }
-                    } else {
-                        ch.stream_url.clone()
-                    };
+                        };
 
                     let title = ch.name.clone();
                     let prefs_attempt = prefs.clone();
@@ -1118,16 +1155,18 @@ async fn handle_command(
                             emit(&tx_live, &ctx_live, EngineEvent::PlaybackResult(Ok(msg)));
 
                             let (fail_tx, fail_rx) =
-                                tokio::sync::oneshot::channel::<Option<String>>();
-                            spawned.watch_quick_exit(
-                                std::time::Duration::from_secs(8),
-                                move |reason| {
-                                    let _ = fail_tx.send(reason);
-                                },
-                            );
+                                tokio::sync::oneshot::channel::<player::PlayerExit>();
+                            spawned.watch_exit(move |exit| {
+                                let _ = fail_tx.send(exit);
+                            });
 
                             match fail_rx.await {
-                                Ok(Some(reason)) => {
+                                Ok(exit) if exit.failure.is_some() => {
+                                    let reason = exit.failure.unwrap_or_default();
+                                    if exit.elapsed >= std::time::Duration::from_secs(30) {
+                                        // It was playing fine; this is a fresh mid-stream failure.
+                                        attempt = 0;
+                                    }
                                     if LIVE_PLAY_SEQ.load(std::sync::atomic::Ordering::SeqCst)
                                         != seq
                                     {
@@ -1166,6 +1205,34 @@ async fn handle_command(
                             return;
                         }
                     }
+                }
+            });
+        }
+
+        EngineCommand::ResolveLiveChannel {
+            seq,
+            channel,
+            attempt,
+        } => {
+            let tx_live = tx.clone();
+            let ctx_live = ctx.clone();
+            let proxy_live = Arc::clone(&proxy_slot);
+            tokio::spawn(async move {
+                match resolve_live_stream(&channel, attempt, &proxy_live).await {
+                    Ok((url, ch)) => emit(
+                        &tx_live,
+                        &ctx_live,
+                        EngineEvent::LiveStreamResolved {
+                            seq,
+                            url,
+                            title: ch.name,
+                        },
+                    ),
+                    Err(error) => emit(
+                        &tx_live,
+                        &ctx_live,
+                        EngineEvent::LiveStreamFailed { seq, error },
+                    ),
                 }
             });
         }

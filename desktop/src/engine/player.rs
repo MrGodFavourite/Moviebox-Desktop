@@ -103,6 +103,13 @@ fn inject_args_before_url(base: &Command, extra: &[String]) -> Command {
     rebuilt
 }
 
+/// Result of [`SpawnedPlayer::watch_exit`].
+pub struct PlayerExit {
+    pub elapsed: Duration,
+    /// `Some(reason)` when the player exited abnormally.
+    pub failure: Option<String>,
+}
+
 pub struct SpawnedPlayer {
     pub message: String,
     child: Child,
@@ -110,6 +117,35 @@ pub struct SpawnedPlayer {
 }
 
 impl SpawnedPlayer {
+    /// Blocks (on a helper thread) until the player exits, however long that takes, then reports
+    /// how long it ran and whether it looked like a failure. Unlike `watch_quick_exit`, this also
+    /// catches streams that die mid-playback (expired tokens, upstream drops).
+    /// Exit code 0 (user closed the window / clean EOF), 4 (killed by signal) and "no code"
+    /// (terminated externally) are not treated as failures.
+    pub fn watch_exit(mut self, on_exit: impl FnOnce(PlayerExit) + Send + 'static) {
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let status = loop {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+                    Err(_) => break None,
+                }
+            };
+            let failure = status.and_then(|st| match st.code() {
+                Some(0) | Some(4) | None => None,
+                Some(code) => Some(parse_quick_exit_reason(self.log_path.as_deref(), Some(code))),
+            });
+            if let Some(path) = &self.log_path {
+                let _ = std::fs::remove_file(path);
+            }
+            on_exit(PlayerExit {
+                elapsed: started.elapsed(),
+                failure,
+            });
+        });
+    }
+
     /// Watches the spawned player for up to `wait_timeout`. If it exits quickly with a
     /// non-zero status, parses its log (skipping generic `Exiting...` lines) and passes
     /// `Some(reason)` to `on_result`; otherwise passes `None` and reaps the child cleanly.

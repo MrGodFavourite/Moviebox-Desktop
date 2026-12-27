@@ -40,14 +40,14 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: MrGodFavourite <https://github.com/MrGodFavourite>
-Depends: libc6 (>= ${GLIBC_VER}), libgl1 | libgl1-mesa-glx, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
+Depends: libc6 (>= ${GLIBC_VER}), libgl1 | libgl1-mesa-glx, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libmpv2 | libmpv1
 Recommends: mpv, yt-dlp, ffmpeg
 Description: Native Rust MovieBox Desktop app for Linux
  Native egui/eframe desktop client matching MovieBox-Tv with Home poster rows,
  Quick Menu search, Details with stream filters, Live TV (5-column grid,
  ClearKey & local stream proxy, DoH), Stremio addons, multi-player handoff
  (mpv, VLC, Celluloid, SMPlayer, custom), downloads, backup/restore, and
- checksum-verified updates. Zero Python or GTK dependencies.
+ checksum-verified updates. In-app Live TV player via libmpv. Zero Python or GTK dependencies.
 EOF
 
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'

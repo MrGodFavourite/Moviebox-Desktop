@@ -60,7 +60,7 @@ Get the latest files from the [**Releases page**](../../releases/latest).
 | Debian / Ubuntu | `moviebox-desktop-amd64.deb` |
 | Other Linux (x86_64) | `moviebox-desktop-amd64.tar.gz` |
 
-You also need a media player. [mpv](https://mpv.io) is recommended.
+You also need a media player for movies and series. [mpv](https://mpv.io) is recommended. Live TV plays inside the app via libmpv, which the packages below already take care of (see *Embedded Live TV player*).
 
 ### Windows
 
@@ -188,3 +188,17 @@ MovieBox Desktop hosts no media and is not affiliated with any content provider.
 Released under the [MIT License](LICENSE). The core engine in `moviebox/` is declared as MIT OR Apache-2.0.
 
 <p align="center"><sub>If you find this project useful, consider giving it a ⭐</sub></p>
+
+
+## 📺 Embedded Live TV player (optional)
+
+Official builds ship with it enabled (`build-linux.sh` / `build-windows.ps1` use `--features embedded-player`; pass `MB_FEATURES=""` or `-Features ""` to opt out).
+
+- **Debian/Ubuntu `.deb`:** depends on `libmpv2`, so `apt` installs it automatically. Build machines need `libmpv-dev`.
+- **Linux `.tar.gz`:** install `libmpv2` yourself (Fedora: `mpv-libs`, Arch: `mpv`).
+- **Windows installer and portable zip:** include `libmpv-2.dll` next to the exe. To build, run `windows-desktop\fetch-libmpv.ps1` from a Developer PowerShell first.
+
+- Keys: `Esc` back, `Space` pause, `M` mute, `←/→` volume, `↑/↓` previous/next channel, `F`/`F11` fullscreen, `R` retry.
+- Dropped or stalled streams are re-resolved automatically (3 tries, 3.5 s apart; the budget resets after 30 s of good playback).
+- Set `"livetv_embedded": false` in `desktop_prefs.json` to use the external player anyway.
+- External mpv/VLC playback now also re-resolves and relaunches if the player exits abnormally mid-stream.

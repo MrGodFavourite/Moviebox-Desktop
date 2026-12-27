@@ -59,20 +59,20 @@ jobs:
           rustc --version
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libmpv-dev
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
-          shared-key: release-linux
+          shared-key: release-linux-mpv
 
       - name: Run native desktop Rust tests and clippy
         if: github.event_name == 'push' || inputs.run_tests
         working-directory: desktop
         run: |
-          cargo test
-          cargo clippy --all-targets
+          cargo test --features embedded-player
+          cargo clippy --all-targets --features embedded-player
 
       - name: Build native moviebox-desktop (Linux non-AVX x86_64)
         run: |
@@ -93,6 +93,7 @@ jobs:
           BUNDLE="Moviebox-Desktop-${VERSION}-linux-amd64"
           mkdir -p "dist/${BUNDLE}"
           cp linux-desktop/bin/moviebox-desktop linux-desktop/moviebox-desktop.desktop LICENSE README.md "dist/${BUNDLE}/"
+          echo "Requires libmpv2 (Debian/Ubuntu: sudo apt install libmpv2; Fedora: mpv-libs; Arch: mpv)." > "dist/${BUNDLE}/REQUIREMENTS.txt"
           cp -r linux-desktop/assets "dist/${BUNDLE}/"
           tar -C dist -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
           cp "dist/${BUNDLE}.tar.gz" "dist/moviebox-desktop-amd64.tar.gz"
@@ -140,17 +141,24 @@ jobs:
           rustup default stable
           rustc --version
 
+      - name: Enable MSVC tools (lib.exe)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Fetch libmpv dev files (dll + MSVC import lib)
+        shell: pwsh
+        run: .\windows-desktop\fetch-libmpv.ps1
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
-          shared-key: release-windows
+          shared-key: release-windows-mpv
 
       - name: Run native desktop Rust tests (Windows)
         if: github.event_name == 'push' || inputs.run_tests
         shell: pwsh
         working-directory: desktop
-        run: cargo test
+        run: cargo test --features embedded-player
 
       - name: Build native moviebox-desktop.exe
         shell: pwsh
@@ -175,7 +183,7 @@ jobs:
         run: |
           $bundle = "dist\Moviebox-Desktop-$env:VERSION-windows-x64"
           New-Item -ItemType Directory -Path $bundle -Force | Out-Null
-          Copy-Item "windows-desktop\bin\moviebox-desktop.exe" "$bundle\"
+          Copy-Item "windows-desktop\bin\moviebox-desktop.exe", "windows-desktop\bin\libmpv-2.dll" "$bundle\"
           Copy-Item "LICENSE", "README.md" "$bundle\"
           Compress-Archive -Path "$bundle\*" -DestinationPath "dist\moviebox-desktop-windows-x64-portable.zip" -Force
           Remove-Item -Recurse -Force $bundle

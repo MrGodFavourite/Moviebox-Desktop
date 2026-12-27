@@ -9,6 +9,9 @@ use eframe::egui;
 use egui::{Key, Modifiers, ViewportCommand};
 use moviebox_tui::providers::models::{MediaDetails, MediaType, ProviderKind, ProviderMediaId};
 
+mod embedded_ui;
+
+use crate::embedded::EmbeddedPlayer;
 use crate::engine::{EngineBridge, EngineCommand, EngineEvent};
 use crate::media::images::ImageCache;
 use crate::prefs::DesktopPrefs;
@@ -43,6 +46,11 @@ pub struct MovieBoxApp {
     /// A player launch is in progress; further Play requests are ignored.
     play_pending: bool,
     last_play: Option<Instant>,
+    /// In-app Live TV player (only `Some` when built with `embedded-player` and libmpv started).
+    embedded: Option<EmbeddedPlayer>,
+    embed: Option<embedded_ui::EmbedSession>,
+    /// Bumped on every embedded resolve request so stale replies are ignored.
+    embed_seq: u64,
 }
 
 const SYNC_EVERY: Duration = Duration::from_secs(15);
@@ -62,6 +70,13 @@ impl MovieBoxApp {
         );
         let images = ImageCache::new(runtime);
         let engine = EngineBridge::start(cc.egui_ctx.clone());
+        let embedded = match EmbeddedPlayer::create(cc.get_proc_address, &cc.egui_ctx) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log::info!("embedded player unavailable, using external players: {e}");
+                None
+            }
+        };
 
         state.home.loading = true;
 
@@ -77,6 +92,9 @@ impl MovieBoxApp {
             last_sync: Instant::now(),
             play_pending: false,
             last_play: None,
+            embedded,
+            embed: None,
+            embed_seq: 0,
         };
 
         let req = app.new_home_req();
@@ -326,6 +344,12 @@ impl MovieBoxApp {
                             self.state.show_toast(err);
                         }
                     }
+                }
+                EngineEvent::LiveStreamResolved { seq, url, .. } => {
+                    self.on_live_stream_resolved(seq, url);
+                }
+                EngineEvent::LiveStreamFailed { seq, error } => {
+                    self.on_live_stream_failed(seq, error);
                 }
                 EngineEvent::DownloadProgress(msg) => {
                     self.state.download_status = Some(msg);
@@ -976,6 +1000,10 @@ impl MovieBoxApp {
                 });
             }
             UiIntent::PlayLiveChannel(channel) => {
+                if self.embedded_enabled() {
+                    self.start_embedded(channel);
+                    return;
+                }
                 if self.state.prefs.player_id().trim().eq_ignore_ascii_case("ask") {
                     self.state.modals.pending_playback =
                         Some(crate::state::settings::PendingPlayback::LiveChannel(channel));
@@ -1240,9 +1268,14 @@ impl eframe::App for MovieBoxApp {
         }
         ctx.request_repaint_after(SYNC_EVERY);
 
-        let kb_intent = self.handle_keyboard(ctx);
-        if !matches!(kb_intent, UiIntent::None) {
-            self.apply_intent(ctx, kb_intent);
+        self.tick_embedded(ctx);
+        if self.embed.is_some() {
+            self.handle_embedded_keys(ctx);
+        } else {
+            let kb_intent = self.handle_keyboard(ctx);
+            if !matches!(kb_intent, UiIntent::None) {
+                self.apply_intent(ctx, kb_intent);
+            }
         }
 
         let mut ui_intent = UiIntent::None;
@@ -1250,6 +1283,10 @@ impl eframe::App for MovieBoxApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_BLACK))
             .show(ctx, |ui| {
+                if self.embed.is_some() {
+                    self.render_embedded(ui);
+                    return;
+                }
                 let avail = ui.available_rect_before_wrap();
                 let canvas = Canvas::fit(avail);
 

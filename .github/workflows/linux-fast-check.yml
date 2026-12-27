@@ -41,18 +41,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
-          shared-key: linux-fast-check
+          shared-key: linux-fast-check-mpv
 
       - name: Install Linux GUI headers and mold linker
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            mold libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+            mold libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libmpv-dev
 
       - name: Run Rust tests (optional)
         if: ${{ inputs.run_tests }}
         working-directory: desktop
-        run: cargo test
+        run: cargo test --features embedded-player
 
       - name: Fast build native moviebox-desktop (Linux non-AVX x86_64)
         env:
@@ -63,7 +63,7 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64 -C link-arg=-fuse-ld=mold"
         run: |
           cd desktop
-          cargo build --release --target x86_64-unknown-linux-gnu
+          cargo build --release --target x86_64-unknown-linux-gnu --features embedded-player
           cd ..
           mkdir -p linux-desktop/bin
           cp -f desktop/target/x86_64-unknown-linux-gnu/release/moviebox-desktop linux-desktop/bin/moviebox-desktop
