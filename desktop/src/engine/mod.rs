@@ -320,7 +320,7 @@ async fn resolve_live_stream(
     proxy_slot: &Arc<tokio::sync::Mutex<Option<LiveTvProxy>>>,
 ) -> Result<(String, LiveChannel), String> {
     let mut ch = channel.clone();
-    let ext_hint = crate::livetv::proxy::prepare_channel_for_playback(&mut ch).await;
+    let ext_hint = crate::livetv::proxy::prepare_channel_for_playback(&mut ch, attempt).await;
     // Route all HTTP(S) channels through the local proxy by default (v4.0.6), but if a plain
     // channel (not requiring proxy/DRM/headers/DoH) failed twice, allow direct playback on
     // attempt 3 as a last-resort fallback.
