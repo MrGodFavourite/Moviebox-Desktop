@@ -1,22 +1,108 @@
-//! Home screen renderer matching overview-new.png & MovieBox-Tv Screens.kt
-//! on the 2576x1449 letterboxed canvas, with desktop key hints and full mouse support.
+//! High-density, mouse-first desktop Home browse screen:
+//! shared 56px top nav bar, filter & sort toolbar, 4-column 16:9 Continue Watching grid,
+//! 6-column 2:3 Trending / Library poster grid, and compact 28px footer.
 
-use egui::{Align2, Context, CursorIcon, Painter, Pos2, Rect, Ui, Vec2};
+use egui::{Align2, Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use moviebox_tui::providers::models::{MediaType, ProviderKind};
 
 use crate::media::images::ImageCache;
-use crate::state::home::{
-    HomeRow, TOP_FAVORITES, TOP_LIVE_TV, TOP_PROVIDER, TOP_SEARCH, TOP_SETTINGS,
-};
-use crate::state::settings::ActiveModal;
+use crate::state::home::{HomeCard, HomeRow, RowKind};
 use crate::state::{AppState, UiIntent};
-use crate::ui::canvas::{Canvas, DESIGN_W};
+use crate::ui::canvas::Canvas;
 use crate::ui::icons;
 use crate::ui::theme;
+use crate::ui::topbar::{self, TOPBAR_H};
 
-const CARD_W: f32 = 344.0;
-const CARD_H: f32 = 492.0;
-const CARD_GAP: f32 = 50.0;
-const ROW_LEFT_X: f32 = 130.0;
+const TOOLBAR_H: f32 = 44.0;
+const FOOTER_H: f32 = 28.0;
+const PAGE_MARGIN: f32 = 24.0;
+const GRID_GUTTER: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HomeFilter {
+    #[default]
+    AllMedia,
+    Movies,
+    Series,
+    Anime,
+    UhdHdr,
+}
+
+impl HomeFilter {
+    const ALL: [Self; 5] = [
+        Self::AllMedia,
+        Self::Movies,
+        Self::Series,
+        Self::Anime,
+        Self::UhdHdr,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AllMedia => "All Media",
+            Self::Movies => "Movies",
+            Self::Series => "Series",
+            Self::Anime => "Anime",
+            Self::UhdHdr => "4K HDR",
+        }
+    }
+
+    fn matches(self, card: &HomeCard) -> bool {
+        match self {
+            Self::AllMedia => true,
+            Self::Movies => card.media_type == MediaType::Movie,
+            Self::Series => card.media_type == MediaType::Series,
+            Self::Anime => {
+                let lower = card.title.to_ascii_lowercase();
+                card.provider == ProviderKind::Dramachi
+                    || lower.contains("anime")
+                    || lower.contains("shingeki")
+                    || lower.contains("jujutsu")
+                    || lower.contains("naruto")
+                    || lower.contains("one piece")
+                    || lower.contains("bleach")
+                    || lower.contains("demon slayer")
+            }
+            Self::UhdHdr => {
+                let lower = card.title.to_ascii_lowercase();
+                card.provider == ProviderKind::FourKHdHub
+                    || lower.contains("4k")
+                    || lower.contains("2160")
+                    || lower.contains("hdr")
+                    || lower.contains("uhd")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HomeSort {
+    #[default]
+    Trending,
+    Rating,
+    Newest,
+    Title,
+}
+
+impl HomeSort {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Trending => "Trending",
+            Self::Rating => "Rating",
+            Self::Newest => "Newest",
+            Self::Title => "Title A–Z",
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Trending => Self::Rating,
+            Self::Rating => Self::Newest,
+            Self::Newest => Self::Title,
+            Self::Title => Self::Trending,
+        }
+    }
+}
 
 pub fn render(
     ui: &mut Ui,
@@ -24,585 +110,775 @@ pub fn render(
     state: &mut AppState,
     images: &mut ImageCache,
 ) -> UiIntent {
-    let ctx = &ui.ctx().clone();
-    let painter = &ui.painter().clone();
-    // Home reads the raw pointer, so it must ignore it while an overlay is open.
-    let blocked = state.menu.open || state.modals.active != ActiveModal::None;
-    let pointer_pos = ctx.input(|i| i.pointer.hover_pos()).filter(|_| !blocked);
-    let clicked_pos = ctx.input(|i| {
-        if i.pointer.primary_clicked() && !blocked {
-            i.pointer.interact_pos()
-        } else {
-            None
-        }
-    });
-
-    let mut hovered_interactive = false;
     let mut intent = UiIntent::None;
+    let mut hovered_interactive = false;
     let kb_nav = state.keyboard_nav;
 
-    // --- Top bar: MOVIEBOX logo + cyan dot ---
-    painter.text(
-        canvas.pos(130.0, 170.0),
-        Align2::LEFT_CENTER,
-        "MOVIEBOX",
-        theme::font_bold(canvas.s(46.0)),
-        theme::TEXT_WHITE,
-    );
-    painter.circle_filled(canvas.pos(397.0, 153.0), canvas.s(7.0), theme::FOCUS_CYAN);
+    ui.painter()
+        .rect_filled(canvas.bounds, egui::CornerRadius::ZERO, theme::SURFACE);
 
-    // --- Top bar: Centered search pill ---
-    let search_rect = canvas.rect(791.0, 134.0, 625.0, 73.0);
-    let search_hovered = pointer_pos.is_some_and(|p| search_rect.contains(p));
-    let search_kb = kb_nav && state.home.focused_row.is_none() && state.home.top_focus == TOP_SEARCH;
-    if search_hovered {
-        hovered_interactive = true;
+    // --- 1. Shared 56px Top Navigation Bar ---
+    let (tb_intent, tb_hover) = topbar::render(ui, canvas, state);
+    if !matches!(tb_intent, UiIntent::None) {
+        intent = tb_intent;
     }
-    canvas.draw_panel(
-        painter,
-        search_rect,
-        37.0,
-        if search_hovered { theme::CHIP } else { theme::PILL_BG },
-        Some((
-            if search_kb { 3.0 } else if search_hovered { 1.5 } else { 1.0 },
-            if search_kb {
-                theme::FOCUS_CYAN
-            } else if search_hovered {
-                theme::LINE_HOVER
-            } else {
-                theme::LINE
-            },
-        )),
+    hovered_interactive |= tb_hover;
+
+    // Read persisted Home filter & sort state from egui memory
+    let filter_id = Id::new("mb_home_filter");
+    let sort_id = Id::new("mb_home_sort");
+    let mut active_filter = ui
+        .ctx()
+        .data(|d| d.get_temp::<HomeFilter>(filter_id))
+        .unwrap_or_default();
+    let mut active_sort = ui
+        .ctx()
+        .data(|d| d.get_temp::<HomeSort>(sort_id))
+        .unwrap_or_default();
+
+    let raw_rows = state.home.visible_rows();
+    let filtered_rows: Vec<(usize, HomeRow)> = raw_rows
+        .into_iter()
+        .enumerate()
+        .map(|(row_idx, mut row)| {
+            row.cards.retain(|c| active_filter.matches(c));
+            if row.kind != RowKind::ContinueWatching {
+                sort_cards(&mut row.cards, active_sort);
+            }
+            (row_idx, row)
+        })
+        .collect();
+
+    let total_titles: usize = filtered_rows.iter().map(|(_, r)| r.cards.len()).sum();
+
+    // --- 2. Filter & Sort Toolbar (44px) ---
+    let toolbar_rect = Rect::from_min_size(
+        Pos2::new(canvas.bounds.min.x, canvas.bounds.min.y + TOPBAR_H),
+        Vec2::new(canvas.width(), TOOLBAR_H),
     );
-    icons::draw_search(
-        painter,
-        canvas.pos(836.0, 170.5),
-        canvas.s(30.0),
-        theme::TEXT_MUTED,
-    );
-    let search_placeholder = if state.home.query.trim().is_empty() {
-        "Search movies, series & anime..."
-    } else {
-        state.home.query.as_str()
-    };
-    canvas.draw_text_ellipsis(
-        painter,
-        canvas.pos(869.0, 170.5),
-        Align2::LEFT_CENTER,
-        search_placeholder,
-        theme::font_regular(canvas.s(29.0)),
-        if state.home.query.trim().is_empty() {
-            theme::TEXT_MUTED
-        } else {
-            theme::TEXT_WHITE
-        },
-        525.0,
-    );
-    if clicked_pos.is_some_and(|p| search_rect.contains(p)) {
-        state.home.focused_row = None;
-        state.home.top_focus = TOP_SEARCH;
-        intent = UiIntent::OpenQuickMenu;
+    {
+        let p = ui.painter();
+        p.rect_filled(
+            toolbar_rect,
+            egui::CornerRadius::ZERO,
+            theme::SURFACE_CONTAINER_LOW,
+        );
+        p.line_segment(
+            [toolbar_rect.left_bottom(), toolbar_rect.right_bottom()],
+            Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        );
     }
 
-    // --- Top bar: Provider / Live TV / Favorites / Settings tabs ---
-    let tabs_container = canvas.rect(1735.0, 134.0, 711.0, 73.0);
-    canvas.draw_panel(
-        painter,
-        tabs_container,
-        37.0,
-        theme::PILL_BG,
-        Some((2.0, theme::LINE)),
-    );
-
-    let tab_specs: [(usize, String, f32, f32); 4] = [
-        (
-            TOP_PROVIDER,
-            state.active_provider.label().to_string(),
-            1741.0,
-            184.0,
-        ),
-        (TOP_LIVE_TV, "Live TV".to_string(), 1931.0, 166.0),
-        (TOP_FAVORITES, "Favorites".to_string(), 2103.0, 166.0),
-        (TOP_SETTINGS, "Settings".to_string(), 2275.0, 165.0),
-    ];
-
-    for (top_idx, label, x, w) in tab_specs {
-        let rect = canvas.rect(x, 140.0, w, 61.0);
-        let hovered = pointer_pos.is_some_and(|p| rect.contains(p));
-        let kb_focused =
-            kb_nav && state.home.focused_row.is_none() && state.home.top_focus == top_idx;
-        let is_provider = top_idx == TOP_PROVIDER;
-        if hovered {
+    let cy = toolbar_rect.center().y;
+    let mut px = toolbar_rect.min.x + PAGE_MARGIN;
+    let pill_font = theme::font_medium(12.5);
+    for filter in HomeFilter::ALL {
+        let label = filter.label();
+        let tw = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), pill_font.clone(), theme::ON_SURFACE)
+            .size()
+            .x;
+        let w = tw + 24.0;
+        let rect = Rect::from_min_size(Pos2::new(px, cy - 13.0), Vec2::new(w, 26.0));
+        let resp = ui.interact(rect, ui.id().with(("home_filter", filter as u8)), Sense::click());
+        if resp.hovered() {
             hovered_interactive = true;
         }
-        let fill = if is_provider || hovered || kb_focused {
-            theme::TAB_ACTIVE
+        let active = filter == active_filter;
+        let fill = if active || resp.hovered() {
+            theme::SURFACE_CONTAINER_HIGH
         } else {
-            egui::Color32::TRANSPARENT
+            theme::SURFACE_CONTAINER
         };
-        let stroke = if kb_focused {
-            Some((2.5, theme::FOCUS_CYAN))
-        } else if hovered {
-            Some((1.0, theme::LINE_HOVER))
+        let stroke = if active {
+            Some((1.0, theme::PRIMARY))
+        } else if resp.hovered() {
+            Some((1.0, theme::OUTLINE))
         } else {
-            None
+            Some((1.0, theme::OUTLINE_VARIANT))
         };
-        canvas.draw_panel(painter, rect, 32.0, fill, stroke);
-        canvas.draw_text_ellipsis(
-            painter,
+        let p = ui.painter();
+        canvas.draw_panel(p, rect, theme::RADIUS_PILL, fill, stroke);
+        p.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            &label,
-            theme::font_medium(canvas.s(28.0)),
-            if is_provider || hovered || kb_focused {
-                theme::TEXT_WHITE
+            label,
+            pill_font.clone(),
+            if active {
+                theme::PRIMARY
+            } else if resp.hovered() {
+                theme::ON_SURFACE
             } else {
-                theme::TEXT_MUTED
+                theme::ON_SURFACE_VARIANT
             },
-            w - 20.0,
         );
-        if clicked_pos.is_some_and(|p| rect.contains(p)) {
-            state.home.focused_row = None;
-            state.home.top_focus = top_idx;
-            intent = match top_idx {
-                TOP_PROVIDER => UiIntent::SwitchProvider(state.next_provider()),
-                TOP_LIVE_TV => UiIntent::OpenLiveTv,
-                TOP_FAVORITES => UiIntent::OpenFavorites,
-                TOP_SETTINGS => UiIntent::OpenModal(ActiveModal::Settings),
-                _ => UiIntent::None,
-            };
+        if resp.clicked() {
+            active_filter = filter;
+            ui.ctx().data_mut(|d| d.insert_temp(filter_id, active_filter));
         }
+        px += w + 8.0;
     }
 
-    // --- Mouse wheel scrolling (vertical switches rows; horizontal / Shift+wheel scrolls cards) ---
-    if !blocked {
-        let (scroll_delta, shift_held) = ctx.input(|i| (i.raw_scroll_delta, i.modifiers.shift));
-        if scroll_delta.x.abs() > 0.5 {
-            if state.home.focused_row.is_none() && !state.home.visible_rows().is_empty() {
-                state.home.move_down();
-            }
-            if scroll_delta.x < 0.0 {
-                state.home.move_right();
+    // Right side of toolbar: Sort button + total title count
+    let sort_label = format!("Sort: {}", active_sort.label());
+    let sort_font = theme::font_medium(12.5);
+    let sort_w = ui
+        .painter()
+        .layout_no_wrap(sort_label.clone(), sort_font.clone(), theme::ON_SURFACE)
+        .size()
+        .x
+        + 24.0;
+    let sort_rect = Rect::from_min_size(
+        Pos2::new(toolbar_rect.max.x - PAGE_MARGIN - sort_w, cy - 13.0),
+        Vec2::new(sort_w, 26.0),
+    );
+    let sort_resp = ui.interact(sort_rect, ui.id().with("home_sort_btn"), Sense::click());
+    if sort_resp.hovered() {
+        hovered_interactive = true;
+    }
+    {
+        let p = ui.painter();
+        canvas.draw_panel(
+            p,
+            sort_rect,
+            theme::RADIUS_CONTROL,
+            if sort_resp.hovered() {
+                theme::SURFACE_CONTAINER_HIGH
             } else {
-                state.home.move_left();
-            }
-        } else if scroll_delta.y.abs() > 0.5 {
-            if shift_held {
-                if state.home.focused_row.is_none() && !state.home.visible_rows().is_empty() {
-                    state.home.move_down();
-                }
-                if scroll_delta.y < 0.0 {
-                    state.home.move_right();
+                theme::SURFACE_CONTAINER
+            },
+            Some((
+                1.0,
+                if sort_resp.hovered() {
+                    theme::OUTLINE
                 } else {
-                    state.home.move_left();
-                }
-            } else if scroll_delta.y < 0.0 {
-                state.home.move_down();
-            } else {
-                state.home.move_up();
-            }
-        }
-    }
-
-    // --- Poster rows ---
-    let rows = state.home.visible_rows();
-    if rows.is_empty() {
-        let msg = state
-            .home
-            .error
-            .as_deref()
-            .unwrap_or(if state.home.loading {
-                "Loading…"
-            } else {
-                "Press M or / to search for a movie or series."
-            });
-        canvas.draw_text_ellipsis(
-            painter,
-            canvas.pos(130.0, 320.0),
-            Align2::LEFT_CENTER,
-            msg,
-            theme::font_regular(canvas.s(34.0)),
-            theme::TEXT_MUTED,
-            2300.0,
+                    theme::OUTLINE_VARIANT
+                },
+            )),
         );
-    } else {
-        let active_row = state.home.focused_row.unwrap_or(0).min(rows.len() - 1);
-        // Always place the focused row in slot 0 (y=279, fully visible) and peek the
-        // next row below in slot 1 (y=925), so scrolling or pressing Down brings lower
-        // poster rows fully above the bottom bar instead of leaving them clipped.
-        let first_visible = active_row;
-        let slot_ys = [279.0_f32, 925.0_f32];
+        p.text(
+            sort_rect.center(),
+            Align2::CENTER_CENTER,
+            &sort_label,
+            sort_font,
+            if sort_resp.hovered() {
+                theme::ON_SURFACE
+            } else {
+                theme::ON_SURFACE_VARIANT
+            },
+        );
 
-        for (slot_idx, &row_y) in slot_ys.iter().enumerate() {
-            let row_idx = first_visible + slot_idx;
-            let Some(row) = rows.get(row_idx) else {
-                break;
-            };
-            let is_row_focused = kb_nav && state.home.focused_row == Some(row_idx);
-            let row_intent = draw_poster_row(
-                ctx,
-                painter,
-                canvas,
-                row,
-                row_idx,
-                row_y,
-                is_row_focused,
-                pointer_pos,
-                clicked_pos,
-                state,
-                images,
-                &mut hovered_interactive,
-            );
-            if !matches!(row_intent, UiIntent::None) {
-                intent = row_intent;
-            }
-        }
+        let count_text = format!("{total_titles} titles");
+        p.text(
+            Pos2::new(sort_rect.min.x - 14.0, cy),
+            Align2::RIGHT_CENTER,
+            &count_text,
+            theme::font_mono(12.0),
+            theme::OUTLINE,
+        );
+    }
+    if sort_resp.clicked() {
+        active_sort = active_sort.next();
+        ui.ctx().data_mut(|d| d.insert_temp(sort_id, active_sort));
     }
 
-    // --- Bottom info & desktop key-hints bar ---
-    draw_bottom_bar(painter, canvas, state);
+    // --- 3. Fluid Vertical Scrollable Content Area ---
+    let body_rect = Rect::from_min_max(
+        Pos2::new(canvas.bounds.min.x, toolbar_rect.max.y),
+        Pos2::new(canvas.bounds.max.x, canvas.bounds.max.y - FOOTER_H),
+    );
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("home_main_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let inner_w = (body_rect.width() - PAGE_MARGIN * 2.0 - 12.0).max(320.0);
+                ui.add_space(20.0);
+
+                let has_any_cards = filtered_rows.iter().any(|(_, r)| !r.cards.is_empty());
+                if !has_any_cards {
+                    ui.horizontal(|ui| {
+                        ui.add_space(PAGE_MARGIN);
+                        ui.vertical(|ui| {
+                            let msg = state.home.error.as_deref().unwrap_or(
+                                if state.home.loading {
+                                    "Loading catalog…"
+                                } else if active_filter != HomeFilter::AllMedia {
+                                    "No titles match the selected filter."
+                                } else {
+                                    "Press / or M to search for a movie or series."
+                                },
+                            );
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .font(theme::font_regular(15.0))
+                                    .color(theme::ON_SURFACE_VARIANT),
+                            );
+                            if active_filter != HomeFilter::AllMedia {
+                                ui.add_space(10.0);
+                                let reset = egui::Button::new(
+                                    egui::RichText::new("Reset Filter")
+                                        .font(theme::font_medium(13.0))
+                                        .color(theme::ON_PRIMARY),
+                                )
+                                .fill(theme::PRIMARY)
+                                .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
+                                if ui.add(reset).clicked() {
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(filter_id, HomeFilter::AllMedia));
+                                }
+                            }
+                        });
+                    });
+                    return;
+                }
+
+                for (row_idx, row) in &filtered_rows {
+                    if row.cards.is_empty() {
+                        continue;
+                    }
+                    let row_focused = kb_nav && state.home.focused_row == Some(*row_idx);
+                    let selected_col = state.home.col_for(row.kind, row.cards.len());
+
+                    // Section header
+                    ui.horizontal(|ui| {
+                        ui.add_space(PAGE_MARGIN);
+                        ui.label(
+                            egui::RichText::new(&row.title)
+                                .font(theme::font_bold(20.0))
+                                .color(theme::ON_SURFACE),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!("{}", row.cards.len()))
+                                .font(theme::font_mono(12.0))
+                                .color(theme::OUTLINE),
+                        );
+                    });
+                    ui.add_space(12.0);
+
+                    if row.kind == RowKind::ContinueWatching {
+                        let cols = Canvas::responsive_cols(inner_w, 260.0, GRID_GUTTER, 2, 4);
+                        let card_w =
+                            ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+                        let thumb_h = (card_w * 9.0 / 16.0).round();
+                        let card_h = thumb_h + 56.0;
+
+                        for (chunk_idx, chunk) in row.cards.chunks(cols).enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(PAGE_MARGIN);
+                                ui.spacing_mut().item_spacing.x = GRID_GUTTER;
+                                for (c_idx, card) in chunk.iter().enumerate() {
+                                    let idx = chunk_idx * cols + c_idx;
+                                    let is_kb = row_focused && idx == selected_col;
+                                    let (clicked, hov) = draw_continue_card(
+                                        ui, canvas, card, card_w, thumb_h, card_h, is_kb, images,
+                                        idx,
+                                    );
+                                    hovered_interactive |= hov;
+                                    if clicked {
+                                        state.home.select_card(*row_idx, row.kind, idx);
+                                        intent = UiIntent::OpenCard(card.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(GRID_GUTTER);
+                        }
+                    } else {
+                        let cols = Canvas::responsive_cols(inner_w, 175.0, GRID_GUTTER, 3, 6);
+                        let card_w =
+                            ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32).max(130.0);
+                        let poster_h = (card_w * 1.5).round();
+                        let card_h = poster_h + 46.0;
+
+                        for (chunk_idx, chunk) in row.cards.chunks(cols).enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(PAGE_MARGIN);
+                                ui.spacing_mut().item_spacing.x = GRID_GUTTER;
+                                for (c_idx, card) in chunk.iter().enumerate() {
+                                    let idx = chunk_idx * cols + c_idx;
+                                    let is_kb = row_focused && idx == selected_col;
+                                    let (clicked, hov) = draw_poster_card(
+                                        ui, canvas, card, card_w, poster_h, card_h, is_kb, images,
+                                        *row_idx, idx,
+                                    );
+                                    hovered_interactive |= hov;
+                                    if clicked {
+                                        state.home.select_card(*row_idx, row.kind, idx);
+                                        intent = UiIntent::OpenCard(card.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(GRID_GUTTER);
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                }
+
+                ui.add_space(16.0);
+            });
+    });
+
+    // --- 4. Compact 28px Footer ---
+    draw_footer(ui, canvas, state);
 
     if hovered_interactive {
-        ctx.set_cursor_icon(CursorIcon::PointingHand);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     intent
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_poster_row(
-    ctx: &Context,
-    painter: &Painter,
+fn draw_continue_card(
+    ui: &mut Ui,
     canvas: &Canvas,
-    row: &HomeRow,
-    row_idx: usize,
-    y: f32,
-    row_focused: bool,
-    pointer_pos: Option<Pos2>,
-    clicked_pos: Option<Pos2>,
-    state: &mut AppState,
+    card: &HomeCard,
+    card_w: f32,
+    thumb_h: f32,
+    card_h: f32,
+    kb_focused: bool,
     images: &mut ImageCache,
-    hovered_interactive: &mut bool,
-) -> UiIntent {
-    let mut intent = UiIntent::None;
+    idx: usize,
+) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    let hovered = resp.hovered();
 
+    let play_rect = Rect::from_min_size(
+        Pos2::new(rect.max.x - 40.0, rect.min.y + thumb_h + 13.0),
+        Vec2::splat(30.0),
+    );
+    let play_resp = ui.interact(play_rect, ui.id().with(("cw_play", idx)), Sense::click());
+    let any_hover = hovered || play_resp.hovered();
+
+    let p = ui.painter();
+    let bg = if any_hover {
+        theme::SURFACE_CONTAINER_HIGH
+    } else {
+        theme::SURFACE_CONTAINER
+    };
+    let border = if kb_focused {
+        Some((2.0, theme::PRIMARY_BRIGHT))
+    } else if any_hover {
+        Some((1.0, theme::OUTLINE))
+    } else {
+        Some((1.0, theme::OUTLINE_VARIANT))
+    };
+    canvas.draw_panel(p, rect, theme::RADIUS_CARD, bg, border);
+
+    // 16:9 thumbnail
+    let thumb_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
+        Vec2::new(card_w - 2.0, thumb_h - 1.0),
+    );
+    let tex = card
+        .poster_url
+        .as_deref()
+        .filter(|_| ui.is_rect_visible(rect))
+        .and_then(|u| images.get_or_request(ui.ctx(), u));
+    if let Some(tex) = tex {
+        canvas.draw_image_cover(p, &tex, thumb_rect, theme::RADIUS_CONTROL);
+    } else {
+        canvas.draw_panel(
+            p,
+            thumb_rect,
+            theme::RADIUS_CONTROL,
+            theme::SURFACE_CONTAINER_LOWEST,
+            None,
+        );
+        canvas.draw_text_ellipsis(
+            p,
+            thumb_rect.center(),
+            Align2::CENTER_CENTER,
+            &card.title,
+            theme::font_medium(13.0),
+            theme::OUTLINE,
+            thumb_rect.width() - 20.0,
+        );
+    }
+
+    // Remaining-time badge (bottom-right of thumbnail)
+    if let Some(rem) = remaining_label(card) {
+        let badge_font = theme::font_mono(11.0);
+        let bw = p
+            .layout_no_wrap(rem.clone(), badge_font.clone(), theme::ON_SURFACE)
+            .size()
+            .x
+            + 12.0;
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(thumb_rect.max.x - bw - 8.0, thumb_rect.max.y - 26.0),
+            Vec2::new(bw, 18.0),
+        );
+        canvas.draw_panel(
+            p,
+            badge_rect,
+            theme::RADIUS_BADGE,
+            theme::BADGE_BG,
+            Some((1.0, theme::OUTLINE_VARIANT)),
+        );
+        p.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            &rem,
+            badge_font,
+            theme::ON_SURFACE,
+        );
+    }
+
+    // Bottom progress bar along thumbnail edge
+    let pct = card.progress.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    let track = Rect::from_min_size(
+        Pos2::new(thumb_rect.min.x, thumb_rect.max.y - 3.0),
+        Vec2::new(thumb_rect.width(), 3.0),
+    );
+    p.rect_filled(track, egui::CornerRadius::ZERO, theme::SURFACE_CONTAINER_HIGHEST);
+    if pct > 0.0 {
+        let fill = Rect::from_min_size(track.min, Vec2::new((track.width() * pct).max(4.0), 3.0));
+        p.rect_filled(fill, egui::CornerRadius::ZERO, theme::PRIMARY_BRIGHT);
+    }
+
+    // Title + quality/episode subtitle
+    let text_w = (card_w - 60.0).max(60.0);
     canvas.draw_text_ellipsis(
-        painter,
-        canvas.pos(ROW_LEFT_X, y + 20.0),
+        p,
+        Pos2::new(rect.min.x + 12.0, rect.min.y + thumb_h + 18.0),
         Align2::LEFT_CENTER,
-        &row.title,
-        theme::font_bold(canvas.s(40.0)),
-        theme::TEXT_WHITE,
-        2300.0,
+        &card.title,
+        theme::font_medium(13.5),
+        theme::ON_SURFACE,
+        text_w,
+    );
+    let sub = format!("{} · {}", card.media_label(), card.provider.label());
+    canvas.draw_text_ellipsis(
+        p,
+        Pos2::new(rect.min.x + 12.0, rect.min.y + thumb_h + 38.0),
+        Align2::LEFT_CENTER,
+        &sub,
+        theme::font_regular(11.5),
+        theme::OUTLINE,
+        text_w,
     );
 
-    if row.cards.is_empty() {
-        return intent;
-    }
+    // Inline Play icon button on right
+    let play_bg = if play_resp.hovered() {
+        theme::PRIMARY_BRIGHT
+    } else if any_hover {
+        theme::PRIMARY
+    } else {
+        theme::SURFACE_CONTAINER_HIGH
+    };
+    let play_fg = if any_hover {
+        theme::ON_PRIMARY
+    } else {
+        theme::PRIMARY
+    };
+    canvas.draw_panel(p, play_rect, theme::RADIUS_CONTROL, play_bg, None);
+    icons::draw_play(p, play_rect.center(), 13.0, play_fg);
 
-    let selected = state.home.col_for(row.kind, row.cards.len());
-    let stride = CARD_W + CARD_GAP;
-    let first_card_idx = selected.saturating_sub(1);
-    let scroll_x = (first_card_idx as f32) * stride;
-
-    // Clip posters strictly to the horizontal row viewport (never overlapping bottom bar at y=1385).
-    let clip_h = (1385.0 - (y + 52.0)).clamp(0.0, 560.0);
-    let clip_rect = canvas.rect(0.0, y + 52.0, DESIGN_W, clip_h);
-    let row_painter = painter.with_clip_rect(clip_rect);
-
-    // Draw unfocused cards first, then the focused card on top so its 1.08x scale overlaps cleanly.
-    let mut deferred_focused: Option<(usize, f32)> = None;
-
-    for (i, card) in row.cards.iter().enumerate() {
-        let card_x = ROW_LEFT_X + (i as f32) * stride - scroll_x;
-        if card_x + CARD_W < -60.0 || card_x > DESIGN_W + 60.0 {
-            continue;
-        }
-        let is_focused = row_focused && i == selected;
-        if is_focused {
-            deferred_focused = Some((i, card_x));
-            continue;
-        }
-        let card_rect = canvas.rect(card_x, y + 84.0, CARD_W, CARD_H);
-        let hovered = pointer_pos.is_some_and(|p| card_rect.contains(p) && clip_rect.contains(p));
-        if hovered {
-            *hovered_interactive = true;
-        }
-        draw_poster_card(
-            ctx,
-            &row_painter,
-            canvas,
-            card,
-            card_rect,
-            false,
-            hovered,
-            images,
-        );
-        if clicked_pos.is_some_and(|p| card_rect.contains(p) && clip_rect.contains(p)) {
-            state.home.select_card(row_idx, row.kind, i);
-            intent = UiIntent::OpenCard(card.clone());
-        }
-    }
-
-    if let Some((i, card_x)) = deferred_focused {
-        if let Some(card) = row.cards.get(i) {
-            let scaled_w = CARD_W * 1.08;
-            let scaled_h = CARD_H * 1.08;
-            let dx = (scaled_w - CARD_W) * 0.5;
-            let dy = (scaled_h - CARD_H) * 0.5;
-            let card_rect = canvas.rect(card_x - dx, y + 84.0 - dy, scaled_w, scaled_h);
-            let hovered =
-                pointer_pos.is_some_and(|p| card_rect.contains(p) && clip_rect.contains(p));
-            if hovered {
-                *hovered_interactive = true;
-            }
-            draw_poster_card(
-                ctx,
-                &row_painter,
-                canvas,
-                card,
-                card_rect,
-                true,
-                hovered,
-                images,
-            );
-            if clicked_pos.is_some_and(|p| card_rect.contains(p) && clip_rect.contains(p)) {
-                intent = UiIntent::OpenCard(card.clone());
-            }
-        }
-    }
-
-    intent
+    (resp.clicked() || play_resp.clicked(), any_hover)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_poster_card(
-    ctx: &Context,
-    painter: &Painter,
+    ui: &mut Ui,
     canvas: &Canvas,
-    card: &crate::state::home::HomeCard,
-    rect: Rect,
-    focused: bool,
-    hovered: bool,
+    card: &HomeCard,
+    card_w: f32,
+    poster_h: f32,
+    card_h: f32,
+    kb_focused: bool,
     images: &mut ImageCache,
-) {
-    let border_w = if focused {
-        4.0
-    } else if hovered {
-        2.5
-    } else {
-        1.5
-    };
-    let border_color = if focused {
-        theme::FOCUS_CYAN
-    } else if hovered {
-        theme::TEXT_WHITE
-    } else {
-        theme::LINE
-    };
+    _row_idx: usize,
+    _idx: usize,
+) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
 
-    // Card frame background
-    canvas.draw_panel(painter, rect, 22.0, theme::PANEL_DARK, None);
+    // 2:3 Poster frame
+    let poster_rect = Rect::from_min_size(rect.min, Vec2::new(card_w, poster_h));
+    canvas.draw_panel(
+        p,
+        poster_rect,
+        theme::RADIUS_CARD,
+        theme::SURFACE_CONTAINER,
+        None,
+    );
 
-    // Inner poster rect
-    let inset = canvas.s(border_w);
-    let inner = rect.shrink(inset);
-
-    let texture = card
+    let tex = card
         .poster_url
         .as_deref()
-        .and_then(|url| images.get_or_request(ctx, url));
-
-    if let Some(tex) = texture {
-        canvas.draw_image_cover(painter, &tex, inner, 18.0);
+        .filter(|_| ui.is_rect_visible(rect))
+        .and_then(|u| images.get_or_request(ui.ctx(), u));
+    let inner = poster_rect.shrink(1.0);
+    if let Some(tex) = tex {
+        canvas.draw_image_cover(p, &tex, inner, theme::RADIUS_CARD - 1.0);
     } else {
-        canvas.draw_panel(painter, inner, 18.0, theme::PANEL, None);
+        canvas.draw_panel(
+            p,
+            inner,
+            theme::RADIUS_CARD - 1.0,
+            theme::SURFACE_CONTAINER,
+            None,
+        );
         canvas.draw_text_ellipsis(
-            painter,
+            p,
             inner.center(),
             Align2::CENTER_CENTER,
             &card.title,
-            theme::font_medium(canvas.s(28.0)),
-            theme::TEXT_MUTED,
-            CARD_W - 44.0,
+            theme::font_medium(13.0),
+            theme::OUTLINE,
+            card_w - 20.0,
         );
     }
 
-    // Outer focus/line border drawn on top of poster
+    // Hover highlights border in #8ED5FF; keyboard nav draws cyan focus ring
+    let border = if kb_focused {
+        Some((2.0, theme::PRIMARY_BRIGHT))
+    } else if hovered {
+        Some((1.5, theme::PRIMARY))
+    } else {
+        Some((1.0, theme::OUTLINE_VARIANT))
+    };
     canvas.draw_panel(
-        painter,
-        rect,
-        22.0,
-        egui::Color32::TRANSPARENT,
-        Some((border_w, border_color)),
+        p,
+        poster_rect,
+        theme::RADIUS_CARD,
+        Color32::TRANSPARENT,
+        border,
     );
 
-    // Rating badge (top-right on focused or hovered poster)
-    if focused || hovered {
-        if let Some(rating) = card.rating.as_deref() {
-            let badge_w = canvas.s(118.0);
-            let badge_h = canvas.s(44.0);
-            let pad = canvas.s(18.0);
-            let badge_rect = Rect::from_min_size(
-                Pos2::new(inner.max.x - badge_w - pad, inner.min.y + pad),
-                Vec2::new(badge_w, badge_h),
-            );
-            canvas.draw_panel(
-                painter,
-                badge_rect,
-                10.0,
-                theme::BADGE_BG,
-                Some((2.0, theme::LINE)),
-            );
-            icons::draw_star(
-                painter,
-                Pos2::new(badge_rect.min.x + canvas.s(24.0), badge_rect.center().y),
-                canvas.s(11.0),
-                theme::TEXT_WHITE,
-            );
-            painter.text(
-                Pos2::new(badge_rect.min.x + canvas.s(42.0), badge_rect.center().y),
-                Align2::LEFT_CENTER,
-                rating,
-                theme::font_bold(canvas.s(26.0)),
-                theme::TEXT_WHITE,
-            );
-        }
+    // Top-right quality badge (4K / HDR / 1080p)
+    let (badge_text, is_tertiary) = infer_quality_badge(card);
+    let badge_font = theme::font_mono(10.5);
+    let bw = p
+        .layout_no_wrap(badge_text.to_owned(), badge_font.clone(), theme::ON_SURFACE)
+        .size()
+        .x
+        + 10.0;
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(poster_rect.max.x - bw - 8.0, poster_rect.min.y + 8.0),
+        Vec2::new(bw, 18.0),
+    );
+    canvas.draw_panel(
+        p,
+        badge_rect,
+        theme::RADIUS_BADGE,
+        theme::BADGE_BG,
+        Some((
+            1.0,
+            if is_tertiary {
+                theme::TERTIARY_AMBER
+            } else {
+                theme::OUTLINE_VARIANT
+            },
+        )),
+    );
+    p.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        badge_text,
+        badge_font,
+        if is_tertiary {
+            theme::TERTIARY
+        } else {
+            theme::ON_SURFACE
+        },
+    );
+
+    // 1-line truncated title below poster
+    let title_y = poster_rect.max.y + 15.0;
+    canvas.draw_text_ellipsis(
+        p,
+        Pos2::new(rect.min.x + 2.0, title_y),
+        Align2::LEFT_CENTER,
+        &card.title,
+        theme::font_medium(13.5),
+        if hovered {
+            theme::PRIMARY
+        } else {
+            theme::ON_SURFACE
+        },
+        card_w - 4.0,
+    );
+
+    // Subtitle: Year · ★ Rating
+    let sub_y = poster_rect.max.y + 34.0;
+    let mut sub_x = rect.min.x + 2.0;
+    let sub_font = theme::font_regular(12.0);
+    if !card.year.trim().is_empty() {
+        let yr_rect = canvas.draw_text_ellipsis(
+            p,
+            Pos2::new(sub_x, sub_y),
+            Align2::LEFT_CENTER,
+            card.year.trim(),
+            sub_font.clone(),
+            theme::OUTLINE,
+            60.0,
+        );
+        sub_x = yr_rect.max.x + 6.0;
+    } else {
+        let lbl = card.media_label();
+        let lbl_rect = canvas.draw_text_ellipsis(
+            p,
+            Pos2::new(sub_x, sub_y),
+            Align2::LEFT_CENTER,
+            &lbl,
+            sub_font.clone(),
+            theme::OUTLINE,
+            64.0,
+        );
+        sub_x = lbl_rect.max.x + 6.0;
+    }
+    if let Some(rating) = card.rating.as_deref().filter(|r| !r.trim().is_empty()) {
+        p.text(
+            Pos2::new(sub_x, sub_y),
+            Align2::LEFT_CENTER,
+            "·",
+            sub_font.clone(),
+            theme::OUTLINE,
+        );
+        sub_x += 9.0;
+        icons::draw_star(p, Pos2::new(sub_x + 4.0, sub_y), 4.5, theme::TERTIARY);
+        sub_x += 12.0;
+        p.text(
+            Pos2::new(sub_x, sub_y),
+            Align2::LEFT_CENTER,
+            rating.trim(),
+            theme::font_mono(11.5),
+            theme::TERTIARY,
+        );
     }
 
-    // Continue Watching progress bar
-    if let Some(pct) = card.progress {
-        let clamped = (pct / 100.0).clamp(0.0, 1.0);
-        let pad_x = canvas.s(22.0);
-        let pad_b = canvas.s(22.0);
-        let bar_h = canvas.s(8.0);
-        let track = Rect::from_min_size(
-            Pos2::new(inner.min.x + pad_x, inner.max.y - pad_b - bar_h),
-            Vec2::new((inner.width() - pad_x * 2.0).max(4.0), bar_h),
-        );
-        canvas.draw_panel(painter, track, 4.0, theme::PROGRESS_TRACK, None);
-        if clamped > 0.0 {
-            let fill = Rect::from_min_size(
-                track.min,
-                Vec2::new((track.width() * clamped).max(bar_h), bar_h),
-            );
-            canvas.draw_panel(painter, fill, 4.0, theme::PROGRESS_FILL, None);
-        }
-    }
+    (resp.clicked(), hovered)
 }
 
-fn draw_bottom_bar(painter: &Painter, canvas: &Canvas, state: &AppState) {
-    let bar = canvas.rect(0.0, 1389.0, DESIGN_W, 60.0);
-    painter.rect_filled(bar, egui::CornerRadius::ZERO, theme::PANEL_DARK);
-    painter.line_segment(
-        [bar.left_top(), bar.right_top()],
-        egui::Stroke::new(canvas.s(1.0).max(1.0), theme::LINE),
+fn draw_footer(ui: &Ui, canvas: &Canvas, state: &AppState) {
+    let bar = Rect::from_min_size(
+        Pos2::new(canvas.bounds.min.x, canvas.bounds.max.y - FOOTER_H),
+        Vec2::new(canvas.width(), FOOTER_H),
     );
-
-    let center_y = bar.center().y;
+    let p = ui.painter();
+    p.rect_filled(bar, egui::CornerRadius::ZERO, theme::SURFACE_CONTAINER_LOW);
+    p.line_segment(
+        [bar.left_top(), bar.right_top()],
+        Stroke::new(1.0, theme::OUTLINE_VARIANT),
+    );
+    let cy = bar.center().y;
 
     if let Some(card) = state.home.focused_card() {
-        let title_rect = canvas.draw_text_ellipsis(
-            painter,
-            Pos2::new(canvas.pos(68.0, 0.0).x, center_y),
-            Align2::LEFT_CENTER,
-            &card.title,
-            theme::font_medium(canvas.s(22.0)),
-            theme::TEXT_WHITE,
-            820.0,
-        );
-
-        let mut parts: Vec<String> = Vec::with_capacity(4);
+        let mut summary = card.title.clone();
         if !card.year.trim().is_empty() {
-            parts.push(card.year.clone());
+            summary.push_str("  ·  ");
+            summary.push_str(card.year.trim());
         }
-        if let Some(dur) = card.duration.as_deref().filter(|d| !d.trim().is_empty()) {
-            parts.push(dur.to_string());
-        }
-        parts.push(card.media_label());
-
-        let meta_str = parts
-            .into_iter()
-            .map(|p| format!("  •  {p}"))
-            .collect::<String>();
-
+        summary.push_str("  ·  ");
+        summary.push_str(&card.media_label());
         canvas.draw_text_ellipsis(
-            painter,
-            Pos2::new(title_rect.max.x + canvas.s(8.0), center_y),
+            p,
+            Pos2::new(bar.min.x + PAGE_MARGIN, cy),
             Align2::LEFT_CENTER,
-            &meta_str,
-            theme::font_regular(canvas.s(20.0)),
-            theme::TEXT_MUTED,
-            640.0,
+            &summary,
+            theme::font_regular(11.5),
+            theme::ON_SURFACE_VARIANT,
+            (canvas.width() * 0.45).max(160.0),
         );
     }
 
     canvas.draw_text_ellipsis(
-        painter,
-        Pos2::new(canvas.pos(DESIGN_W - 68.0, 0.0).x, center_y),
+        p,
+        Pos2::new(bar.max.x - PAGE_MARGIN, cy),
         Align2::RIGHT_CENTER,
-        "M Menu   •   Ctrl+T Live TV   •   F11 Fullscreen",
-        theme::font_regular(canvas.s(19.0)),
-        theme::TEXT_DIM,
-        760.0,
+        "/ Search   ·   M Menu   ·   Ctrl+T Live TV   ·   F5 Reload   ·   F11 Fullscreen",
+        theme::font_mono(11.0),
+        theme::OUTLINE,
+        (canvas.width() * 0.50).max(200.0),
     );
 }
 
-/// Right-aligned row of key-cap hints. Pill widths come from the measured text, so
-/// labels never collide with their key caps or overflow the pill.
-#[allow(dead_code)]
-pub fn draw_key_hints(
-    painter: &Painter,
-    canvas: &Canvas,
-    hints: &[(&str, &str)],
-    right_edge: f32,
-    center_y: f32,
-) {
-    let key_font = theme::font_bold(canvas.s(20.0));
-    let label_font = theme::font_medium(canvas.s(24.0));
-    let measure = |text: &str, font: &egui::FontId| -> f32 {
-        painter
-            .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT_WHITE)
-            .size()
-            .x
-            / canvas.scale.max(0.01)
-    };
-
-    let pill_h = 58.0;
-    let gap = 16.0;
-    let mut right_x = right_edge;
-    for &(key, label) in hints.iter().rev() {
-        let key_w = measure(key, &key_font) + 26.0;
-        let label_w = measure(label, &label_font);
-        let pill_w = 14.0 + key_w + 14.0 + label_w + 24.0;
-        let x = right_x - pill_w;
-        let cy_design = (center_y - canvas.origin.y) / canvas.scale;
-        let pill = canvas.rect(x, cy_design - pill_h * 0.5, pill_w, pill_h);
-        canvas.draw_panel(
-            painter,
-            pill,
-            pill_h * 0.5,
-            theme::HINT_BG,
-            Some((1.5, theme::LINE)),
-        );
-
-        let key_rect = canvas.rect(x + 14.0, cy_design - 20.0, key_w, 40.0);
-        canvas.draw_panel(painter, key_rect, 10.0, theme::TAB_ACTIVE, None);
-        painter.text(
-            key_rect.center(),
-            Align2::CENTER_CENTER,
-            key,
-            key_font.clone(),
-            theme::TEXT_WHITE,
-        );
-        painter.text(
-            Pos2::new(key_rect.max.x + canvas.s(14.0), pill.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            label_font.clone(),
-            theme::TEXT_MUTED,
-        );
-
-        right_x = x - gap;
+fn sort_cards(cards: &mut [HomeCard], sort: HomeSort) {
+    match sort {
+        HomeSort::Trending => {}
+        HomeSort::Rating => {
+            cards.sort_by(|a, b| {
+                let ra = a
+                    .rating
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(-1.0);
+                let rb = b
+                    .rating
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(-1.0);
+                rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        HomeSort::Newest => {
+            cards.sort_by(|a, b| b.year.cmp(&a.year));
+        }
+        HomeSort::Title => {
+            cards.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        }
     }
+}
+
+fn infer_quality_badge(card: &HomeCard) -> (&'static str, bool) {
+    let lower = card.title.to_ascii_lowercase();
+    if lower.contains("hdr") || lower.contains("dolby vision") {
+        ("HDR", true)
+    } else if card.provider == ProviderKind::FourKHdHub
+        || lower.contains("4k")
+        || lower.contains("2160")
+        || lower.contains("uhd")
+    {
+        ("4K", true)
+    } else {
+        ("1080p", false)
+    }
+}
+
+fn remaining_label(card: &HomeCard) -> Option<String> {
+    let pct = card.progress?.clamp(0.0, 100.0);
+    if let Some(dur) = card.duration.as_deref() {
+        if let Some(total_mins) = parse_duration_minutes(dur) {
+            let rem = ((total_mins as f32) * (1.0 - pct / 100.0)).round() as u32;
+            if rem > 0 {
+                return Some(format!("{rem}m left"));
+            }
+        }
+    }
+    Some(format!("{pct:.0}%"))
+}
+
+fn parse_duration_minutes(s: &str) -> Option<u32> {
+    let lower = s.to_ascii_lowercase();
+    let mut mins: u32 = 0;
+    let mut num = String::new();
+    for ch in lower.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else if ch == 'h' {
+            if let Ok(v) = num.parse::<u32>() {
+                mins += v * 60;
+            }
+            num.clear();
+        } else if ch == 'm' {
+            if let Ok(v) = num.parse::<u32>() {
+                mins += v;
+            }
+            num.clear();
+        } else if !ch.is_whitespace() {
+            num.clear();
+        }
+    }
+    if mins == 0 && !num.is_empty() {
+        if let Ok(v) = num.parse::<u32>() {
+            mins = v;
+        }
+    }
+    (mins > 0).then_some(mins)
 }

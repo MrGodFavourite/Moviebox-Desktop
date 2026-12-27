@@ -1,9 +1,10 @@
-//! Desktop-first Details screen rendered onto the 2576x1449 scaled design canvas.
-//! Clean top breadcrumb bar, left poster + metadata sidebar, dynamic title/actions/seasons,
-//! non-overlapping horizontal filter trays with wheel scroll, refined understated stream tags,
-//! and mouse-first hover states (keyboard focus rings appear only during keyboard navigation).
+//! Desktop Media Details screen:
+//! shared 56px top nav bar, breadcrumb bar, 3:9 split layout with sticky left sidebar
+//! (2:3 poster, Play best, Switch player, 2x2 metadata grid) and right main column
+//! (title, max-w-prose synopsis, season/episode/language strips, inline quality/codec filter
+//! chips, and high-density interactive stream table).
 
-use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use moviebox_tui::providers::models::{ProviderKind, Release};
 use moviebox_tui::tui::widgets::extract_nuvio_badges;
 
@@ -12,15 +13,69 @@ use crate::platform::format_bytes;
 use crate::state::details::{quality_bucket, DetailsZone, FilterKind};
 use crate::state::settings::ActiveModal;
 use crate::state::{AppState, UiIntent};
-use crate::ui::canvas::{Canvas, DESIGN_H, DESIGN_W};
+use crate::ui::canvas::Canvas;
 use crate::ui::icons;
 use crate::ui::theme;
+use crate::ui::topbar::{self, TOPBAR_H};
 
-struct TagStyle {
-    text: String,
-    bg: Color32,
-    border: Color32,
-    fg: Color32,
+const BREADCRUMB_H: f32 = 42.0;
+const PAGE_MARGIN: f32 = 24.0;
+const SPLIT_GAP: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum QuickChip {
+    #[default]
+    All,
+    Uhd4k,
+    FullHd,
+    DolbyVision,
+    Atmos,
+}
+
+impl QuickChip {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Uhd4k,
+        Self::FullHd,
+        Self::DolbyVision,
+        Self::Atmos,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Uhd4k => "4K (2160p)",
+            Self::FullHd => "1080p",
+            Self::DolbyVision => "Dolby Vision",
+            Self::Atmos => "Atmos",
+        }
+    }
+
+    fn matches(self, rel: &Release) -> bool {
+        let lower_name = rel.filename.to_ascii_lowercase();
+        let lower_src = rel.source_label().to_ascii_lowercase();
+        match self {
+            Self::All => true,
+            Self::Uhd4k => rel.resolution_i64() >= 2160 || lower_name.contains("2160"),
+            Self::FullHd => rel.resolution_i64() == 1080 || lower_name.contains("1080"),
+            Self::DolbyVision => {
+                let b = extract_nuvio_badges(rel);
+                b.hdr
+                    .is_some_and(|h| h.to_ascii_lowercase().contains("dv") || h.to_ascii_lowercase().contains("vision"))
+                    || lower_name.contains("dolby vision")
+                    || lower_name.contains(".dv.")
+                    || lower_name.contains("dovi")
+                    || lower_src.contains("dv")
+            }
+            Self::Atmos => {
+                let b = extract_nuvio_badges(rel);
+                b.audio
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("atmos"))
+                    || lower_name.contains("atmos")
+                    || lower_src.contains("atmos")
+            }
+        }
+    }
 }
 
 pub fn render(
@@ -32,511 +87,678 @@ pub fn render(
     let mut intent = UiIntent::None;
     let mut hovered_interactive = false;
     let kb_nav = state.keyboard_nav;
-    let painter = &ui.painter().clone();
 
-    // Background fill
-    painter.rect_filled(canvas.bounds, egui::CornerRadius::ZERO, theme::BG_BLACK);
+    ui.painter()
+        .rect_filled(canvas.bounds, egui::CornerRadius::ZERO, theme::SURFACE);
 
     let Some(det_state) = state.details.clone() else {
         return UiIntent::Back;
     };
 
-    // --- Clean Desktop Top Header Bar ---
-    let header_h = 84.0;
-    let header_rect = canvas.rect(0.0, 0.0, DESIGN_W, header_h);
-    painter.rect_filled(header_rect, egui::CornerRadius::ZERO, theme::PANEL_DARK);
-    painter.line_segment(
-        [header_rect.left_bottom(), header_rect.right_bottom()],
-        Stroke::new(canvas.s(1.5).max(1.0), theme::LINE),
-    );
+    // --- 1. Shared 56px Top Navigation Bar ---
+    let (tb_intent, tb_hover) = topbar::render(ui, canvas, state);
+    if !matches!(tb_intent, UiIntent::None) {
+        intent = tb_intent;
+    }
+    hovered_interactive |= tb_hover;
 
-    // Back button (ghost desktop pill: arrow + "Back")
-    let back_rect = canvas.rect(56.0, 18.0, 146.0, 48.0);
-    let back_resp = ui.interact(back_rect, ui.id().with("det_back"), Sense::click());
+    // --- 2. Breadcrumb Bar (42px) ---
+    let bc_rect = Rect::from_min_size(
+        Pos2::new(canvas.bounds.min.x, canvas.bounds.min.y + TOPBAR_H),
+        Vec2::new(canvas.width(), BREADCRUMB_H),
+    );
+    {
+        let p = ui.painter();
+        p.rect_filled(
+            bc_rect,
+            egui::CornerRadius::ZERO,
+            theme::SURFACE_CONTAINER_LOW,
+        );
+        p.line_segment(
+            [bc_rect.left_bottom(), bc_rect.right_bottom()],
+            Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        );
+    }
+
+    let bc_cy = bc_rect.center().y;
+    let back_label = "Back to Home";
+    let back_font = theme::font_medium(12.5);
+    let back_tw = ui
+        .painter()
+        .layout_no_wrap(back_label.to_owned(), back_font.clone(), theme::ON_SURFACE)
+        .size()
+        .x;
+    let back_rect = Rect::from_min_size(
+        Pos2::new(bc_rect.min.x + PAGE_MARGIN, bc_cy - 14.0),
+        Vec2::new(back_tw + 32.0, 28.0),
+    );
+    let back_resp = ui.interact(back_rect, ui.id().with("det_back_home"), Sense::click());
     if back_resp.hovered() {
         hovered_interactive = true;
     }
-    canvas.draw_panel(
-        painter,
-        back_rect,
-        10.0,
+    {
+        let p = ui.painter();
         if back_resp.hovered() {
-            theme::TAB_ACTIVE
+            canvas.draw_panel(
+                p,
+                back_rect,
+                theme::RADIUS_CONTROL,
+                theme::SURFACE_CONTAINER_HIGH,
+                Some((1.0, theme::OUTLINE)),
+            );
+        }
+        let col = if back_resp.hovered() {
+            theme::ON_SURFACE
         } else {
-            theme::CHIP
-        },
-        Some((
-            1.0,
-            if back_resp.hovered() {
-                theme::LINE_HOVER
-            } else {
-                theme::LINE
-            },
-        )),
-    );
-    icons::draw_back_arrow(
-        painter,
-        Pos2::new(back_rect.min.x + canvas.s(28.0), back_rect.center().y),
-        canvas.s(24.0),
-        if back_resp.hovered() {
-            theme::TEXT_WHITE
-        } else {
-            theme::TEXT_MUTED
-        },
-    );
-    painter.text(
-        Pos2::new(back_rect.min.x + canvas.s(54.0), back_rect.center().y),
-        Align2::LEFT_CENTER,
-        "Back",
-        theme::font_medium(canvas.s(22.0)),
-        if back_resp.hovered() {
-            theme::TEXT_WHITE
-        } else {
-            theme::TEXT_MUTED
-        },
-    );
+            theme::ON_SURFACE_VARIANT
+        };
+        icons::draw_back_arrow(p, Pos2::new(back_rect.min.x + 12.0, bc_cy), 14.0, col);
+        p.text(
+            Pos2::new(back_rect.min.x + 24.0, bc_cy),
+            Align2::LEFT_CENTER,
+            back_label,
+            back_font,
+            col,
+        );
+
+        let genre = det_state
+            .details
+            .genres
+            .first()
+            .cloned()
+            .unwrap_or_else(|| {
+                if det_state.details.is_series() {
+                    "Series".to_string()
+                } else {
+                    "Movies".to_string()
+                }
+            });
+        let trail = format!("  /  {}  /  {}", genre, det_state.details.title);
+        canvas.draw_text_ellipsis(
+            p,
+            Pos2::new(back_rect.max.x + 4.0, bc_cy),
+            Align2::LEFT_CENTER,
+            &trail,
+            theme::font_regular(12.5),
+            theme::OUTLINE,
+            (bc_rect.width() * 0.45).max(160.0),
+        );
+    }
     if back_resp.clicked() {
         intent = UiIntent::Back;
     }
 
-    // Subtle neutral breadcrumb: "/" + provider badge (no blue link highlight)
-    painter.text(
-        canvas.pos(222.0, 42.0),
-        Align2::LEFT_CENTER,
-        "/",
-        theme::font_regular(canvas.s(22.0)),
-        theme::TEXT_DIM,
-    );
-    let prov_label = det_state.details.id.provider.label();
-    let prov_font = theme::font_medium(canvas.s(20.0));
-    let prov_w = text_width(painter, canvas, prov_label, prov_font.clone()) + 28.0;
-    let prov_rect = canvas.rect(244.0, 24.0, prov_w.min(280.0), 36.0);
-    canvas.draw_panel(
-        painter,
-        prov_rect,
-        8.0,
-        theme::CHIP,
-        Some((1.0, theme::LINE)),
-    );
-    canvas.draw_text_ellipsis(
-        painter,
-        prov_rect.center(),
-        Align2::CENTER_CENTER,
-        prov_label,
-        prov_font,
-        theme::TEXT_MUTED,
-        prov_w - 16.0,
-    );
+    // Right side of breadcrumb bar: Downloads + Save to Favorites (+ active download cancel)
+    let mut bc_rx = bc_rect.max.x - PAGE_MARGIN;
 
-    // Download progress pill on the right (only when active)
+    let dl_btn_w = 104.0;
+    let dl_btn_rect = Rect::from_min_size(
+        Pos2::new(bc_rx - dl_btn_w, bc_cy - 14.0),
+        Vec2::new(dl_btn_w, 28.0),
+    );
+    let dl_btn_resp = ui.interact(dl_btn_rect, ui.id().with("det_bc_downloads"), Sense::click());
+    if dl_btn_resp.hovered() {
+        hovered_interactive = true;
+    }
+    {
+        let p = ui.painter();
+        canvas.draw_panel(
+            p,
+            dl_btn_rect,
+            theme::RADIUS_CONTROL,
+            if dl_btn_resp.hovered() {
+                theme::SURFACE_CONTAINER_HIGH
+            } else {
+                theme::SURFACE_CONTAINER
+            },
+            Some((
+                1.0,
+                if dl_btn_resp.hovered() {
+                    theme::OUTLINE
+                } else {
+                    theme::OUTLINE_VARIANT
+                },
+            )),
+        );
+        let col = if dl_btn_resp.hovered() {
+            theme::ON_SURFACE
+        } else {
+            theme::ON_SURFACE_VARIANT
+        };
+        icons::draw_download(p, Pos2::new(dl_btn_rect.min.x + 16.0, bc_cy), 13.0, col);
+        p.text(
+            Pos2::new(dl_btn_rect.min.x + 28.0, bc_cy),
+            Align2::LEFT_CENTER,
+            "Downloads",
+            theme::font_medium(12.0),
+            col,
+        );
+    }
+    if dl_btn_resp.clicked() {
+        intent = UiIntent::OpenDownloadFolder;
+    }
+    bc_rx -= dl_btn_w + 8.0;
+
+    let fav_label = if det_state.is_favorite {
+        "Saved to Favorites"
+    } else {
+        "Save to Favorites"
+    };
+    let fav_w = if det_state.is_favorite { 146.0 } else { 140.0 };
+    let fav_rect = Rect::from_min_size(
+        Pos2::new(bc_rx - fav_w, bc_cy - 14.0),
+        Vec2::new(fav_w, 28.0),
+    );
+    let fav_resp = ui.interact(fav_rect, ui.id().with("det_bc_fav"), Sense::click());
+    if fav_resp.hovered() {
+        hovered_interactive = true;
+    }
+    let fav_kb = kb_nav && det_state.zone == DetailsZone::Buttons && det_state.button_index == 1;
+    {
+        let p = ui.painter();
+        canvas.draw_panel(
+            p,
+            fav_rect,
+            theme::RADIUS_CONTROL,
+            if fav_resp.hovered() {
+                theme::SURFACE_CONTAINER_HIGH
+            } else {
+                theme::SURFACE_CONTAINER
+            },
+            Some((
+                if fav_kb { 2.0 } else { 1.0 },
+                if fav_kb {
+                    theme::PRIMARY_BRIGHT
+                } else if det_state.is_favorite {
+                    theme::PRIMARY
+                } else if fav_resp.hovered() {
+                    theme::OUTLINE
+                } else {
+                    theme::OUTLINE_VARIANT
+                },
+            )),
+        );
+        let col = if det_state.is_favorite {
+            theme::PRIMARY
+        } else if fav_resp.hovered() {
+            theme::ON_SURFACE
+        } else {
+            theme::ON_SURFACE_VARIANT
+        };
+        icons::draw_heart(
+            p,
+            Pos2::new(fav_rect.min.x + 15.0, bc_cy),
+            13.0,
+            col,
+            det_state.is_favorite,
+        );
+        p.text(
+            Pos2::new(fav_rect.min.x + 28.0, bc_cy),
+            Align2::LEFT_CENTER,
+            fav_label,
+            theme::font_medium(12.0),
+            col,
+        );
+    }
+    if fav_resp.clicked() {
+        intent = UiIntent::ToggleFavoriteCurrent;
+    }
+    bc_rx -= fav_w + 8.0;
+
     if let Some(status) = &state.download_status {
-        let label = format!("{status}  •  Cancel");
-        let dl_font = theme::font_medium(canvas.s(20.0));
-        let dl_w = (text_width(painter, canvas, &label, dl_font.clone()) + 36.0).min(860.0);
-        let cancel_rect = canvas.rect(DESIGN_W - 56.0 - dl_w, 20.0, dl_w, 44.0);
+        let cancel_label = format!("{status} · Cancel");
+        let cw = (ui
+            .painter()
+            .layout_no_wrap(cancel_label.clone(), theme::font_mono(11.5), theme::ON_SURFACE)
+            .size()
+            .x
+            + 20.0)
+            .min(280.0);
+        let cancel_rect =
+            Rect::from_min_size(Pos2::new(bc_rx - cw, bc_cy - 14.0), Vec2::new(cw, 28.0));
         let cancel_resp = ui.interact(cancel_rect, ui.id().with("det_dl_cancel"), Sense::click());
         if cancel_resp.hovered() {
             hovered_interactive = true;
         }
+        let p = ui.painter();
         canvas.draw_panel(
-            painter,
+            p,
             cancel_rect,
-            10.0,
-            if cancel_resp.hovered() {
-                Color32::from_rgb(0x3A, 0x1A, 0x20)
-            } else {
-                theme::CHIP
-            },
-            Some((
-                1.0,
-                if cancel_resp.hovered() {
-                    theme::LIVE_RED
-                } else {
-                    theme::LINE
-                },
-            )),
+            theme::RADIUS_CONTROL,
+            theme::SURFACE_CONTAINER,
+            Some((1.0, theme::SECONDARY)),
         );
         canvas.draw_text_ellipsis(
-            painter,
+            p,
             cancel_rect.center(),
             Align2::CENTER_CENTER,
-            &label,
-            dl_font,
-            theme::TEXT_WHITE,
-            dl_w - 24.0,
+            &cancel_label,
+            theme::font_mono(11.5),
+            theme::ON_SURFACE,
+            cw - 14.0,
         );
         if cancel_resp.clicked() {
             intent = UiIntent::CancelDownload;
         }
     }
 
-    // --- Left Sidebar: Poster + Metadata Info Card ---
-    let side_x = 56.0;
-    let side_w = 396.0;
-    let poster_h = 580.0;
-    let poster_rect = canvas.rect(side_x, 114.0, side_w, poster_h);
-    canvas.draw_panel(
-        painter,
-        poster_rect,
-        14.0,
-        theme::PANEL,
-        Some((1.5, theme::LINE)),
+    // --- 3. 2-Column Split (3:9 ratio on desktop) ---
+    let body_top = bc_rect.max.y + 20.0;
+    let body_bottom = canvas.bounds.max.y - 20.0;
+    let body_h = (body_bottom - body_top).max(200.0);
+    let content_w = (canvas.width() - PAGE_MARGIN * 2.0).max(560.0);
+    let side_w = ((content_w - SPLIT_GAP) * 0.25).clamp(220.0, 320.0);
+    let main_w = (content_w - SPLIT_GAP - side_w).max(360.0);
+
+    let side_rect = Rect::from_min_size(
+        Pos2::new(canvas.bounds.min.x + PAGE_MARGIN, body_top),
+        Vec2::new(side_w, body_h),
     );
-    if let Some(url) = det_state.details.poster_url.as_deref() {
-        if let Some(tex) = images.get_or_request(ui.ctx(), url) {
-            canvas.draw_image_cover(painter, &tex, poster_rect.shrink(canvas.s(1.5)), 13.0);
-        }
-    }
+    let main_rect = Rect::from_min_size(
+        Pos2::new(side_rect.max.x + SPLIT_GAP, body_top),
+        Vec2::new(main_w, body_h),
+    );
 
-    // IMDb Rating badge on poster
-    if let Some(rating) = det_state
-        .details
-        .imdb_rating
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
-        let badge = canvas.rect(side_x + side_w - 116.0, 130.0, 100.0, 40.0);
-        canvas.draw_panel(
-            painter,
-            badge,
-            10.0,
-            theme::BADGE_BG,
-            Some((1.0, theme::LINE)),
-        );
-        icons::draw_star(
-            painter,
-            Pos2::new(badge.min.x + canvas.s(22.0), badge.center().y),
-            canvas.s(9.5),
-            Color32::from_rgb(0xF5, 0xC5, 0x18),
-        );
-        painter.text(
-            Pos2::new(badge.min.x + canvas.s(38.0), badge.center().y),
-            Align2::LEFT_CENTER,
-            rating,
-            theme::font_bold(canvas.s(20.0)),
-            theme::TEXT_WHITE,
-        );
-    }
+    // Quick quality/codec filter chip persisted per-session
+    let chip_id = Id::new(("det_quick_chip", &det_state.details.id.value));
+    let mut quick_chip = ui
+        .ctx()
+        .data(|d| d.get_temp::<QuickChip>(chip_id))
+        .unwrap_or_default();
 
-    // Sidebar Info Card below poster (fills the left column cleanly like a desktop media app)
-    let mut info_rows: Vec<(&str, String)> = Vec::new();
-    info_rows.push((
-        "Type",
-        if det_state.details.is_series() {
-            "Series".to_string()
-        } else {
-            "Movie".to_string()
-        },
-    ));
-    if let Some(y) = det_state.details.year.as_deref().filter(|s| !s.is_empty()) {
-        info_rows.push(("Year", y.to_string()));
-    }
-    if let Some(d) = det_state
-        .details
-        .duration
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
-        info_rows.push(("Runtime", d.to_string()));
-    }
-    if !det_state.details.genres.is_empty() {
-        info_rows.push(("Genres", det_state.details.genres.join(", ")));
-    }
-    if let Some(dir) = det_state
-        .details
-        .director
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        info_rows.push(("Director", dir.trim().to_string()));
-    }
-    if let Some(stars) = det_state
-        .details
-        .stars
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        info_rows.push(("Cast", stars.trim().to_string()));
-    }
-    if let Some(aud) = det_state
-        .details
-        .audios
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        info_rows.push(("Audio", aud.trim().to_string()));
-    }
-    if let Some(pr) = det_state
-        .details
-        .prints
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        info_rows.push(("Quality", pr.trim().to_string()));
-    }
-    info_rows.push(("Source", prov_label.to_string()));
+    // Compute visible streams (State StreamFilter + QuickChip)
+    let state_filtered = det_state.filtered_stream_indices();
+    let visible: Vec<usize> = state_filtered
+        .into_iter()
+        .filter(|&orig_idx| {
+            det_state
+                .streams
+                .get(orig_idx)
+                .is_some_and(|rel| quick_chip.matches(rel))
+        })
+        .collect();
 
-    let info_y = 114.0 + poster_h + 22.0;
-    let info_h = (info_rows.len() as f32 * 44.0 + 36.0).min(DESIGN_H - info_y - 36.0);
-    if info_h > 80.0 {
-        let info_rect = canvas.rect(side_x, info_y, side_w, info_h);
-        canvas.draw_panel(
-            painter,
-            info_rect,
-            14.0,
-            theme::PANEL_DARK,
-            Some((1.0, theme::LINE)),
-        );
-        let mut ry = info_y + 26.0;
-        for (k, v) in &info_rows {
-            if ry + 26.0 > info_y + info_h - 10.0 {
-                break;
-            }
-            painter.text(
-                canvas.pos(side_x + 22.0, ry + 10.0),
-                Align2::LEFT_CENTER,
-                *k,
-                theme::font_medium(canvas.s(18.0)),
-                theme::TEXT_DIM,
-            );
-            canvas.draw_text_ellipsis(
-                painter,
-                canvas.pos(side_x + 126.0, ry + 10.0),
-                Align2::LEFT_CENTER,
-                v,
-                theme::font_regular(canvas.s(18.5)),
-                theme::TEXT_MUTED,
-                side_w - 148.0,
-            );
-            ry += 42.0;
-        }
-    }
+    // --- Left Sticky Sidebar ---
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(side_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("det_sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let sw = side_w - 6.0;
+                let poster_h = (sw * 1.5).min((body_h * 0.54).max(240.0));
+                let (poster_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(sw, poster_h), Sense::hover());
+                let p = ui.painter();
+                canvas.draw_panel(
+                    p,
+                    poster_rect,
+                    theme::RADIUS_CARD,
+                    theme::SURFACE_CONTAINER,
+                    Some((1.0, theme::OUTLINE_VARIANT)),
+                );
+                if let Some(url) = det_state.details.poster_url.as_deref() {
+                    if let Some(tex) = images.get_or_request(ui.ctx(), url) {
+                        canvas.draw_image_cover(
+                            p,
+                            &tex,
+                            poster_rect.shrink(1.0),
+                            theme::RADIUS_CARD - 1.0,
+                        );
+                    }
+                }
+
+                // Rating badge on poster top-right
+                if let Some(rating) = det_state
+                    .details
+                    .imdb_rating
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let b_rect = Rect::from_min_size(
+                        Pos2::new(poster_rect.max.x - 66.0, poster_rect.min.y + 10.0),
+                        Vec2::new(56.0, 24.0),
+                    );
+                    canvas.draw_panel(
+                        p,
+                        b_rect,
+                        theme::RADIUS_BADGE,
+                        theme::BADGE_BG,
+                        Some((1.0, theme::OUTLINE_VARIANT)),
+                    );
+                    icons::draw_star(
+                        p,
+                        Pos2::new(b_rect.min.x + 12.0, b_rect.center().y),
+                        5.0,
+                        theme::TERTIARY,
+                    );
+                    p.text(
+                        Pos2::new(b_rect.min.x + 22.0, b_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        rating.trim(),
+                        theme::font_mono(12.0),
+                        theme::TERTIARY,
+                    );
+                }
+
+                ui.add_space(12.0);
+
+                // Full-width Primary CTA: Play best in mpv
+                let player_name = {
+                    let raw = state.modals.selected_player.trim();
+                    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+                        "mpv"
+                    } else {
+                        raw
+                    }
+                };
+                let play_label = format!("Play best in {player_name}");
+                let (play_rect, play_resp) =
+                    ui.allocate_exact_size(Vec2::new(sw, 38.0), Sense::click());
+                if play_resp.hovered() {
+                    hovered_interactive = true;
+                }
+                let play_kb = kb_nav
+                    && det_state.zone == DetailsZone::Buttons
+                    && det_state.button_index == 0;
+                {
+                    let p = ui.painter();
+                    canvas.draw_panel(
+                        p,
+                        play_rect,
+                        theme::RADIUS_CONTROL,
+                        if play_resp.hovered() {
+                            theme::PRIMARY_BRIGHT
+                        } else {
+                            theme::PRIMARY
+                        },
+                        if play_kb {
+                            Some((2.0, theme::ON_SURFACE))
+                        } else {
+                            None
+                        },
+                    );
+                    icons::draw_play(
+                        p,
+                        Pos2::new(play_rect.center().x - 62.0, play_rect.center().y),
+                        13.0,
+                        theme::ON_PRIMARY,
+                    );
+                    p.text(
+                        Pos2::new(play_rect.center().x + 8.0, play_rect.center().y),
+                        Align2::CENTER_CENTER,
+                        &play_label,
+                        theme::font_bold(13.5),
+                        theme::ON_PRIMARY,
+                    );
+                }
+                if play_resp.clicked() {
+                    let target = det_state
+                        .selected_release()
+                        .cloned()
+                        .or_else(|| visible.first().and_then(|&i| det_state.streams.get(i).cloned()));
+                    if let Some(rel) = target {
+                        intent = UiIntent::PlayRelease(rel);
+                    }
+                }
+
+                ui.add_space(8.0);
+
+                // Full-width Secondary CTA: Switch player
+                let (sw_rect, sw_resp) =
+                    ui.allocate_exact_size(Vec2::new(sw, 34.0), Sense::click());
+                if sw_resp.hovered() {
+                    hovered_interactive = true;
+                }
+                let sw_kb = kb_nav
+                    && det_state.zone == DetailsZone::Buttons
+                    && det_state.button_index == 3;
+                {
+                    let p = ui.painter();
+                    canvas.draw_panel(
+                        p,
+                        sw_rect,
+                        theme::RADIUS_CONTROL,
+                        if sw_resp.hovered() {
+                            theme::SURFACE_CONTAINER_HIGH
+                        } else {
+                            theme::SURFACE_CONTAINER
+                        },
+                        Some((
+                            if sw_kb { 2.0 } else { 1.0 },
+                            if sw_kb {
+                                theme::PRIMARY_BRIGHT
+                            } else if sw_resp.hovered() {
+                                theme::OUTLINE
+                            } else {
+                                theme::OUTLINE_VARIANT
+                            },
+                        )),
+                    );
+                    p.text(
+                        sw_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Switch player",
+                        theme::font_medium(13.0),
+                        theme::ON_SURFACE,
+                    );
+                }
+                if sw_resp.clicked() {
+                    intent = UiIntent::OpenModal(ActiveModal::PlayerPicker);
+                }
+
+                ui.add_space(14.0);
+
+                // 2x2 Metadata Grid (Rating, Runtime, Release, Audio)
+                let (meta_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(sw, 112.0), Sense::hover());
+                let p = ui.painter();
+                canvas.draw_panel(
+                    p,
+                    meta_rect,
+                    theme::RADIUS_CARD,
+                    theme::SURFACE_CONTAINER,
+                    Some((1.0, theme::OUTLINE_VARIANT)),
+                );
+                let mid_x = meta_rect.center().x;
+                let mid_y = meta_rect.center().y;
+                p.line_segment(
+                    [Pos2::new(mid_x, meta_rect.min.y + 10.0), Pos2::new(mid_x, meta_rect.max.y - 10.0)],
+                    Stroke::new(1.0, theme::OUTLINE_VARIANT),
+                );
+                p.line_segment(
+                    [Pos2::new(meta_rect.min.x + 10.0, mid_y), Pos2::new(meta_rect.max.x - 10.0, mid_y)],
+                    Stroke::new(1.0, theme::OUTLINE_VARIANT),
+                );
+
+                let rating_val = det_state
+                    .details
+                    .imdb_rating
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|r| format!("★ {}", r.trim()))
+                    .unwrap_or_else(|| "—".to_string());
+                let runtime_val = det_state
+                    .details
+                    .duration
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("—")
+                    .to_string();
+                let release_val = det_state
+                    .details
+                    .year
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("—")
+                    .to_string();
+                let audio_val = det_state
+                    .details
+                    .audios
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| {
+                        if det_state.details.dubs.len() > 1 {
+                            format!("{} Tracks", det_state.details.dubs.len())
+                        } else {
+                            "Original".to_string()
+                        }
+                    });
+
+                let cells: [(&str, String, Rect, Color32); 4] = [
+                    (
+                        "RATING",
+                        rating_val,
+                        Rect::from_min_max(meta_rect.min, Pos2::new(mid_x, mid_y)),
+                        theme::TERTIARY,
+                    ),
+                    (
+                        "RUNTIME",
+                        runtime_val,
+                        Rect::from_min_max(Pos2::new(mid_x, meta_rect.min.y), Pos2::new(meta_rect.max.x, mid_y)),
+                        theme::ON_SURFACE,
+                    ),
+                    (
+                        "RELEASE",
+                        release_val,
+                        Rect::from_min_max(Pos2::new(meta_rect.min.x, mid_y), Pos2::new(mid_x, meta_rect.max.y)),
+                        theme::ON_SURFACE,
+                    ),
+                    (
+                        "AUDIO",
+                        audio_val,
+                        Rect::from_min_max(Pos2::new(mid_x, mid_y), meta_rect.max),
+                        theme::ON_SURFACE,
+                    ),
+                ];
+
+                for (k, v, cell, val_col) in cells {
+                    p.text(
+                        Pos2::new(cell.min.x + 12.0, cell.min.y + 16.0),
+                        Align2::LEFT_CENTER,
+                        k,
+                        theme::font_bold(10.0),
+                        theme::OUTLINE,
+                    );
+                    canvas.draw_text_ellipsis(
+                        p,
+                        Pos2::new(cell.min.x + 12.0, cell.min.y + 36.0),
+                        Align2::LEFT_CENTER,
+                        &v,
+                        theme::font_medium(13.0),
+                        val_col,
+                        cell.width() - 20.0,
+                    );
+                }
+            });
+    });
 
     // --- Right Main Column ---
-    let rx = 496.0;
-    let rw = DESIGN_W - rx - 56.0;
-    let mut cur_y = 114.0;
+    let mut cur_y = main_rect.min.y;
+    let rx = main_rect.min.x;
+    let rw = main_rect.width();
 
-    // Title
-    canvas.draw_text_ellipsis(
-        painter,
-        canvas.pos(rx, cur_y),
-        Align2::LEFT_TOP,
-        &det_state.details.title,
-        theme::font_bold(canvas.s(46.0)),
-        theme::TEXT_WHITE,
-        rw,
-    );
-    cur_y += 60.0;
-
-    // Metadata subtitle line
-    let mut meta_parts = Vec::new();
-    if let Some(y) = det_state.details.year.as_deref().filter(|s| !s.is_empty()) {
-        meta_parts.push(y.to_string());
-    }
-    if let Some(d) = det_state
-        .details
-        .duration
-        .as_deref()
-        .filter(|s| !s.is_empty())
+    // Title (36px bold) + inline stream count pill
     {
-        meta_parts.push(d.to_string());
+        let p = ui.painter();
+        let count_label = format!("{} streams", visible.len());
+        let count_font = theme::font_mono(12.0);
+        let count_w = p
+            .layout_no_wrap(count_label.clone(), count_font.clone(), theme::ON_SURFACE)
+            .size()
+            .x
+            + 18.0;
+        canvas.draw_text_ellipsis(
+            p,
+            Pos2::new(rx, cur_y + 20.0),
+            Align2::LEFT_CENTER,
+            &det_state.details.title,
+            theme::font_bold(34.0),
+            theme::ON_SURFACE,
+            (rw - count_w - 16.0).max(120.0),
+        );
+        let count_rect = Rect::from_min_size(
+            Pos2::new(rx + rw - count_w, cur_y + 8.0),
+            Vec2::new(count_w, 24.0),
+        );
+        canvas.draw_panel(
+            p,
+            count_rect,
+            theme::RADIUS_PILL,
+            theme::SURFACE_CONTAINER_HIGHEST,
+            Some((1.0, theme::OUTLINE_VARIANT)),
+        );
+        p.text(
+            count_rect.center(),
+            Align2::CENTER_CENTER,
+            &count_label,
+            count_font,
+            theme::ON_SURFACE_VARIANT,
+        );
     }
-    meta_parts.push(if det_state.details.is_series() {
-        "Series".to_string()
-    } else {
-        "Movie".to_string()
-    });
-    if !det_state.details.genres.is_empty() {
-        meta_parts.push(det_state.details.genres.join(", "));
-    }
-    canvas.draw_text_ellipsis(
-        painter,
-        canvas.pos(rx, cur_y),
-        Align2::LEFT_TOP,
-        &meta_parts.join("  •  "),
-        theme::font_medium(canvas.s(22.0)),
-        theme::TEXT_MUTED,
-        rw,
-    );
-    cur_y += 38.0;
+    cur_y += 46.0;
 
-    // Optional description (only takes vertical space when present — no empty dead void!)
+    // Concise synopsis (max-w-prose ~ 660px)
     if let Some(desc) = det_state
         .details
         .description
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        let desc_h = 94.0;
-        let desc_rect = canvas.rect(rx, cur_y + 4.0, rw, desc_h);
+        let desc_h = 56.0;
+        let desc_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw.min(680.0), desc_h));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(desc_rect), |ui| {
             ui.set_clip_rect(desc_rect);
             egui::ScrollArea::vertical()
                 .id_salt("det_desc_scroll")
-                .max_height(desc_rect.height())
+                .max_height(desc_h)
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(desc.trim())
-                            .font(theme::font_regular(canvas.s(21.0)))
-                            .color(theme::TEXT_MUTED),
+                            .font(theme::font_regular(13.5))
+                            .color(theme::ON_SURFACE_VARIANT),
                     );
                 });
         });
-        cur_y += desc_h + 18.0;
-    } else {
-        cur_y += 12.0;
+        cur_y += desc_h + 12.0;
     }
 
-    // --- Compact Desktop Action Toolbar: Play, Favorite, Download, Player ---
-    let btn_y = cur_y;
-    let btn_h = 52.0;
-    let fav_label = if det_state.is_favorite {
-        "Favorited"
-    } else {
-        "Favorite"
-    };
-    let player_tag = state.modals.selected_player.trim();
-    let player_label = if player_tag.is_empty() || player_tag.eq_ignore_ascii_case("auto") {
-        "Player".to_string()
-    } else {
-        format!("Player · {}", player_tag)
-    };
-    let button_specs: [(&str, f32, bool); 4] = [
-        ("Play", 168.0, true),
-        (fav_label, 180.0, false),
-        ("Download", 184.0, false),
-        (&player_label, 210.0, false),
-    ];
-
-    let mut bx = rx;
-    for (idx, (label, bw, primary)) in button_specs.iter().enumerate() {
-        let rect = canvas.rect(bx, btn_y, *bw, btn_h);
-        let resp = ui.interact(rect, ui.id().with(("det_btn", idx)), Sense::click());
-        if resp.hovered() {
-            hovered_interactive = true;
-        }
-        let kb_focused =
-            kb_nav && det_state.zone == DetailsZone::Buttons && det_state.button_index == idx;
-        let hovered = resp.hovered();
-
-        let fill = if *primary {
-            if hovered {
-                Color32::from_rgb(0xFF, 0xFF, 0xFF)
-            } else {
-                theme::TEXT_WHITE
-            }
-        } else if idx == 1 && det_state.is_favorite {
-            if hovered {
-                Color32::from_rgb(0x36, 0x1D, 0x24)
-            } else {
-                Color32::from_rgb(0x28, 0x16, 0x1C)
-            }
-        } else if hovered {
-            theme::TAB_ACTIVE
-        } else {
-            theme::CHIP
-        };
-
-        let text_col = if *primary {
-            theme::BG_BLACK
-        } else if idx == 1 && det_state.is_favorite {
-            Color32::from_rgb(0xFB, 0x71, 0x85)
-        } else {
-            theme::TEXT_WHITE
-        };
-
-        let stroke = if kb_focused {
-            Some((2.5, theme::FOCUS_CYAN))
-        } else if *primary {
-            None
-        } else if idx == 1 && det_state.is_favorite {
-            Some((1.0, Color32::from_rgb(0x6E, 0x2B, 0x3A)))
-        } else if hovered {
-            Some((1.2, theme::LINE_HOVER))
-        } else {
-            Some((1.0, theme::LINE))
-        };
-
-        canvas.draw_panel(painter, rect, 10.0, fill, stroke);
-
-        let icon_pos = Pos2::new(rect.min.x + canvas.s(28.0), rect.center().y);
-        let icon_sz = canvas.s(22.0);
-        match idx {
-            0 => icons::draw_play(painter, icon_pos, icon_sz, text_col),
-            1 => icons::draw_heart(painter, icon_pos, icon_sz, text_col, det_state.is_favorite),
-            2 => icons::draw_download(painter, icon_pos, icon_sz, text_col),
-            3 => icons::draw_settings(painter, icon_pos, icon_sz, text_col),
-            _ => {}
-        }
-
-        canvas.draw_text_ellipsis(
-            painter,
-            Pos2::new(rect.min.x + canvas.s(50.0), rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            theme::font_bold(canvas.s(21.0)),
-            text_col,
-            *bw - 64.0,
-        );
-
-        if resp.clicked() {
-            match idx {
-                0 => {
-                    if let Some(rel) = det_state.selected_release().cloned() {
-                        intent = UiIntent::PlayRelease(rel);
-                    }
-                }
-                1 => intent = UiIntent::ToggleFavoriteCurrent,
-                2 => {
-                    if let Some(rel) = det_state.selected_release().cloned() {
-                        intent = UiIntent::DownloadRelease(rel);
-                    }
-                }
-                3 => intent = UiIntent::OpenModal(ActiveModal::PlayerPicker),
-                _ => {}
-            }
-        }
-        bx += *bw + 14.0;
-    }
-    cur_y += btn_h + 24.0;
-
-    // --- Season / Episode / Language Chips (compact, non-overlapping wheel-scrollable strips) ---
+    // Season / Episode / Language compact horizontal strips (for series / multi-dub)
     if !det_state.details.seasons.is_empty() {
-        let chip_rect = canvas.rect(rx, cur_y, rw, 56.0);
-        redirect_wheel_horizontal(ui, chip_rect);
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(chip_rect), |ui| {
+        let strip_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw, 34.0));
+        redirect_wheel_horizontal(ui, strip_rect);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt("det_seasons_scroll")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = canvas.s(10.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         for (i, s) in det_state.details.seasons.iter().enumerate() {
                             let active = i == det_state.season_index;
                             let btn = egui::Button::new(
                                 egui::RichText::new(format!("Season {}", s.number))
-                                    .font(theme::font_medium(canvas.s(19.0)))
+                                    .font(theme::font_medium(12.0))
                                     .color(if active {
-                                        theme::BG_BLACK
+                                        theme::ON_PRIMARY
                                     } else {
-                                        theme::TEXT_WHITE
+                                        theme::ON_SURFACE_VARIANT
                                     }),
                             )
                             .fill(if active {
-                                theme::TEXT_WHITE
+                                theme::PRIMARY
                             } else {
-                                theme::CHIP
+                                theme::SURFACE_CONTAINER
                             })
                             .stroke(Stroke::new(
                                 1.0,
                                 if active {
-                                    theme::TEXT_WHITE
+                                    theme::PRIMARY
                                 } else {
-                                    theme::LINE
+                                    theme::OUTLINE_VARIANT
                                 },
                             ))
-                            .min_size(Vec2::new(0.0, canvas.s(36.0)))
-                            .corner_radius(canvas.radius(8.0));
+                            .min_size(Vec2::new(0.0, 26.0))
+                            .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
                             let resp = ui.add(btn);
                             if resp.hovered() {
                                 hovered_interactive = true;
@@ -551,43 +773,43 @@ pub fn render(
                     });
                 });
         });
-        cur_y += 60.0;
+        cur_y += 38.0;
 
         if let Some(season) = det_state.details.seasons.get(det_state.season_index) {
-            let ep_rect = canvas.rect(rx, cur_y, rw, 56.0);
+            let ep_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw, 34.0));
             redirect_wheel_horizontal(ui, ep_rect);
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(ep_rect), |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("det_episodes_scroll")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = canvas.s(8.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             for (i, ep) in season.episodes.iter().enumerate() {
                                 let active = i == det_state.episode_index;
                                 let btn = egui::Button::new(
                                     egui::RichText::new(format!("E{:02}", ep.number))
-                                        .font(theme::font_medium(canvas.s(19.0)))
+                                        .font(theme::font_mono(12.0))
                                         .color(if active {
-                                            theme::BG_BLACK
+                                            theme::ON_PRIMARY
                                         } else {
-                                            theme::TEXT_WHITE
+                                            theme::ON_SURFACE_VARIANT
                                         }),
                                 )
                                 .fill(if active {
-                                    theme::TEXT_WHITE
+                                    theme::PRIMARY
                                 } else {
-                                    theme::CHIP
+                                    theme::SURFACE_CONTAINER
                                 })
                                 .stroke(Stroke::new(
                                     1.0,
                                     if active {
-                                        theme::TEXT_WHITE
+                                        theme::PRIMARY
                                     } else {
-                                        theme::LINE
+                                        theme::OUTLINE_VARIANT
                                     },
                                 ))
-                                .min_size(Vec2::new(0.0, canvas.s(36.0)))
-                                .corner_radius(canvas.radius(8.0));
+                                .min_size(Vec2::new(0.0, 26.0))
+                                .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
                                 let resp = ui.add(btn);
                                 if resp.hovered() {
                                     hovered_interactive = true;
@@ -602,45 +824,45 @@ pub fn render(
                         });
                     });
             });
-            cur_y += 60.0;
+            cur_y += 38.0;
         }
     }
 
     if det_state.details.dubs.len() > 1 {
-        let lang_rect = canvas.rect(rx, cur_y, rw, 56.0);
+        let lang_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw, 34.0));
         redirect_wheel_horizontal(ui, lang_rect);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt("det_langs_scroll")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = canvas.s(10.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         for (i, dub) in det_state.details.dubs.iter().enumerate() {
                             let active = i == det_state.language_index;
                             let btn = egui::Button::new(
                                 egui::RichText::new(&dub.label)
-                                    .font(theme::font_medium(canvas.s(19.0)))
+                                    .font(theme::font_medium(12.0))
                                     .color(if active {
-                                        theme::BG_BLACK
+                                        theme::ON_PRIMARY
                                     } else {
-                                        theme::TEXT_WHITE
+                                        theme::ON_SURFACE_VARIANT
                                     }),
                             )
                             .fill(if active {
-                                theme::TEXT_WHITE
+                                theme::PRIMARY
                             } else {
-                                theme::CHIP
+                                theme::SURFACE_CONTAINER
                             })
                             .stroke(Stroke::new(
                                 1.0,
                                 if active {
-                                    theme::TEXT_WHITE
+                                    theme::PRIMARY
                                 } else {
-                                    theme::LINE
+                                    theme::OUTLINE_VARIANT
                                 },
                             ))
-                            .min_size(Vec2::new(0.0, canvas.s(36.0)))
-                            .corner_radius(canvas.radius(8.0));
+                            .min_size(Vec2::new(0.0, 26.0))
+                            .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
                             let resp = ui.add(btn);
                             if resp.hovered() {
                                 hovered_interactive = true;
@@ -655,7 +877,7 @@ pub fn render(
                     });
                 });
         });
-        cur_y += 60.0;
+        cur_y += 38.0;
     }
 
     if det_state.scroll_chips_to_focus {
@@ -664,204 +886,148 @@ pub fn render(
         }
     }
 
-    // Subtle divider separating hero/actions from the Streams toolbar
-    painter.line_segment(
-        [canvas.pos(rx, cur_y), canvas.pos(rx + rw, cur_y)],
-        Stroke::new(canvas.s(1.0).max(1.0), theme::LINE),
-    );
-    cur_y += 20.0;
-
-    // --- Streams Section Header + Compact Desktop Filter Bar ---
-    let visible = det_state.filtered_stream_indices();
-    let filter_y = cur_y;
-    let filter_h = 44.0;
-    {
-        let heading_text = "Streams";
-        let heading_font = theme::font_bold(canvas.s(26.0));
-        let heading_w = text_width(painter, canvas, heading_text, heading_font.clone());
-        painter.text(
-            canvas.pos(rx, filter_y + filter_h * 0.5),
-            Align2::LEFT_CENTER,
-            heading_text,
-            heading_font,
-            theme::TEXT_WHITE,
-        );
-
-        let count_str = if det_state.filter.is_active() {
-            format!("{} / {}", visible.len(), det_state.streams.len())
-        } else {
-            format!("{}", det_state.streams.len())
-        };
-        let count_font = theme::font_medium(canvas.s(18.0));
-        let count_w = text_width(painter, canvas, &count_str, count_font.clone()) + 22.0;
-        let count_rect = canvas.rect(rx + heading_w + 14.0, filter_y + 7.0, count_w, 30.0);
-        canvas.draw_panel(
-            painter,
-            count_rect,
-            8.0,
-            theme::CHIP,
-            Some((1.0, theme::LINE)),
-        );
-        painter.text(
-            count_rect.center(),
-            Align2::CENTER_CENTER,
-            &count_str,
-            count_font,
-            theme::TEXT_MUTED,
-        );
-
-        let mut px = rx + heading_w + 14.0 + count_w + 26.0;
-        for (fi, kind) in [
-            FilterKind::Source,
-            FilterKind::Quality,
-            FilterKind::Language,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let current_val = match kind {
-                FilterKind::Source => det_state.filter.source.as_deref(),
-                FilterKind::Quality => det_state.filter.quality.as_deref(),
-                FilterKind::Language => det_state.filter.language.as_deref(),
-            };
-            let caption = kind.label().to_string();
-            let value_text = current_val.unwrap_or("All").to_string();
-            let narrowed = current_val.is_some();
-            let is_open = det_state.open_filter == Some(kind);
-            let kb_focus =
-                kb_nav && det_state.zone == DetailsZone::Filters && det_state.filter_index == fi;
-
-            let cap_font = theme::font_regular(canvas.s(18.5));
-            let val_font = theme::font_medium(canvas.s(19.5));
-            let cap_w = text_width(painter, canvas, &caption, cap_font.clone());
-            let val_w = text_width(painter, canvas, &value_text, val_font.clone()).min(240.0);
-            let w = 18.0 + cap_w + 10.0 + val_w + 14.0 + 18.0 + 14.0;
-            let rect = canvas.rect(px, filter_y, w, filter_h);
-            let resp = ui.interact(rect, ui.id().with(("det_filter", fi)), Sense::click());
-            if resp.hovered() {
-                hovered_interactive = true;
-            }
-
-            let fill = if narrowed {
-                Color32::from_rgb(0x16, 0x26, 0x33)
-            } else if is_open || resp.hovered() {
-                theme::TAB_ACTIVE
-            } else {
-                theme::CHIP
-            };
-            let stroke = if kb_focus {
-                (2.5, theme::FOCUS_CYAN)
-            } else if narrowed {
-                (1.2, Color32::from_rgb(0x38, 0x7A, 0xA8))
-            } else if is_open || resp.hovered() {
-                (1.2, theme::LINE_HOVER)
-            } else {
-                (1.0, theme::LINE)
-            };
-            canvas.draw_panel(painter, rect, 10.0, fill, Some(stroke));
-            canvas.draw_text_ellipsis(
-                painter,
-                Pos2::new(rect.min.x + canvas.s(18.0), rect.center().y),
-                Align2::LEFT_CENTER,
-                &caption,
-                cap_font,
-                theme::TEXT_DIM,
-                cap_w + 4.0,
-            );
-            canvas.draw_text_ellipsis(
-                painter,
-                Pos2::new(rect.min.x + canvas.s(18.0 + cap_w + 10.0), rect.center().y),
-                Align2::LEFT_CENTER,
-                &value_text,
-                val_font,
-                if narrowed {
-                    Color32::from_rgb(0x7D, 0xD3, 0xFC)
-                } else {
-                    theme::TEXT_WHITE
-                },
-                val_w + 4.0,
-            );
-            draw_caret(
-                painter,
-                Pos2::new(rect.max.x - canvas.s(22.0), rect.center().y),
-                canvas.s(6.0),
-                is_open,
-                if is_open || resp.hovered() {
-                    theme::TEXT_WHITE
-                } else {
-                    theme::TEXT_MUTED
-                },
-            );
-            if resp.clicked() {
-                if let Some(ds) = state.details.as_mut() {
-                    ds.zone = DetailsZone::Filters;
-                    ds.filter_index = fi;
-                    ds.open_filter = if ds.open_filter == Some(kind) {
-                        None
-                    } else {
-                        Some(kind)
-                    };
-                }
-            }
-            px += w + 10.0;
+    // --- Inline Quality / Codec Filter Chip Bar + Source/Language Dropdowns ---
+    let chip_bar_h = 34.0;
+    let chip_cy = cur_y + chip_bar_h * 0.5;
+    let mut cx = rx;
+    let chip_font = theme::font_medium(12.0);
+    for chip in QuickChip::ALL {
+        let label = chip.label();
+        let tw = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), chip_font.clone(), theme::ON_SURFACE)
+            .size()
+            .x;
+        let w = tw + 22.0;
+        let rect = Rect::from_min_size(Pos2::new(cx, chip_cy - 13.0), Vec2::new(w, 26.0));
+        let resp = ui.interact(rect, ui.id().with(("det_qchip", chip as u8)), Sense::click());
+        if resp.hovered() {
+            hovered_interactive = true;
         }
-
-        if det_state.filter.is_active() {
-            let font = theme::font_medium(canvas.s(18.5));
-            let tw = text_width(painter, canvas, "Clear", font.clone());
-            let w = tw + 32.0;
-            let rect = canvas.rect(px, filter_y, w, filter_h);
-            let resp = ui.interact(rect, ui.id().with("det_filter_clear"), Sense::click());
-            if resp.hovered() {
-                hovered_interactive = true;
-            }
-            canvas.draw_panel(
-                painter,
-                rect,
-                10.0,
-                if resp.hovered() {
-                    theme::TAB_ACTIVE
+        let active = chip == quick_chip && !det_state.filter.is_active();
+        let selected = chip == quick_chip && chip != QuickChip::All;
+        let is_on = active || selected;
+        let p = ui.painter();
+        canvas.draw_panel(
+            p,
+            rect,
+            theme::RADIUS_PILL,
+            if is_on || resp.hovered() {
+                theme::SURFACE_CONTAINER_HIGH
+            } else {
+                theme::SURFACE_CONTAINER
+            },
+            Some((
+                1.0,
+                if is_on {
+                    theme::PRIMARY
+                } else if resp.hovered() {
+                    theme::OUTLINE
                 } else {
-                    Color32::TRANSPARENT
+                    theme::OUTLINE_VARIANT
                 },
-                Some((
-                    1.0,
-                    if resp.hovered() {
-                        theme::LINE_HOVER
-                    } else {
-                        theme::LINE
-                    },
-                )),
-            );
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "Clear",
-                font,
-                if resp.hovered() {
-                    theme::TEXT_WHITE
-                } else {
-                    theme::TEXT_MUTED
-                },
-            );
-            if resp.clicked() {
+            )),
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            chip_font.clone(),
+            if is_on {
+                theme::PRIMARY
+            } else if resp.hovered() {
+                theme::ON_SURFACE
+            } else {
+                theme::ON_SURFACE_VARIANT
+            },
+        );
+        if resp.clicked() {
+            quick_chip = chip;
+            ui.ctx().data_mut(|d| d.insert_temp(chip_id, quick_chip));
+            if chip == QuickChip::All && det_state.filter.is_active() {
                 intent = UiIntent::ClearStreamFilters;
             }
         }
-
-        if det_state.loading_streams && !det_state.streams.is_empty() {
-            painter.text(
-                canvas.pos(rx + rw, filter_y + filter_h * 0.5),
-                Align2::RIGHT_CENTER,
-                "Loading more…",
-                theme::font_regular(canvas.s(18.0)),
-                theme::TEXT_MUTED,
-            );
-        }
+        cx += w + 6.0;
     }
 
-    // --- Expanded Filter Option Tray (cleanly padded, non-overlapping thin scrollbar + wheel scroll) ---
-    let mut list_y = filter_y + filter_h + 14.0;
+    // Right-aligned Source & Language filter dropdown pills (preserves addon/language filtering)
+    let mut fx = rx + rw;
+    for (fi, kind) in [FilterKind::Language, FilterKind::Source]
+        .into_iter()
+        .enumerate()
+    {
+        let val = match kind {
+            FilterKind::Source => det_state.filter.source.as_deref(),
+            FilterKind::Language => det_state.filter.language.as_deref(),
+            FilterKind::Quality => det_state.filter.quality.as_deref(),
+        };
+        let label = format!("{}: {}", kind.label(), val.unwrap_or("All"));
+        let w = (ui
+            .painter()
+            .layout_no_wrap(label.clone(), chip_font.clone(), theme::ON_SURFACE)
+            .size()
+            .x
+            + 24.0)
+            .min(180.0);
+        let rect = Rect::from_min_size(Pos2::new(fx - w, chip_cy - 13.0), Vec2::new(w, 26.0));
+        if rect.min.x < cx + 8.0 {
+            break;
+        }
+        let resp = ui.interact(rect, ui.id().with(("det_adv_f", fi)), Sense::click());
+        if resp.hovered() {
+            hovered_interactive = true;
+        }
+        let is_open = det_state.open_filter == Some(kind);
+        let narrowed = val.is_some();
+        let p = ui.painter();
+        canvas.draw_panel(
+            p,
+            rect,
+            theme::RADIUS_CONTROL,
+            if is_open || resp.hovered() {
+                theme::SURFACE_CONTAINER_HIGH
+            } else {
+                theme::SURFACE_CONTAINER
+            },
+            Some((
+                1.0,
+                if narrowed || is_open {
+                    theme::PRIMARY
+                } else if resp.hovered() {
+                    theme::OUTLINE
+                } else {
+                    theme::OUTLINE_VARIANT
+                },
+            )),
+        );
+        canvas.draw_text_ellipsis(
+            p,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            &label,
+            chip_font.clone(),
+            if narrowed {
+                theme::PRIMARY
+            } else {
+                theme::ON_SURFACE_VARIANT
+            },
+            w - 14.0,
+        );
+        if resp.clicked() {
+            if let Some(ds) = state.details.as_mut() {
+                ds.open_filter = if ds.open_filter == Some(kind) {
+                    None
+                } else {
+                    Some(kind)
+                };
+            }
+        }
+        fx -= w + 6.0;
+    }
+    cur_y += chip_bar_h + 10.0;
+
+    // Optional expanded Source / Language filter tray
     if let Some(open_kind) = det_state.open_filter {
         let opts = det_state.filter_options(open_kind);
         let current = match open_kind {
@@ -869,59 +1035,41 @@ pub fn render(
             FilterKind::Quality => det_state.filter.quality.clone(),
             FilterKind::Language => det_state.filter.language.clone(),
         };
-        let tray_h = 74.0;
-        let tray_rect = canvas.rect(rx, list_y, rw, tray_h);
+        let tray_h = 40.0;
+        let tray_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw, tray_h));
         canvas.draw_panel(
-            painter,
+            ui.painter(),
             tray_rect,
-            12.0,
-            theme::PANEL_DARK,
-            Some((1.0, theme::LINE)),
+            theme::RADIUS_CONTROL,
+            theme::SURFACE_CONTAINER_LOW,
+            Some((1.0, theme::OUTLINE_VARIANT)),
         );
         redirect_wheel_horizontal(ui, tray_rect);
-
-        let inner_tray = Rect::from_min_max(
-            Pos2::new(
-                tray_rect.min.x + canvas.s(14.0),
-                tray_rect.min.y + canvas.s(10.0),
-            ),
-            Pos2::new(
-                tray_rect.max.x - canvas.s(14.0),
-                tray_rect.max.y - canvas.s(6.0),
-            ),
-        );
-        let font = theme::font_medium(canvas.s(18.5));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_tray), |ui| {
+        let inner = tray_rect.shrink2(Vec2::new(10.0, 6.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt(("det_filter_opts", open_kind as u8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = canvas.s(8.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         for (val, label, count) in opts {
-                            let text = format!("{label} ({count})");
                             let active = val == current;
                             let btn = egui::Button::new(
-                                egui::RichText::new(text).font(font.clone()).color(if active {
-                                    theme::BG_BLACK
-                                } else {
-                                    theme::TEXT_WHITE
-                                }),
+                                egui::RichText::new(format!("{label} ({count})"))
+                                    .font(theme::font_medium(12.0))
+                                    .color(if active {
+                                        theme::ON_PRIMARY
+                                    } else {
+                                        theme::ON_SURFACE
+                                    }),
                             )
                             .fill(if active {
-                                theme::TEXT_WHITE
+                                theme::PRIMARY
                             } else {
-                                theme::CHIP
+                                theme::SURFACE_CONTAINER
                             })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if active {
-                                    theme::TEXT_WHITE
-                                } else {
-                                    theme::LINE
-                                },
-                            ))
-                            .min_size(Vec2::new(0.0, canvas.s(36.0)))
-                            .corner_radius(canvas.radius(8.0));
+                            .min_size(Vec2::new(0.0, 24.0))
+                            .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
                             let resp = ui.add(btn);
                             if resp.hovered() {
                                 hovered_interactive = true;
@@ -936,46 +1084,127 @@ pub fn render(
                     });
                 });
         });
-        list_y += tray_h + 14.0;
+        cur_y += tray_h + 10.0;
     }
 
-    // --- Stream List ---
-    let list_h = (DESIGN_H - list_y - 36.0).max(200.0);
-    let list_rect = canvas.rect(rx, list_y, rw, list_h);
+    // --- High-Density Interactive Stream Table ---
+    let table_h = (body_bottom - cur_y).max(160.0);
+    let table_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw, table_h));
     canvas.draw_panel(
-        painter,
-        list_rect,
-        14.0,
-        theme::PANEL_DARK,
-        Some((1.0, theme::LINE)),
+        ui.painter(),
+        table_rect,
+        theme::RADIUS_CARD,
+        theme::SURFACE_CONTAINER,
+        Some((1.0, theme::OUTLINE_VARIANT)),
     );
 
-    let inner_rect = list_rect.shrink(canvas.s(14.0));
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+    // Table header (34px)
+    let hdr_h = 34.0;
+    let hdr_rect = Rect::from_min_size(table_rect.min, Vec2::new(rw, hdr_h));
+    let actions_col_w = 128.0;
+    let seeds_col_w = 72.0;
+    let size_col_w = 84.0;
+    let qual_col_w = 86.0;
+    let src_col_w = (rw - actions_col_w - seeds_col_w - size_col_w - qual_col_w - 32.0).max(140.0);
+
+    let x_src = table_rect.min.x + 16.0;
+    let x_qual = x_src + src_col_w + 8.0;
+    let x_size = x_qual + qual_col_w + size_col_w;
+    let x_seeds = x_size + seeds_col_w;
+    let x_actions_right = table_rect.max.x - 14.0;
+
+    {
+        let p = ui.painter();
+        p.rect_filled(
+            hdr_rect.shrink(1.0),
+            theme::corner_radius(theme::RADIUS_CARD - 1.0),
+            theme::SURFACE_CONTAINER_LOW,
+        );
+        p.line_segment(
+            [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+            Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        );
+        let h_font = theme::font_bold(11.0);
+        let h_cy = hdr_rect.center().y;
+        p.text(
+            Pos2::new(x_src, h_cy),
+            Align2::LEFT_CENTER,
+            "RELEASE / ADDON SOURCE",
+            h_font.clone(),
+            theme::OUTLINE,
+        );
+        p.text(
+            Pos2::new(x_qual, h_cy),
+            Align2::LEFT_CENTER,
+            "QUALITY",
+            h_font.clone(),
+            theme::OUTLINE,
+        );
+        p.text(
+            Pos2::new(x_size - 8.0, h_cy),
+            Align2::RIGHT_CENTER,
+            "SIZE",
+            h_font.clone(),
+            theme::OUTLINE,
+        );
+        p.text(
+            Pos2::new(x_seeds - 8.0, h_cy),
+            Align2::RIGHT_CENTER,
+            "SEEDS",
+            h_font.clone(),
+            theme::OUTLINE,
+        );
+        p.text(
+            Pos2::new(x_actions_right, h_cy),
+            Align2::RIGHT_CENTER,
+            "ACTIONS",
+            h_font,
+            theme::OUTLINE,
+        );
+    }
+
+    // Table body
+    let list_inner = Rect::from_min_max(
+        Pos2::new(table_rect.min.x + 1.0, hdr_rect.max.y),
+        Pos2::new(table_rect.max.x - 1.0, table_rect.max.y - 1.0),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(list_inner), |ui| {
         if det_state.loading_streams && det_state.streams.is_empty() {
-            ui.label(
-                egui::RichText::new("Loading streams...")
-                    .font(theme::font_medium(canvas.s(22.0)))
-                    .color(theme::TEXT_MUTED),
-            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("Loading streams…")
+                        .font(theme::font_medium(13.5))
+                        .color(theme::ON_SURFACE_VARIANT),
+                );
+            });
             return;
         }
         if let Some(err) = &det_state.error {
-            ui.label(
-                egui::RichText::new(err)
-                    .font(theme::font_medium(canvas.s(21.0)))
-                    .color(theme::LIVE_RED),
-            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(theme::font_medium(13.5))
+                        .color(theme::SECONDARY),
+                );
+            });
             return;
         }
         if visible.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    "No matching streams found. Try clearing filters or switching provider.",
-                )
-                .font(theme::font_regular(canvas.s(21.0)))
-                .color(theme::TEXT_MUTED),
-            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new(
+                        "No matching streams found. Try clearing filters or switching provider.",
+                    )
+                    .font(theme::font_regular(13.5))
+                    .color(theme::OUTLINE),
+                );
+            });
             return;
         }
 
@@ -990,161 +1219,257 @@ pub fn render(
                     let kb_selected = kb_nav
                         && det_state.zone == DetailsZone::Streams
                         && vis_idx == det_state.stream_index;
-                    let row_h = canvas.s(92.0);
-                    let (row_rect, resp) = ui.allocate_exact_size(
+
+                    let row_h = 54.0;
+                    let (row_rect, row_resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), row_h),
                         Sense::click(),
                     );
-                    if resp.hovered() {
+                    if row_resp.hovered() {
                         hovered_interactive = true;
                     }
-                    let p = ui.painter();
-                    let row_fill = if kb_selected || resp.hovered() {
-                        theme::CHIP
-                    } else {
-                        theme::PANEL
-                    };
-                    let stroke = if kb_selected {
-                        Some((2.0, theme::FOCUS_CYAN))
-                    } else if resp.hovered() {
-                        Some((1.2, theme::LINE_HOVER))
-                    } else {
-                        Some((1.0, theme::LINE))
-                    };
-                    canvas.draw_panel(p, row_rect, 10.0, row_fill, stroke);
 
-                    // Subtle semantic quality badge on the left
-                    let q_text = quality_bucket(rel);
-                    let (q_bg, q_border, q_fg) = quality_colors(&q_text);
-                    let q_rect = Rect::from_min_size(
-                        Pos2::new(
-                            row_rect.min.x + canvas.s(16.0),
-                            row_rect.center().y - canvas.s(19.0),
-                        ),
-                        Vec2::new(canvas.s(96.0), canvas.s(38.0)),
+                    // Right-aligned row action buttons: Play (62x28) + Download (30x28)
+                    let play_btn_rect = Rect::from_min_size(
+                        Pos2::new(row_rect.max.x - 14.0 - 62.0, row_rect.center().y - 14.0),
+                        Vec2::new(62.0, 28.0),
                     );
-                    canvas.draw_panel(p, q_rect, 8.0, q_bg, Some((1.0, q_border)));
+                    let dl_btn_rect = Rect::from_min_size(
+                        Pos2::new(play_btn_rect.min.x - 6.0 - 30.0, row_rect.center().y - 14.0),
+                        Vec2::new(30.0, 28.0),
+                    );
+                    let play_resp = ui.interact(
+                        play_btn_rect,
+                        ui.id().with(("det_row_play", orig_idx)),
+                        Sense::click(),
+                    );
+                    let dl_resp = ui
+                        .interact(
+                            dl_btn_rect,
+                            ui.id().with(("det_row_dl", orig_idx)),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Download stream");
+                    let any_hover = row_resp.hovered() || play_resp.hovered() || dl_resp.hovered();
+                    if any_hover {
+                        hovered_interactive = true;
+                    }
+
+                    let p = ui.painter();
+                    let row_bg = if kb_selected || any_hover {
+                        theme::SURFACE_CONTAINER_HIGH
+                    } else if vis_idx % 2 == 1 {
+                        Color32::from_rgb(0x1A, 0x1C, 0x23)
+                    } else {
+                        theme::SURFACE_CONTAINER
+                    };
+                    p.rect_filled(row_rect, egui::CornerRadius::ZERO, row_bg);
+                    p.line_segment(
+                        [row_rect.left_bottom(), row_rect.right_bottom()],
+                        Stroke::new(1.0, Color32::from_rgba_premultiplied(0x3E, 0x48, 0x4F, 0x55)),
+                    );
+                    if kb_selected {
+                        let accent = Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h));
+                        p.rect_filled(accent, egui::CornerRadius::ZERO, theme::PRIMARY_BRIGHT);
+                    }
+
+                    // Col 1: Release / Addon Source + compact badges + filename
+                    let r_x_src = row_rect.min.x + 15.0;
+                    let src_text = format!(
+                        "{} · {}",
+                        provider_tag(rel.provider),
+                        rel.source_label()
+                    );
+                    let src_rect = canvas.draw_text_ellipsis(
+                        p,
+                        Pos2::new(r_x_src, row_rect.min.y + 18.0),
+                        Align2::LEFT_CENTER,
+                        &src_text,
+                        theme::font_medium(13.0),
+                        theme::ON_SURFACE,
+                        src_col_w - 8.0,
+                    );
+
+                    // Inline compact codec/HDR badges next to source if room permits
+                    let mut bx = src_rect.max.x + 8.0;
+                    let b_max_x = r_x_src + src_col_w - 4.0;
+                    let badges = extract_nuvio_badges(rel);
+                    let tag_font = theme::font_mono(10.0);
+                    for (txt, is_amber) in compact_badges(&badges) {
+                        let tw = p
+                            .layout_no_wrap(txt.clone(), tag_font.clone(), theme::ON_SURFACE)
+                            .size()
+                            .x
+                            + 10.0;
+                        if bx + tw > b_max_x {
+                            break;
+                        }
+                        let t_rect = Rect::from_min_size(
+                            Pos2::new(bx, row_rect.min.y + 10.0),
+                            Vec2::new(tw, 16.0),
+                        );
+                        canvas.draw_panel(
+                            p,
+                            t_rect,
+                            theme::RADIUS_BADGE,
+                            theme::SURFACE_CONTAINER_HIGHEST,
+                            None,
+                        );
+                        p.text(
+                            t_rect.center(),
+                            Align2::CENTER_CENTER,
+                            &txt,
+                            tag_font.clone(),
+                            if is_amber {
+                                theme::TERTIARY
+                            } else {
+                                theme::ON_SURFACE_VARIANT
+                            },
+                        );
+                        bx += tw + 4.0;
+                    }
+
+                    canvas.draw_text_ellipsis(
+                        p,
+                        Pos2::new(r_x_src, row_rect.min.y + 38.0),
+                        Align2::LEFT_CENTER,
+                        &rel.filename,
+                        theme::font_regular(11.5),
+                        theme::OUTLINE,
+                        src_col_w - 6.0,
+                    );
+
+                    // Col 2: Quality badge
+                    let q_text = quality_bucket(rel);
+                    let is_4k = q_text.starts_with("4K");
+                    let is_1080 = q_text.starts_with("1080");
+                    let q_rect = Rect::from_min_size(
+                        Pos2::new(x_qual - 1.0, row_rect.center().y - 11.0),
+                        Vec2::new(66.0, 22.0),
+                    );
+                    canvas.draw_panel(
+                        p,
+                        q_rect,
+                        theme::RADIUS_BADGE,
+                        theme::SURFACE_CONTAINER_HIGHEST,
+                        Some((
+                            1.0,
+                            if is_4k {
+                                theme::TERTIARY_AMBER
+                            } else if is_1080 {
+                                theme::PRIMARY
+                            } else {
+                                theme::OUTLINE_VARIANT
+                            },
+                        )),
+                    );
                     p.text(
                         q_rect.center(),
                         Align2::CENTER_CENTER,
                         &q_text,
-                        theme::font_bold(canvas.s(18.5)),
-                        q_fg,
+                        theme::font_mono(11.0),
+                        if is_4k {
+                            theme::TERTIARY
+                        } else if is_1080 {
+                            theme::PRIMARY
+                        } else {
+                            theme::ON_SURFACE_VARIANT
+                        },
                     );
 
-                    // Line 1: source + size. Line 2: refined understated tag chips. Line 3: file name.
-                    let tx = q_rect.max.x + canvas.s(18.0);
-                    let avail = (row_rect.width() / canvas.scale) - 310.0;
-                    let mut meta = vec![rel.source_label().to_string()];
-                    if let Some(sz) = rel.size_bytes.filter(|&b| b > 0) {
-                        meta.push(format_bytes(sz));
-                    }
-                    canvas.draw_text_ellipsis(
-                        p,
-                        Pos2::new(tx, row_rect.min.y + canvas.s(20.0)),
-                        Align2::LEFT_CENTER,
-                        &meta.join("  •  "),
-                        theme::font_bold(canvas.s(21.0)),
-                        theme::TEXT_WHITE,
-                        avail,
+                    // Col 3: Size (monospace right-aligned)
+                    let size_str = rel
+                        .size_bytes
+                        .filter(|&b| b > 0)
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "—".to_string());
+                    p.text(
+                        Pos2::new(x_size - 9.0, row_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        &size_str,
+                        theme::font_mono(12.0),
+                        theme::ON_SURFACE_VARIANT,
                     );
 
-                    let mut cx = tx;
-                    let chip_y = row_rect.min.y + canvas.s(48.0);
-                    let chip_font = theme::font_medium(canvas.s(15.0));
-                    for tag in stream_chips(rel) {
-                        let cw = p
-                            .layout_no_wrap(tag.text.clone(), chip_font.clone(), tag.fg)
-                            .size()
-                            .x
-                            + canvas.s(18.0);
-                        if cx + cw > tx + canvas.s(avail) {
-                            break;
-                        }
-                        let chip = Rect::from_min_size(
-                            Pos2::new(cx, chip_y - canvas.s(12.0)),
-                            Vec2::new(cw, canvas.s(24.0)),
-                        );
-                        canvas.draw_panel(p, chip, 6.0, tag.bg, Some((1.0, tag.border)));
-                        p.text(
-                            chip.center(),
-                            Align2::CENTER_CENTER,
-                            &tag.text,
-                            chip_font.clone(),
-                            tag.fg,
-                        );
-                        cx += cw + canvas.s(6.0);
-                    }
-
-                    canvas.draw_text_ellipsis(
-                        p,
-                        Pos2::new(tx, row_rect.min.y + canvas.s(75.0)),
-                        Align2::LEFT_CENTER,
-                        &rel.filename,
-                        theme::font_regular(canvas.s(17.0)),
-                        theme::TEXT_DIM,
-                        avail,
+                    // Col 4: Seeds (monospace right-aligned)
+                    let seeds_str = extract_seeds(rel);
+                    p.text(
+                        Pos2::new(x_seeds - 9.0, row_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        &seeds_str,
+                        theme::font_mono(12.0),
+                        if seeds_str == "HTTP" {
+                            theme::PRIMARY
+                        } else {
+                            theme::OUTLINE
+                        },
                     );
 
-                    // Right-side Download button (compact desktop style)
-                    let dl_rect = Rect::from_min_size(
-                        Pos2::new(
-                            row_rect.max.x - canvas.s(146.0),
-                            row_rect.center().y - canvas.s(19.0),
-                        ),
-                        Vec2::new(canvas.s(130.0), canvas.s(38.0)),
-                    );
-                    let dl_resp = ui.interact(
-                        dl_rect,
-                        ui.id().with(("det_dl_stream", orig_idx)),
-                        Sense::click(),
-                    );
-                    if dl_resp.hovered() {
-                        hovered_interactive = true;
-                    }
+                    // Col 5: Download + Play buttons
                     canvas.draw_panel(
                         p,
-                        dl_rect,
-                        8.0,
+                        dl_btn_rect,
+                        theme::RADIUS_CONTROL,
                         if dl_resp.hovered() {
-                            theme::TAB_ACTIVE
+                            theme::SURFACE_CONTAINER_HIGHEST
                         } else {
-                            theme::PANEL_DARK
+                            theme::SURFACE_CONTAINER_LOW
                         },
                         Some((
                             1.0,
                             if dl_resp.hovered() {
-                                theme::LINE_HOVER
+                                theme::OUTLINE
                             } else {
-                                theme::LINE
+                                theme::OUTLINE_VARIANT
                             },
                         )),
                     );
                     icons::draw_download(
                         p,
-                        Pos2::new(dl_rect.min.x + canvas.s(20.0), dl_rect.center().y),
-                        canvas.s(17.0),
+                        dl_btn_rect.center(),
+                        13.0,
                         if dl_resp.hovered() {
-                            theme::TEXT_WHITE
+                            theme::ON_SURFACE
                         } else {
-                            theme::TEXT_MUTED
+                            theme::ON_SURFACE_VARIANT
                         },
                     );
-                    p.text(
-                        Pos2::new(dl_rect.min.x + canvas.s(38.0), dl_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        "Download",
-                        theme::font_medium(canvas.s(17.0)),
-                        if dl_resp.hovered() {
-                            theme::TEXT_WHITE
+
+                    canvas.draw_panel(
+                        p,
+                        play_btn_rect,
+                        theme::RADIUS_CONTROL,
+                        if play_resp.hovered() {
+                            theme::PRIMARY_BRIGHT
+                        } else if any_hover {
+                            theme::PRIMARY
                         } else {
-                            theme::TEXT_MUTED
+                            theme::SURFACE_CONTAINER_HIGHEST
                         },
+                        None,
+                    );
+                    let play_fg = if any_hover {
+                        theme::ON_PRIMARY
+                    } else {
+                        theme::ON_SURFACE
+                    };
+                    icons::draw_play(
+                        p,
+                        Pos2::new(play_btn_rect.min.x + 15.0, play_btn_rect.center().y),
+                        10.0,
+                        play_fg,
+                    );
+                    p.text(
+                        Pos2::new(play_btn_rect.min.x + 25.0, play_btn_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "Play",
+                        theme::font_bold(12.0),
+                        play_fg,
                     );
 
                     if dl_resp.clicked() {
                         intent = UiIntent::DownloadRelease(rel.clone());
-                    } else if resp.clicked() {
+                    } else if play_resp.clicked() || row_resp.clicked() {
                         if let Some(ds) = state.details.as_mut() {
                             ds.stream_index = vis_idx;
                             ds.zone = DetailsZone::Streams;
@@ -1153,13 +1478,11 @@ pub fn render(
                     }
 
                     if vis_idx == det_state.stream_index && det_state.scroll_to_focus {
-                        resp.scroll_to_me(Some(egui::Align::Center));
+                        row_resp.scroll_to_me(Some(egui::Align::Center));
                         if let Some(ds) = state.details.as_mut() {
                             ds.scroll_to_focus = false;
                         }
                     }
-
-                    ui.add_space(canvas.s(8.0));
                 }
             });
     });
@@ -1171,8 +1494,6 @@ pub fn render(
     intent
 }
 
-/// Converts vertical mouse-wheel scrolling into horizontal scrolling when the pointer
-/// is inside a horizontal chip strip.
 fn redirect_wheel_horizontal(ui: &Ui, rect: Rect) {
     if ui.rect_contains_pointer(rect) {
         ui.input_mut(|i| {
@@ -1182,57 +1503,6 @@ fn redirect_wheel_horizontal(ui: &Ui, rect: Rect) {
     }
 }
 
-/// Width of `text` in design-canvas units (fonts passed in are already scaled).
-fn text_width(painter: &Painter, canvas: &Canvas, text: &str, font: FontId) -> f32 {
-    painter
-        .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
-        .size()
-        .x
-        / canvas.scale.max(0.01)
-}
-
-/// Small filled dropdown triangle (down when closed, up when open).
-fn draw_caret(painter: &Painter, center: Pos2, r: f32, open: bool, color: Color32) {
-    let pts = if open {
-        vec![
-            center + Vec2::new(-r, r * 0.5),
-            center + Vec2::new(r, r * 0.5),
-            center + Vec2::new(0.0, -r * 0.7),
-        ]
-    } else {
-        vec![
-            center + Vec2::new(-r, -r * 0.5),
-            center + Vec2::new(r, -r * 0.5),
-            center + Vec2::new(0.0, r * 0.7),
-        ]
-    };
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
-/// Restrained desktop quality badge colors (bg, border, fg).
-fn quality_colors(q: &str) -> (Color32, Color32, Color32) {
-    if q.starts_with("4K") {
-        (
-            Color32::from_rgb(0x27, 0x20, 0x13),
-            Color32::from_rgb(0x5A, 0x45, 0x1E),
-            Color32::from_rgb(0xF6, 0xC4, 0x53),
-        )
-    } else if q.starts_with("1080") {
-        (
-            Color32::from_rgb(0x14, 0x22, 0x30),
-            Color32::from_rgb(0x2A, 0x4A, 0x68),
-            Color32::from_rgb(0x7D, 0xD3, 0xFC),
-        )
-    } else {
-        (
-            theme::CHIP,
-            theme::LINE,
-            theme::TEXT_MUTED,
-        )
-    }
-}
-
-/// Short provider tag shown first on every stream row.
 fn provider_tag(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::MovieBox => "MB",
@@ -1245,74 +1515,44 @@ fn provider_tag(provider: ProviderKind) -> &'static str {
     }
 }
 
-/// Refined low-saturation desktop tag pills: dark tinted fill, subtle 1px border, readable text.
-fn stream_chips(rel: &Release) -> Vec<TagStyle> {
-    let b = extract_nuvio_badges(rel);
-    let mut out: Vec<TagStyle> = Vec::new();
-
-    let neutral = |text: String| TagStyle {
-        text,
-        bg: Color32::from_rgb(0x1B, 0x1E, 0x27),
-        border: Color32::from_rgb(0x2E, 0x33, 0x42),
-        fg: Color32::from_rgb(0xB8, 0xBE, 0xCE),
-    };
-    let amber = |text: String| TagStyle {
-        text,
-        bg: Color32::from_rgb(0x25, 0x1D, 0x14),
-        border: Color32::from_rgb(0x4F, 0x3B, 0x20),
-        fg: Color32::from_rgb(0xE8, 0xB4, 0x64),
-    };
-    let green = |text: String| TagStyle {
-        text,
-        bg: Color32::from_rgb(0x13, 0x24, 0x1D),
-        border: Color32::from_rgb(0x24, 0x4C, 0x3A),
-        fg: Color32::from_rgb(0x6E, 0xE7, 0xB7),
-    };
-    let red = |text: String| TagStyle {
-        text,
-        bg: Color32::from_rgb(0x2B, 0x15, 0x1A),
-        border: Color32::from_rgb(0x5E, 0x26, 0x30),
-        fg: Color32::from_rgb(0xFC, 0xA5, 0xA5),
-    };
-
-    out.push(neutral(provider_tag(rel.provider).to_string()));
-    if rel.source_label().to_ascii_lowercase().contains("torrent") {
-        out.push(amber("Torrent".into()));
-    }
-    if b.cached {
-        out.push(green("Cached".into()));
-    }
-    if let Some(w) = b.warning {
-        out.push(red(w.to_string()));
-    }
-    if let Some(c) = b.codec {
-        out.push(neutral(c.to_string()));
-    }
-    if let Some(s) = b.source {
-        out.push(neutral(s.to_string()));
-    }
+fn compact_badges(
+    b: &moviebox_tui::tui::widgets::NuvioBadgeSet,
+) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
     if let Some(h) = b.hdr {
-        out.push(amber(h.to_string()));
+        out.push((h.to_string(), true));
     }
     if let Some(a) = b.audio {
-        let text = match b.channels {
-            Some(ch) => format!("{a} {ch}"),
-            None => a.to_string(),
-        };
-        out.push(neutral(text));
+        out.push((a.to_string(), false));
     }
-    if let Some(bd) = b.bit_depth {
-        out.push(neutral(bd.to_string()));
+    if let Some(c) = b.codec {
+        out.push((c.to_string(), false));
     }
-    if let Some(l) = b.language.as_deref() {
-        let short: String = l.chars().take(18).collect();
-        out.push(neutral(short));
+    if b.cached {
+        out.push(("Cached".to_string(), false));
+    }
+    out
+}
+
+fn extract_seeds(rel: &Release) -> String {
+    let combined = format!("{} {}", rel.source_label(), rel.filename);
+    // Look for common torrent seed indicators like "👤 142" or "S:142"
+    if let Some(idx) = combined.find('👤') {
+        let rest = &combined[idx + '👤'.len_utf8()..];
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return digits;
+        }
     }
     if rel
         .direct_url()
-        .is_some_and(|u| u.to_ascii_lowercase().starts_with("https://"))
+        .is_some_and(|u| u.to_ascii_lowercase().starts_with("http"))
     {
-        out.push(green("HTTPS".into()));
+        return "HTTP".to_string();
     }
-    out
+    "—".to_string()
 }

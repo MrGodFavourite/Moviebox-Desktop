@@ -1,4 +1,5 @@
-//! Drawing layer: 2576x1449 scaled letterboxed canvas, theme, icons, and screens.
+//! Drawing layer: fluid desktop canvas, theme tokens, vector icons, shared top navigation bar,
+//! and screens.
 
 pub mod canvas;
 pub mod details;
@@ -8,3 +9,4 @@ pub mod livetv;
 pub mod menu;
 pub mod modals;
 pub mod theme;
+pub mod topbar;

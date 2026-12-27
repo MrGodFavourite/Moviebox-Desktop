@@ -23,7 +23,7 @@ pub fn draw_play(painter: &Painter, center: Pos2, size: f32, color: Color32) {
 pub fn draw_search(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size * 0.30;
     let ring_center = Pos2::new(center.x - size * 0.08, center.y - size * 0.08);
-    let stroke = Stroke::new((size * 0.11).max(1.5), color);
+    let stroke = Stroke::new((size * 0.11).max(1.4), color);
     painter.circle_stroke(ring_center, r, stroke);
 
     let dir = Vec2::new(0.707, 0.707);
@@ -53,7 +53,7 @@ pub fn draw_star(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
 
 /// Left-pointing back arrow centered at `center`.
 pub fn draw_back_arrow(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let stroke = Stroke::new((size * 0.11).max(1.8), color);
+    let stroke = Stroke::new((size * 0.11).max(1.5), color);
     let half = size * 0.34;
     let left = Pos2::new(center.x - half, center.y);
     let right = Pos2::new(center.x + half, center.y);
@@ -114,7 +114,7 @@ pub fn draw_heart(painter: &Painter, center: Pos2, size: f32, color: Color32, fi
 
 /// Download arrow + tray icon.
 pub fn draw_download(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let stroke = Stroke::new((size * 0.10).max(1.5), color);
+    let stroke = Stroke::new((size * 0.10).max(1.4), color);
     let h = size * 0.32;
     painter.line_segment(
         [
@@ -201,7 +201,7 @@ pub fn draw_addons(painter: &Painter, center: Pos2, size: f32, color: Color32) {
 
 /// Gear / Settings icon.
 pub fn draw_settings(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let stroke = Stroke::new((size * 0.09).max(1.4), color);
+    let stroke = Stroke::new((size * 0.09).max(1.3), color);
     let outer = size * 0.34;
     let inner = size * 0.14;
     painter.circle_stroke(center, inner, stroke);
@@ -218,4 +218,32 @@ pub fn draw_settings(painter: &Painter, center: Pos2, size: f32, color: Color32)
         );
         painter.line_segment([p0, p1], stroke);
     }
+}
+
+/// Circular reload / refresh icon centered at `center`.
+pub fn draw_reload(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new((size * 0.10).max(1.4), color);
+    let r = size * 0.32;
+    let steps = 14;
+    let start_angle = -std::f32::consts::FRAC_PI_4;
+    let sweep = std::f32::consts::TAU * 0.78;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = start_angle + sweep * (i as f32 / steps as f32);
+        pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+    }
+    for pair in pts.windows(2) {
+        painter.line_segment([pair[0], pair[1]], stroke);
+    }
+    // Arrowhead at the start_angle tip
+    let tip = pts[0];
+    let head = size * 0.18;
+    painter.line_segment(
+        [tip, Pos2::new(tip.x - head, tip.y - head * 0.15)],
+        stroke,
+    );
+    painter.line_segment(
+        [tip, Pos2::new(tip.x + head * 0.15, tip.y - head)],
+        stroke,
+    );
 }

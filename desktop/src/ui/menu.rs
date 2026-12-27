@@ -1,7 +1,7 @@
-//! Quick Menu overlay matching `overview-new.png` (top-right panel),
-//! with physical desktop keyboard input and NO on-screen keyboard.
+//! Quick Menu & Command Search overlay adapted to fluid desktop windowing
+//! with physical keyboard input, provider switcher, and trending suggestions.
 
-use egui::{Align2, Color32, Pos2, Sense, Ui};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::state::menu::MenuItem;
 use crate::state::{AppState, UiIntent};
@@ -13,79 +13,112 @@ const TRENDING_HINTS: &[&str] = &["Sci-Fi", "Action", "Thriller", "Anime", "New 
 
 pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
-    let painter = &ui.painter().clone();
+    let mut hovered_any = false;
 
-    // Dimmed backdrop over Home
-    let backdrop = Color32::from_rgba_premultiplied(0, 0, 0, 215);
-    painter.rect_filled(canvas.bounds, egui::CornerRadius::ZERO, backdrop);
+    // Dimmed backdrop
+    ui.painter().rect_filled(
+        canvas.bounds,
+        egui::CornerRadius::ZERO,
+        Color32::from_rgba_premultiplied(0, 0, 0, 185),
+    );
 
-    // Click outside panels to dismiss Quick Menu
     let bg_resp = ui.interact(canvas.bounds, ui.id().with("qm_backdrop"), Sense::click());
     if bg_resp.clicked() {
         intent = UiIntent::CloseQuickMenu;
     }
 
-    // --- Left Floating Navigation Panel ---
-    let left_rect = canvas.rect(112.0, 146.0, 560.0, 1084.0);
+    // Centered desktop command-palette container
+    let shell_w = (canvas.width() - 64.0).clamp(640.0, 920.0);
+    let shell_h = (canvas.height() - 80.0).clamp(420.0, 560.0);
+    let shell_rect = Rect::from_center_size(canvas.bounds.center(), Vec2::new(shell_w, shell_h));
+
     canvas.draw_panel(
-        painter,
-        left_rect,
-        24.0,
-        theme::PANEL,
-        Some((2.0, theme::LINE)),
+        ui.painter(),
+        shell_rect,
+        theme::RADIUS_CARD,
+        theme::SURFACE_CONTAINER,
+        Some((1.0, theme::OUTLINE_VARIANT)),
     );
+    ui.interact(shell_rect, ui.id().with("qm_shell_block"), Sense::click());
 
-    // Swallow clicks on blank panel space so they do not reach the backdrop.
-    ui.interact(left_rect, ui.id().with("qm_left_block"), Sense::click());
+    // --- Left Navigation Sidebar (220px) ---
+    let side_w = 220.0;
+    let side_rect = Rect::from_min_size(shell_rect.min, Vec2::new(side_w, shell_h));
+    {
+        let p = ui.painter();
+        p.rect_filled(
+            side_rect.shrink(1.0),
+            theme::corner_radius(theme::RADIUS_CARD - 1.0),
+            theme::SURFACE_CONTAINER_LOW,
+        );
+        p.line_segment(
+            [side_rect.right_top(), side_rect.right_bottom()],
+            Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        );
+        p.text(
+            Pos2::new(side_rect.min.x + 20.0, side_rect.min.y + 28.0),
+            Align2::LEFT_CENTER,
+            "MOVIEBOX",
+            theme::font_bold(15.0),
+            theme::ON_SURFACE,
+        );
+        p.circle_filled(
+            Pos2::new(side_rect.min.x + 104.0, side_rect.min.y + 24.0),
+            3.0,
+            theme::PRIMARY_BRIGHT,
+        );
+    }
 
-    // Red vertical accent bar + MOVIEBOX title
-    let red_bar = canvas.rect(158.0, 206.0, 10.0, 52.0);
-    canvas.draw_panel(painter, red_bar, 5.0, theme::MENU_RED, None);
-    painter.text(
-        canvas.pos(190.0, 232.0),
-        Align2::LEFT_CENTER,
-        "MOVIEBOX",
-        theme::font_bold(canvas.s(36.0)),
-        theme::TEXT_WHITE,
-    );
-
-    // 8 menu items with vector icons
-    let mut iy = 310.0;
+    let mut iy = side_rect.min.y + 58.0;
     for (idx, item) in MenuItem::ALL.iter().enumerate() {
-        let row_rect = canvas.rect(144.0, iy, 496.0, 92.0);
+        let row_rect = Rect::from_min_size(
+            Pos2::new(side_rect.min.x + 12.0, iy),
+            Vec2::new(side_w - 24.0, 38.0),
+        );
         let resp = ui.interact(row_rect, ui.id().with(("qm_item", idx)), Sense::click());
+        if resp.hovered() {
+            hovered_any = true;
+        }
         let selected = idx == state.menu.selected_side || resp.hovered();
+        let p = ui.painter();
         if selected {
-            canvas.draw_panel(painter, row_rect, 16.0, theme::TAB_ACTIVE, None);
+            canvas.draw_panel(
+                p,
+                row_rect,
+                theme::RADIUS_CONTROL,
+                theme::SURFACE_CONTAINER_HIGH,
+                if resp.hovered() {
+                    Some((1.0, theme::OUTLINE))
+                } else {
+                    None
+                },
+            );
         }
 
-        let icon_center = Pos2::new(row_rect.min.x + canvas.s(46.0), row_rect.center().y);
-        let icon_col = if selected {
-            theme::TEXT_WHITE
+        let icon_center = Pos2::new(row_rect.min.x + 18.0, row_rect.center().y);
+        let icon_col = if idx == state.menu.selected_side {
+            theme::PRIMARY
+        } else if resp.hovered() {
+            theme::ON_SURFACE
         } else {
-            theme::TEXT_MUTED
+            theme::ON_SURFACE_VARIANT
         };
-        let isz = canvas.s(32.0);
+        let isz = 15.0;
         match item {
-            MenuItem::Search => icons::draw_search(painter, icon_center, isz, icon_col),
-            MenuItem::Browse => icons::draw_browse(painter, icon_center, isz, icon_col),
-            MenuItem::Favorite => icons::draw_heart(painter, icon_center, isz, icon_col, false),
-            MenuItem::Download => icons::draw_download(painter, icon_center, isz, icon_col),
-            MenuItem::History => icons::draw_clock(painter, icon_center, isz, icon_col),
-            MenuItem::LiveTv => icons::draw_tv(painter, icon_center, isz, icon_col),
-            MenuItem::Addons => icons::draw_addons(painter, icon_center, isz, icon_col),
-            MenuItem::Settings => icons::draw_settings(painter, icon_center, isz, icon_col),
+            MenuItem::Search => icons::draw_search(p, icon_center, isz, icon_col),
+            MenuItem::Browse => icons::draw_browse(p, icon_center, isz, icon_col),
+            MenuItem::Favorite => icons::draw_heart(p, icon_center, isz, icon_col, false),
+            MenuItem::Download => icons::draw_download(p, icon_center, isz, icon_col),
+            MenuItem::History => icons::draw_clock(p, icon_center, isz, icon_col),
+            MenuItem::LiveTv => icons::draw_tv(p, icon_center, isz, icon_col),
+            MenuItem::Addons => icons::draw_addons(p, icon_center, isz, icon_col),
+            MenuItem::Settings => icons::draw_settings(p, icon_center, isz, icon_col),
         }
-
-        painter.text(
-            Pos2::new(row_rect.min.x + canvas.s(94.0), row_rect.center().y),
+        p.text(
+            Pos2::new(row_rect.min.x + 38.0, row_rect.center().y),
             Align2::LEFT_CENTER,
             item.label(),
-            if selected {
-                theme::font_bold(canvas.s(29.0))
-            } else {
-                theme::font_medium(canvas.s(28.0))
-            },
+            theme::font_medium(13.5),
             icon_col,
         );
 
@@ -93,90 +126,117 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             state.menu.selected_side = idx;
             intent = UiIntent::SelectMenuItem(*item);
         }
-        iy += 104.0;
+        iy += 42.0;
     }
 
-    // --- Right Center Search & Provider Area (NO on-screen keyboard) ---
-    let center_x = 840.0;
-    let center_w = 1480.0;
+    // --- Right Search & Provider Area ---
+    let right_x = side_rect.max.x + 24.0;
+    let right_w = (shell_rect.max.x - right_x - 24.0).max(260.0);
+    let mut cur_y = shell_rect.min.y + 24.0;
 
-    // Provider selector pills container
+    // Provider switcher pills
     let providers = state.enabled_providers();
-    let pill_bar = canvas.rect(center_x + 120.0, 210.0, center_w - 240.0, 84.0);
+    let prov_rect = Rect::from_min_size(Pos2::new(right_x, cur_y), Vec2::new(right_w, 34.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(prov_rect), |ui| {
+        egui::ScrollArea::horizontal()
+            .id_salt("qm_providers_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for prov in &providers {
+                        let active = *prov == state.active_provider;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(prov.label())
+                                .font(theme::font_medium(12.0))
+                                .color(if active {
+                                    theme::ON_PRIMARY
+                                } else {
+                                    theme::ON_SURFACE_VARIANT
+                                }),
+                        )
+                        .fill(if active {
+                            theme::PRIMARY
+                        } else {
+                            theme::SURFACE_CONTAINER_LOW
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if active {
+                                theme::PRIMARY
+                            } else {
+                                theme::OUTLINE_VARIANT
+                            },
+                        ))
+                        .min_size(Vec2::new(0.0, 28.0))
+                        .corner_radius(theme::corner_radius(theme::RADIUS_PILL));
+                        let resp = ui.add(btn);
+                        if resp.hovered() {
+                            hovered_any = true;
+                        }
+                        if resp.clicked() {
+                            intent = UiIntent::SwitchProvider(*prov);
+                        }
+                    }
+                });
+            });
+    });
+    cur_y += 48.0;
+
+    // Search Input Row
+    let search_rect = Rect::from_min_size(Pos2::new(right_x, cur_y), Vec2::new(right_w, 44.0));
     canvas.draw_panel(
-        painter,
-        pill_bar,
-        42.0,
-        theme::PANEL,
-        Some((2.0, theme::LINE)),
+        ui.painter(),
+        search_rect,
+        theme::RADIUS_CONTROL,
+        theme::SURFACE_CONTAINER_LOW,
+        Some((1.0, theme::OUTLINE_VARIANT)),
+    );
+    icons::draw_search(
+        ui.painter(),
+        Pos2::new(search_rect.min.x + 18.0, search_rect.center().y),
+        16.0,
+        theme::OUTLINE,
     );
 
-    ui.interact(pill_bar, ui.id().with("qm_pill_block"), Sense::click());
-
-    let count = providers.len().max(1) as f32;
-    let seg_w = (pill_bar.width() - canvas.s(24.0)) / count;
-    for (i, prov) in providers.iter().enumerate() {
-        let seg = egui::Rect::from_min_size(
-            Pos2::new(
-                pill_bar.min.x + canvas.s(12.0) + seg_w * (i as f32),
-                pill_bar.min.y + canvas.s(10.0),
-            ),
-            egui::Vec2::new(seg_w, pill_bar.height() - canvas.s(20.0)),
-        );
-        let resp = ui.interact(seg, ui.id().with(("qm_prov", i)), Sense::click());
-        let active = *prov == state.active_provider;
-        if active {
-            canvas.draw_panel(painter, seg, 32.0, theme::MENU_RED, None);
-        } else if resp.hovered() {
-            canvas.draw_panel(painter, seg, 32.0, theme::TAB_ACTIVE, None);
-        }
-        painter.text(
-            seg.center(),
-            Align2::CENTER_CENTER,
-            prov.label(),
-            theme::font_bold(canvas.s(26.0)),
-            if active {
-                theme::TEXT_WHITE
-            } else {
-                theme::TEXT_MUTED
-            },
-        );
-        if resp.clicked() {
-            intent = UiIntent::SwitchProvider(*prov);
-        }
+    let go_rect = Rect::from_min_size(
+        Pos2::new(search_rect.max.x - 84.0, search_rect.min.y + 6.0),
+        Vec2::new(78.0, 32.0),
+    );
+    let go_resp = ui.interact(go_rect, ui.id().with("qm_search_go"), Sense::click());
+    if go_resp.hovered() {
+        hovered_any = true;
+    }
+    canvas.draw_panel(
+        ui.painter(),
+        go_rect,
+        theme::RADIUS_CONTROL,
+        if go_resp.hovered() {
+            theme::PRIMARY_BRIGHT
+        } else {
+            theme::PRIMARY
+        },
+        None,
+    );
+    ui.painter().text(
+        go_rect.center(),
+        Align2::CENTER_CENTER,
+        "Search",
+        theme::font_bold(12.5),
+        theme::ON_PRIMARY,
+    );
+    if go_resp.clicked() && !state.menu.query.trim().is_empty() {
+        intent = UiIntent::SubmitSearch(state.menu.query.trim().to_string());
     }
 
-    // Large Search Input Pill (physical keyboard, full IME / non-English / paste support)
-    let search_rect = canvas.rect(center_x, 356.0, center_w, 104.0);
-    canvas.draw_panel(
-        painter,
-        search_rect,
-        52.0,
-        theme::PILL_BG,
-        Some((2.5, theme::LINE)),
-    );
-    ui.interact(search_rect, ui.id().with("qm_search_block"), Sense::click());
-    icons::draw_search(
-        painter,
-        Pos2::new(search_rect.min.x + canvas.s(54.0), search_rect.center().y),
-        canvas.s(34.0),
-        theme::TEXT_MUTED,
-    );
-
-    let input_rect = egui::Rect::from_min_max(
-        Pos2::new(
-            search_rect.min.x + canvas.s(100.0),
-            search_rect.min.y + canvas.s(18.0),
-        ),
-        Pos2::new(
-            search_rect.max.x - canvas.s(190.0),
-            search_rect.max.y - canvas.s(18.0),
-        ),
+    let input_rect = Rect::from_min_max(
+        Pos2::new(search_rect.min.x + 38.0, search_rect.min.y + 8.0),
+        Pos2::new(go_rect.min.x - 10.0, search_rect.max.y - 8.0),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(input_rect), |ui| {
         let edit = egui::TextEdit::singleline(&mut state.menu.query)
-            .hint_text("Search movies, shows, genres...")
-            .font(theme::font_regular(canvas.s(34.0)))
+            .hint_text("Search movies, shows, genres…")
+            .font(theme::font_regular(14.5))
             .frame(false)
             .desired_width(input_rect.width());
         let resp = ui.add(edit);
@@ -196,62 +256,31 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             }
         }
     });
+    cur_y += 62.0;
 
-    // Submit Search button inside right end of search pill
-    let go_rect = egui::Rect::from_min_max(
-        Pos2::new(
-            search_rect.max.x - canvas.s(170.0),
-            search_rect.min.y + canvas.s(14.0),
-        ),
-        Pos2::new(
-            search_rect.max.x - canvas.s(16.0),
-            search_rect.max.y - canvas.s(14.0),
-        ),
+    // Suggestions / Trending Chips
+    let sugg_rect = Rect::from_min_max(
+        Pos2::new(right_x, cur_y),
+        Pos2::new(shell_rect.max.x - 24.0, shell_rect.max.y - 24.0),
     );
-    let go_resp = ui.interact(go_rect, ui.id().with("qm_search_go"), Sense::click());
-    canvas.draw_panel(
-        painter,
-        go_rect,
-        38.0,
-        if go_resp.hovered() {
-            theme::LIVE_RED
-        } else {
-            theme::MENU_RED
-        },
-        None,
-    );
-    painter.text(
-        go_rect.center(),
-        Align2::CENTER_CENTER,
-        "Search",
-        theme::font_bold(canvas.s(26.0)),
-        theme::TEXT_WHITE,
-    );
-    if go_resp.clicked() && !state.menu.query.trim().is_empty() {
-        intent = UiIntent::SubmitSearch(state.menu.query.trim().to_string());
-    }
-
-    // Live Autocomplete Suggestions or Trending Quick Chips
-    let sugg_rect = canvas.rect(center_x, 494.0, center_w, 560.0);
-    ui.interact(sugg_rect, ui.id().with("qm_sugg_block"), Sense::click());
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sugg_rect), |ui| {
         if !state.menu.suggestions.is_empty() {
             ui.label(
                 egui::RichText::new("Suggestions")
-                    .font(theme::font_medium(canvas.s(24.0)))
-                    .color(theme::TEXT_MUTED),
+                    .font(theme::font_medium(12.5))
+                    .color(theme::OUTLINE),
             );
-            ui.add_space(canvas.s(12.0));
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 for s in state.menu.suggestions.iter().take(12) {
                     let btn = egui::Button::new(
                         egui::RichText::new(s)
-                            .font(theme::font_medium(canvas.s(24.0)))
-                            .color(theme::TEXT_WHITE),
+                            .font(theme::font_medium(12.5))
+                            .color(theme::ON_SURFACE),
                     )
-                    .fill(theme::CHIP)
-                    .stroke(egui::Stroke::new(1.5_f32, theme::LINE))
-                    .corner_radius(canvas.radius(20.0));
+                    .fill(theme::SURFACE_CONTAINER_LOW)
+                    .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                    .corner_radius(theme::corner_radius(theme::RADIUS_PILL));
                     if ui.add(btn).clicked() {
                         intent = UiIntent::SubmitSearch(s.clone());
                     }
@@ -259,23 +288,21 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             });
         } else {
             ui.label(
-                egui::RichText::new(
-                    "Trending genres — type directly on your keyboard or pick one:",
-                )
-                .font(theme::font_regular(canvas.s(24.0)))
-                .color(theme::TEXT_MUTED),
+                egui::RichText::new("Trending genres — type to search or pick one:")
+                    .font(theme::font_regular(12.5))
+                    .color(theme::OUTLINE),
             );
-            ui.add_space(canvas.s(16.0));
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 for &tag in TRENDING_HINTS {
                     let btn = egui::Button::new(
                         egui::RichText::new(tag)
-                            .font(theme::font_medium(canvas.s(24.0)))
-                            .color(theme::TEXT_WHITE),
+                            .font(theme::font_medium(12.5))
+                            .color(theme::ON_SURFACE),
                     )
-                    .fill(theme::CHIP)
-                    .stroke(egui::Stroke::new(1.5_f32, theme::LINE))
-                    .corner_radius(canvas.radius(20.0));
+                    .fill(theme::SURFACE_CONTAINER_LOW)
+                    .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                    .corner_radius(theme::corner_radius(theme::RADIUS_PILL));
                     if ui.add(btn).clicked() {
                         intent = UiIntent::BrowsePreset(tag.to_string());
                     }
@@ -283,6 +310,10 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             });
         }
     });
+
+    if hovered_any {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
 
     intent
 }

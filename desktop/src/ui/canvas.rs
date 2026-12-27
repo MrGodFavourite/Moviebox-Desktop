@@ -1,4 +1,5 @@
-//! 2576x1449 letterboxed design canvas transform and drawing primitives.
+//! Fluid desktop viewport canvas and drawing primitives (1:1 logical desktop pixels,
+//! no 2576x1449 letterboxing).
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
@@ -6,8 +7,10 @@ use egui::{
     Vec2,
 };
 
-pub const DESIGN_W: f32 = 2576.0;
-pub const DESIGN_H: f32 = 1449.0;
+#[allow(dead_code)]
+pub const DESIGN_W: f32 = 1280.0;
+#[allow(dead_code)]
+pub const DESIGN_H: f32 = 800.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Canvas {
@@ -17,22 +20,36 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// Adapts fluidly to the entire available desktop window without letterboxing.
     pub fn fit(available: Rect) -> Self {
-        let aw = available.width().max(1.0);
-        let ah = available.height().max(1.0);
-        let scale = (aw / DESIGN_W).min(ah / DESIGN_H);
-        let scaled_w = DESIGN_W * scale;
-        let scaled_h = DESIGN_H * scale;
-        let origin = Pos2::new(
-            available.min.x + (aw - scaled_w) * 0.5,
-            available.min.y + (ah - scaled_h) * 0.5,
-        );
-        let bounds = Rect::from_min_size(origin, Vec2::new(scaled_w, scaled_h));
+        let w = available.width().max(1.0);
+        let h = available.height().max(1.0);
+        let bounds = Rect::from_min_size(available.min, Vec2::new(w, h));
         Self {
-            origin,
-            scale,
+            origin: available.min,
+            scale: 1.0,
             bounds,
         }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.bounds.width()
+    }
+
+    pub fn height(&self) -> f32 {
+        self.bounds.height()
+    }
+
+    /// Computes a responsive grid column count for `avail_w` given a minimum card width and gutter.
+    pub fn responsive_cols(
+        avail_w: f32,
+        min_card_w: f32,
+        gap: f32,
+        min_cols: usize,
+        max_cols: usize,
+    ) -> usize {
+        let raw = ((avail_w + gap) / (min_card_w + gap)).floor() as usize;
+        raw.clamp(min_cols, max_cols)
     }
 
     pub fn s(&self, v: f32) -> f32 {
@@ -59,27 +76,27 @@ impl Canvas {
         &self,
         painter: &Painter,
         rect: Rect,
-        radius_design: f32,
+        radius_px: f32,
         fill: Color32,
         stroke: Option<(f32, Color32)>,
     ) {
-        let cr = self.radius(radius_design);
+        let cr = self.radius(radius_px);
         if fill != Color32::TRANSPARENT {
             painter.rect_filled(rect, cr, fill);
         }
-        if let Some((width_design, color)) = stroke {
-            if width_design > 0.0 && color != Color32::TRANSPARENT {
+        if let Some((width_px, color)) = stroke {
+            if width_px > 0.0 && color != Color32::TRANSPARENT {
                 painter.rect_stroke(
                     rect,
                     cr,
-                    Stroke::new((width_design * self.scale).max(1.0), color),
+                    Stroke::new((width_px * self.scale).max(1.0), color),
                     StrokeKind::Inside,
                 );
             }
         }
     }
 
-    /// Draws single-line text clipped cleanly with an ellipsis if it exceeds `max_width_design`.
+    /// Draws single-line text clipped cleanly with an ellipsis if it exceeds `max_width_px`.
     /// Never slices UTF-8 strings by byte index.
     pub fn draw_text_ellipsis(
         &self,
@@ -89,9 +106,9 @@ impl Canvas {
         text: &str,
         font: FontId,
         color: Color32,
-        max_width_design: f32,
+        max_width_px: f32,
     ) -> Rect {
-        let max_w = (max_width_design * self.scale).max(12.0);
+        let max_w = (max_width_px * self.scale).max(12.0);
         let mut job = LayoutJob::single_section(
             text.to_owned(),
             TextFormat {
@@ -118,7 +135,7 @@ impl Canvas {
         painter: &Painter,
         tex: &TextureHandle,
         rect: Rect,
-        radius_design: f32,
+        radius_px: f32,
     ) {
         let tex_size = tex.size_vec2();
         if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -138,7 +155,29 @@ impl Canvas {
         };
 
         let shape =
-            egui::epaint::RectShape::filled(rect, self.radius(radius_design), Color32::WHITE)
+            egui::epaint::RectShape::filled(rect, self.radius(radius_px), Color32::WHITE)
+                .with_texture(tex.id(), uv);
+        painter.add(egui::Shape::Rect(shape));
+    }
+
+    /// Draws a texture fitted inside `rect` preserving aspect ratio without cropping.
+    pub fn draw_image_contain(
+        &self,
+        painter: &Painter,
+        tex: &TextureHandle,
+        rect: Rect,
+        radius_px: f32,
+    ) {
+        let tex_size = tex.size_vec2();
+        if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
+        let draw_size = tex_size * scale;
+        let draw_rect = Rect::from_center_size(rect.center(), draw_size);
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let shape =
+            egui::epaint::RectShape::filled(draw_rect, self.radius(radius_px), Color32::WHITE)
                 .with_texture(tex.id(), uv);
         painter.add(egui::Shape::Rect(shape));
     }
@@ -149,13 +188,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn letterboxes_16_9_and_ultrawide_correctly() {
-        let exact = Canvas::fit(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)));
-        assert!((exact.bounds.width() - 1280.0).abs() < 1.0);
-        assert!((exact.bounds.height() - 720.0).abs() < 1.0);
+    fn fills_standard_and_ultrawide_windows_fluidly() {
+        let std_win = Canvas::fit(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        assert!((std_win.bounds.width() - 1280.0).abs() < 0.5);
+        assert!((std_win.bounds.height() - 800.0).abs() < 0.5);
+        assert_eq!(std_win.origin, Pos2::ZERO);
 
-        let wide = Canvas::fit(Rect::from_min_size(Pos2::ZERO, Vec2::new(2560.0, 720.0)));
-        assert!((wide.bounds.height() - 720.0).abs() < 1.0);
-        assert!(wide.origin.x > 600.0);
+        let wide = Canvas::fit(Rect::from_min_size(Pos2::ZERO, Vec2::new(2560.0, 1080.0)));
+        assert!((wide.bounds.width() - 2560.0).abs() < 0.5);
+        assert!((wide.bounds.height() - 1080.0).abs() < 0.5);
+        assert_eq!(wide.origin, Pos2::ZERO);
+
+        assert_eq!(Canvas::responsive_cols(1232.0, 185.0, 16.0, 3, 6), 6);
+        assert_eq!(Canvas::responsive_cols(1232.0, 270.0, 16.0, 2, 4), 4);
     }
 }

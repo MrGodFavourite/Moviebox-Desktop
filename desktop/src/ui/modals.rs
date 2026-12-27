@@ -1,13 +1,14 @@
 //! Modal dialogs for Settings, Addons & Phone Pairing, Player Picker, Download Folder,
-//! DNS-over-HTTPS, Watch History, Browse Presets, Diagnostics, and Checksum-Verified Updater.
+//! DNS-over-HTTPS, Watch History, Browse Presets, Diagnostics, and Checksum-Verified Updater,
+//! rendered in crisp fluid desktop dimensions.
 
-use egui::{Color32, Sense, Ui, Vec2};
+use egui::{Color32, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::livetv::doh::DOH_PROVIDERS;
 use crate::platform::format_bytes;
 use crate::state::settings::ActiveModal;
 use crate::state::{AppState, UiIntent};
-use crate::ui::canvas::{Canvas, DESIGN_H, DESIGN_W};
+use crate::ui::canvas::Canvas;
 use crate::ui::theme;
 
 const BROWSE_PRESETS: &[(&str, &str)] = &[
@@ -30,13 +31,12 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     }
 
     let mut intent = UiIntent::None;
-    let painter = &ui.painter().clone();
 
     // Dimmed backdrop
-    painter.rect_filled(
+    ui.painter().rect_filled(
         canvas.bounds,
         egui::CornerRadius::ZERO,
-        Color32::from_rgba_premultiplied(0, 0, 0, 200),
+        Color32::from_rgba_premultiplied(0, 0, 0, 185),
     );
     let bg_resp = ui.interact(
         canvas.bounds,
@@ -47,28 +47,22 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         intent = UiIntent::CloseModal;
     }
 
-    let modal_w = 1440.0;
-    let modal_h = 1200.0;
-    let modal_rect = canvas.rect(
-        (DESIGN_W - modal_w) * 0.5,
-        (DESIGN_H - modal_h) * 0.5,
-        modal_w,
-        modal_h,
-    );
+    let modal_w = (canvas.width() - 64.0).clamp(440.0, 740.0);
+    let modal_h = (canvas.height() - 64.0).clamp(360.0, 620.0);
+    let modal_rect = Rect::from_center_size(canvas.bounds.center(), Vec2::new(modal_w, modal_h));
     canvas.draw_panel(
-        painter,
+        ui.painter(),
         modal_rect,
-        24.0,
-        theme::PANEL,
-        Some((2.0, theme::LINE)),
+        theme::RADIUS_CARD,
+        theme::SURFACE_CONTAINER,
+        Some((1.0, theme::OUTLINE_VARIANT)),
     );
 
     // Swallow clicks on blank dialog space so they do not close it.
     ui.interact(modal_rect, ui.id().with("modal_block"), Sense::click());
 
-    let inner = modal_rect.shrink(canvas.s(36.0));
+    let inner = modal_rect.shrink(22.0);
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-        // Title bar
         let title = match active {
             ActiveModal::None => "",
             ActiveModal::Settings => "Settings",
@@ -85,32 +79,32 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(title)
-                    .font(theme::font_bold(canvas.s(36.0)))
-                    .color(theme::TEXT_WHITE),
+                    .font(theme::font_bold(20.0))
+                    .color(theme::ON_SURFACE),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if action_btn(ui, canvas, "Close (Esc)", false) {
+                if action_btn(ui, "Close (Esc)", false) {
                     intent = UiIntent::CloseModal;
                 }
             });
         });
-        ui.add_space(canvas.s(20.0));
+        ui.add_space(14.0);
 
         egui::ScrollArea::vertical()
             .id_salt(("modal_scroll", active as u8))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let sub = match active {
-                    ActiveModal::Settings => render_settings(ui, canvas, state),
-                    ActiveModal::Addons => render_addons(ui, canvas, state),
-                    ActiveModal::PlayerPicker => render_player_picker(ui, canvas, state),
-                    ActiveModal::AskPlayer => render_ask_player(ui, canvas, state),
-                    ActiveModal::DownloadFolder => render_download_folder(ui, canvas, state),
-                    ActiveModal::DohSettings => render_doh(ui, canvas, state),
-                    ActiveModal::History => render_history(ui, canvas, state),
-                    ActiveModal::BrowsePresets => render_browse(ui, canvas),
-                    ActiveModal::Diagnostics => render_diagnostics(ui, canvas, state),
-                    ActiveModal::UpdatePrompt => render_updater(ui, canvas, state),
+                    ActiveModal::Settings => render_settings(ui, state),
+                    ActiveModal::Addons => render_addons(ui, state),
+                    ActiveModal::PlayerPicker => render_player_picker(ui, state),
+                    ActiveModal::AskPlayer => render_ask_player(ui, state),
+                    ActiveModal::DownloadFolder => render_download_folder(ui, state),
+                    ActiveModal::DohSettings => render_doh(ui, state),
+                    ActiveModal::History => render_history(ui, state),
+                    ActiveModal::BrowsePresets => render_browse(ui),
+                    ActiveModal::Diagnostics => render_diagnostics(ui, state),
+                    ActiveModal::UpdatePrompt => render_updater(ui, state),
                     ActiveModal::None => UiIntent::None,
                 };
                 if !matches!(sub, UiIntent::None) {
@@ -122,28 +116,26 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     intent
 }
 
-fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_settings(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
-    section_heading(ui, canvas, "Playback & Storage");
+    section_heading(ui, "Playback & Storage");
     ui.horizontal_wrapped(|ui| {
         if action_btn(
             ui,
-            canvas,
             &format!("Player: {}", state.modals.selected_player),
             false,
         ) {
             intent = UiIntent::OpenModal(ActiveModal::PlayerPicker);
         }
-        if action_btn(ui, canvas, "Download Folder", false) {
+        if action_btn(ui, "Download Folder", false) {
             intent = UiIntent::OpenModal(ActiveModal::DownloadFolder);
         }
-        if action_btn(ui, canvas, "Open Downloads", false) {
+        if action_btn(ui, "Open Downloads", false) {
             intent = UiIntent::OpenDownloadFolder;
         }
         if action_btn(
             ui,
-            canvas,
             if state.is_fullscreen {
                 "Exit Fullscreen (F11)"
             } else {
@@ -155,11 +147,11 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
         }
     });
 
-    ui.add_space(canvas.s(22.0));
-    section_heading(ui, canvas, "Enabled Providers");
-    ui.spacing_mut().icon_width = canvas.s(36.0);
-    ui.spacing_mut().interact_size.y = canvas.s(52.0);
-    ui.style_mut().override_font_id = Some(theme::font_medium(canvas.s(28.0)));
+    ui.add_space(16.0);
+    section_heading(ui, "Enabled Providers");
+    ui.spacing_mut().icon_width = 18.0;
+    ui.spacing_mut().interact_size.y = 26.0;
+    ui.style_mut().override_font_id = Some(theme::font_medium(13.5));
     let mut changed = false;
     changed |= ui
         .checkbox(&mut state.config.moviebox_enabled, "MovieBox")
@@ -187,30 +179,29 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
     }
     ui.style_mut().override_font_id = None;
 
-    ui.add_space(canvas.s(22.0));
-    section_heading(ui, canvas, "Network, Addons & Maintenance");
+    ui.add_space(16.0);
+    section_heading(ui, "Network, Addons & Maintenance");
     ui.horizontal_wrapped(|ui| {
-        if action_btn(ui, canvas, "Addons & Sources", false) {
+        if action_btn(ui, "Addons & Sources", false) {
             intent = UiIntent::OpenModal(ActiveModal::Addons);
         }
         if action_btn(
             ui,
-            canvas,
             &format!("DNS-over-HTTPS ({})", state.modals.doh_provider),
             false,
         ) {
             intent = UiIntent::OpenModal(ActiveModal::DohSettings);
         }
-        if action_btn(ui, canvas, "Backup User Data", false) {
+        if action_btn(ui, "Backup User Data", false) {
             intent = UiIntent::BackupDataNow;
         }
-        if confirm_btn(ui, canvas, state, "restore", "Restore Backup") {
+        if confirm_btn(ui, state, "restore", "Restore Backup") {
             intent = UiIntent::RestoreDataNow;
         }
-        if action_btn(ui, canvas, "Diagnostics / Self-Test", false) {
+        if action_btn(ui, "Diagnostics / Self-Test", false) {
             intent = UiIntent::RunDiagnostics;
         }
-        if action_btn(ui, canvas, "Check for Updates", false) {
+        if action_btn(ui, "Check for Updates", false) {
             intent = UiIntent::CheckForUpdates;
         }
     });
@@ -218,7 +209,7 @@ fn render_settings(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInte
     intent
 }
 
-fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_addons(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
     if !state.config.addons_enabled {
@@ -227,79 +218,74 @@ fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent
                 egui::RichText::new(
                     "Addons search is currently disabled in Settings -> Enabled Providers.",
                 )
-                .font(theme::font_medium(canvas.s(22.0)))
-                .color(theme::FOCUS_CYAN),
+                .font(theme::font_medium(12.5))
+                .color(theme::PRIMARY),
             );
-            if action_btn(ui, canvas, "Enable Addons in Search", true) {
+            if action_btn(ui, "Enable Addons in Search", true) {
                 state.config.addons_enabled = true;
                 intent = UiIntent::SaveConfig;
             }
         });
-        ui.add_space(canvas.s(14.0));
+        ui.add_space(10.0);
     }
 
-    section_heading(ui, canvas, "Install Stremio Addon by Manifest URL");
+    section_heading(ui, "Install Stremio Addon by Manifest URL");
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.modals.new_addon_url)
                 .hint_text("https://example.com/manifest.json")
-                .font(theme::font_regular(canvas.s(24.0)))
-                .desired_width(ui.available_width() - canvas.s(180.0)),
+                .font(theme::font_regular(13.0))
+                .desired_width((ui.available_width() - 104.0).max(160.0)),
         );
-        if action_btn(ui, canvas, "Install", true) && !state.modals.new_addon_url.trim().is_empty()
-        {
+        if action_btn(ui, "Install", true) && !state.modals.new_addon_url.trim().is_empty() {
             let url = state.modals.new_addon_url.trim().to_string();
             state.modals.new_addon_url.clear();
             intent = UiIntent::InstallAddonUrl(url);
         }
     });
 
-    ui.add_space(canvas.s(20.0));
-    section_heading(ui, canvas, "Add from Phone (One-Time Token LAN Server)");
+    ui.add_space(14.0);
+    section_heading(ui, "Add from Phone (One-Time Token LAN Server)");
     if let Some(info) = &state.modals.addon_server {
         ui.label(
             egui::RichText::new("Open this one-time URL on your phone (same Wi-Fi):")
-                .font(theme::font_regular(canvas.s(22.0)))
-                .color(theme::TEXT_MUTED),
+                .font(theme::font_regular(12.5))
+                .color(theme::ON_SURFACE_VARIANT),
         );
-        ui.add_space(canvas.s(6.0));
+        ui.add_space(4.0);
         ui.label(
             egui::RichText::new(&info.url)
-                .font(theme::font_bold(canvas.s(24.0)))
-                .color(theme::FOCUS_CYAN),
+                .font(theme::font_mono(13.0))
+                .color(theme::PRIMARY),
         );
         ui.label(
             egui::RichText::new(format!(
                 "Token prefix: {}... (expires after 1 install or 10 minutes)",
                 info.token_preview
             ))
-            .font(theme::font_regular(canvas.s(20.0)))
-            .color(theme::TEXT_MUTED),
+            .font(theme::font_regular(11.5))
+            .color(theme::OUTLINE),
         );
-        ui.add_space(canvas.s(8.0));
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if action_btn(ui, canvas, "Copy URL", false) {
+            if action_btn(ui, "Copy URL", false) {
                 ui.ctx().copy_text(info.url.clone());
             }
-            if action_btn(ui, canvas, "Stop Server", false) {
+            if action_btn(ui, "Stop Server", false) {
                 intent = UiIntent::StopAddonWebServer;
             }
         });
-    } else if action_btn(ui, canvas, "Start Phone Pairing Server", false) {
+    } else if action_btn(ui, "Start Phone Pairing Server", false) {
         intent = UiIntent::StartAddonWebServer;
     }
 
-    ui.add_space(canvas.s(24.0));
-    section_heading(
-        ui,
-        canvas,
-        &format!("Installed Addons ({})", state.modals.addons.len()),
-    );
+    ui.add_space(16.0);
+    section_heading(ui, &format!("Installed Addons ({})", state.modals.addons.len()));
     if state.modals.addons.is_empty() {
         ui.label(
             egui::RichText::new("No Stremio addons installed yet.")
-                .font(theme::font_regular(canvas.s(22.0)))
-                .color(theme::TEXT_MUTED),
+                .font(theme::font_regular(13.0))
+                .color(theme::OUTLINE),
         );
     } else {
         for addon in state.modals.addons.clone() {
@@ -307,20 +293,19 @@ fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent
                 let status = if addon.enabled { "Enabled" } else { "Disabled" };
                 ui.label(
                     egui::RichText::new(format!("{}  [{}]", addon.name, status))
-                        .font(theme::font_medium(canvas.s(24.0)))
+                        .font(theme::font_medium(13.0))
                         .color(if addon.enabled {
-                            theme::TEXT_WHITE
+                            theme::ON_SURFACE
                         } else {
-                            theme::TEXT_MUTED
+                            theme::OUTLINE
                         }),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if action_btn(ui, canvas, "Remove", false) {
+                    if action_btn(ui, "Remove", false) {
                         intent = UiIntent::RemoveAddon(addon.manifest_url.clone());
                     }
                     if action_btn(
                         ui,
-                        canvas,
                         if addon.enabled { "Disable" } else { "Enable" },
                         false,
                     ) {
@@ -328,55 +313,59 @@ fn render_addons(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent
                     }
                 });
             });
-            ui.add_space(canvas.s(8.0));
+            ui.add_space(6.0);
         }
     }
 
     intent
 }
 
-fn render_player_picker(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_player_picker(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
-    section_heading(ui, canvas, "Choose Default Video Player");
+    section_heading(ui, "Choose Default Video Player");
     for (id, label) in state.modals.detected_players.clone() {
         let active = state.modals.selected_player.eq_ignore_ascii_case(&id);
         let btn = egui::Button::new(
             egui::RichText::new(&label)
-                .font(theme::font_medium(canvas.s(24.0)))
+                .font(theme::font_medium(13.5))
                 .color(if active {
-                    theme::BG_BLACK
+                    theme::ON_PRIMARY
                 } else {
-                    theme::TEXT_WHITE
+                    theme::ON_SURFACE
                 }),
         )
         .fill(if active {
-            theme::FOCUS_CYAN
+            theme::PRIMARY
         } else {
-            theme::CHIP
+            theme::SURFACE_CONTAINER_LOW
         })
-        .min_size(Vec2::new(ui.available_width(), canvas.s(54.0)))
-        .corner_radius(canvas.radius(12.0));
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                theme::PRIMARY
+            } else {
+                theme::OUTLINE_VARIANT
+            },
+        ))
+        .min_size(Vec2::new(ui.available_width(), 34.0))
+        .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
         if ui.add(btn).clicked() {
             state.modals.selected_player = id;
         }
-        ui.add_space(canvas.s(8.0));
+        ui.add_space(6.0);
     }
 
-    ui.add_space(canvas.s(14.0));
-    section_heading(
-        ui,
-        canvas,
-        "Custom Player Command (optional, supports {url} and {sub})",
-    );
+    ui.add_space(10.0);
+    section_heading(ui, "Custom Player Command (optional, supports {url} and {sub})");
     ui.add(
         egui::TextEdit::singleline(&mut state.modals.custom_player_cmd)
             .hint_text("mpv --fs \"{url}\"")
-            .font(theme::font_regular(canvas.s(24.0)))
+            .font(theme::font_mono(12.5))
             .desired_width(ui.available_width()),
     );
-    ui.add_space(canvas.s(16.0));
-    if action_btn(ui, canvas, "Save Player Preference", true) {
+    ui.add_space(12.0);
+    if action_btn(ui, "Save Player Preference", true) {
         intent = UiIntent::SavePlayerChoice(
             state.modals.selected_player.clone(),
             state.modals.custom_player_cmd.clone(),
@@ -386,10 +375,10 @@ fn render_player_picker(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> U
     intent
 }
 
-fn render_ask_player(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_ask_player(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
-    section_heading(ui, canvas, "Pick a player for this playback");
+    section_heading(ui, "Pick a player for this playback");
     let choices: Vec<(String, String)> = state
         .modals
         .detected_players
@@ -400,9 +389,9 @@ fn render_ask_player(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIn
 
     if choices.is_empty() {
         ui.label(
-            egui::RichText::new("Detecting installed players...")
-                .font(theme::font_regular(canvas.s(24.0)))
-                .color(theme::TEXT_MUTED),
+            egui::RichText::new("Detecting installed players…")
+                .font(theme::font_regular(13.5))
+                .color(theme::ON_SURFACE_VARIANT),
         );
         return intent;
     }
@@ -410,25 +399,26 @@ fn render_ask_player(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIn
     for (id, label) in choices {
         let btn = egui::Button::new(
             egui::RichText::new(label)
-                .font(theme::font_medium(canvas.s(24.0)))
-                .color(theme::TEXT_WHITE),
+                .font(theme::font_medium(13.5))
+                .color(theme::ON_SURFACE),
         )
-        .fill(theme::CHIP)
-        .min_size(Vec2::new(ui.available_width(), canvas.s(54.0)))
-        .corner_radius(canvas.radius(12.0));
+        .fill(theme::SURFACE_CONTAINER_LOW)
+        .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
+        .min_size(Vec2::new(ui.available_width(), 34.0))
+        .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
         if ui.add(btn).clicked() {
             intent = UiIntent::ConfirmAskPlayer(id);
         }
-        ui.add_space(canvas.s(8.0));
+        ui.add_space(6.0);
     }
 
     intent
 }
 
-fn render_download_folder(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_download_folder(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
-    section_heading(ui, canvas, "Detected Local & Removable Drives");
+    section_heading(ui, "Detected Local & Removable Drives");
     for choice in state.modals.storage_choices.clone() {
         let free = choice
             .free_bytes
@@ -438,40 +428,48 @@ fn render_download_folder(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) ->
         let active = state.modals.custom_download_dir == path_str;
         let btn = egui::Button::new(
             egui::RichText::new(format!("{}  —  {} ({free} free)", choice.label, path_str))
-                .font(theme::font_medium(canvas.s(22.0)))
+                .font(theme::font_medium(12.5))
                 .color(if active {
-                    theme::BG_BLACK
+                    theme::ON_PRIMARY
                 } else {
-                    theme::TEXT_WHITE
+                    theme::ON_SURFACE
                 }),
         )
         .fill(if active {
-            theme::FOCUS_CYAN
+            theme::PRIMARY
         } else {
-            theme::CHIP
+            theme::SURFACE_CONTAINER_LOW
         })
-        .min_size(Vec2::new(ui.available_width(), canvas.s(52.0)))
-        .corner_radius(canvas.radius(12.0));
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                theme::PRIMARY
+            } else {
+                theme::OUTLINE_VARIANT
+            },
+        ))
+        .min_size(Vec2::new(ui.available_width(), 34.0))
+        .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
         if ui.add(btn).clicked() {
             state.modals.custom_download_dir = path_str;
         }
-        ui.add_space(canvas.s(8.0));
+        ui.add_space(6.0);
     }
 
-    ui.add_space(canvas.s(14.0));
-    section_heading(ui, canvas, "Custom Download Path");
+    ui.add_space(10.0);
+    section_heading(ui, "Custom Download Path");
     ui.add(
         egui::TextEdit::singleline(&mut state.modals.custom_download_dir)
             .hint_text("Leave blank for default Downloads/MovieBox")
-            .font(theme::font_regular(canvas.s(24.0)))
+            .font(theme::font_mono(12.5))
             .desired_width(ui.available_width()),
     );
-    ui.add_space(canvas.s(16.0));
+    ui.add_space(12.0);
     ui.horizontal(|ui| {
-        if action_btn(ui, canvas, "Save Folder", true) {
+        if action_btn(ui, "Save Folder", true) {
             intent = UiIntent::SaveDownloadDir(state.modals.custom_download_dir.clone());
         }
-        if action_btn(ui, canvas, "Open Folder", false) {
+        if action_btn(ui, "Open Folder", false) {
             intent = UiIntent::OpenDownloadFolder;
         }
     });
@@ -479,10 +477,10 @@ fn render_download_folder(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) ->
     intent
 }
 
-fn render_doh(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_doh(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
-    section_heading(ui, canvas, "Select DNS-over-HTTPS Provider");
+    section_heading(ui, "Select DNS-over-HTTPS Provider");
     for prov in DOH_PROVIDERS {
         let active = state.modals.doh_provider.eq_ignore_ascii_case(prov.id);
         let latency = state
@@ -495,48 +493,56 @@ fn render_doh(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
             .unwrap_or_default();
         let btn = egui::Button::new(
             egui::RichText::new(format!("{}{latency}", prov.label))
-                .font(theme::font_medium(canvas.s(24.0)))
+                .font(theme::font_medium(13.0))
                 .color(if active {
-                    theme::BG_BLACK
+                    theme::ON_PRIMARY
                 } else {
-                    theme::TEXT_WHITE
+                    theme::ON_SURFACE
                 }),
         )
         .fill(if active {
-            theme::FOCUS_CYAN
+            theme::PRIMARY
         } else {
-            theme::CHIP
+            theme::SURFACE_CONTAINER_LOW
         })
-        .min_size(Vec2::new(ui.available_width(), canvas.s(52.0)))
-        .corner_radius(canvas.radius(12.0));
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                theme::PRIMARY
+            } else {
+                theme::OUTLINE_VARIANT
+            },
+        ))
+        .min_size(Vec2::new(ui.available_width(), 34.0))
+        .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
         if ui.add(btn).clicked() {
             state.modals.doh_provider = prov.id.to_string();
         }
-        ui.add_space(canvas.s(8.0));
+        ui.add_space(6.0);
     }
 
-    ui.add_space(canvas.s(12.0));
-    section_heading(ui, canvas, "Custom DoH Endpoint (https://... only)");
+    ui.add_space(10.0);
+    section_heading(ui, "Custom DoH Endpoint (https://... only)");
     ui.add(
         egui::TextEdit::singleline(&mut state.modals.doh_custom_url)
             .hint_text("https://dns.example.com/dns-query")
-            .font(theme::font_regular(canvas.s(23.0)))
+            .font(theme::font_mono(12.5))
             .desired_width(ui.available_width()),
     );
-    ui.add_space(canvas.s(16.0));
+    ui.add_space(12.0);
     ui.horizontal(|ui| {
-        if action_btn(ui, canvas, "Save DoH Settings", true) {
+        if action_btn(ui, "Save DoH Settings", true) {
             intent = UiIntent::SaveDohSettings(
                 state.modals.doh_provider.clone(),
                 state.modals.doh_custom_url.clone(),
             );
         }
         let bench_label = if state.modals.doh_benchmarking {
-            "Benchmarking..."
+            "Benchmarking…"
         } else {
             "Benchmark Latency"
         };
-        if action_btn(ui, canvas, bench_label, false) && !state.modals.doh_benchmarking {
+        if action_btn(ui, bench_label, false) && !state.modals.doh_benchmarking {
             intent = UiIntent::RunDohBenchmark;
         }
     });
@@ -544,22 +550,22 @@ fn render_doh(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
     intent
 }
 
-fn render_history(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_history(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
     if state.history_items.is_empty() {
         ui.label(
             egui::RichText::new("Your watch history is empty.")
-                .font(theme::font_regular(canvas.s(26.0)))
-                .color(theme::TEXT_MUTED),
+                .font(theme::font_regular(13.5))
+                .color(theme::OUTLINE),
         );
         return intent;
     }
 
-    if confirm_btn(ui, canvas, state, "clear_history", "Clear Watch History") {
+    if confirm_btn(ui, state, "clear_history", "Clear Watch History") {
         return UiIntent::ClearWatchHistory;
     }
-    ui.add_space(canvas.s(14.0));
+    ui.add_space(10.0);
 
     for item in state.history_items.clone() {
         let ep = if item.stype == 2 && item.season > 0 {
@@ -574,26 +580,27 @@ fn render_history(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInten
         let label = format!("{}{ep}{pct}  —  {}", item.title, item.provider);
         let btn = egui::Button::new(
             egui::RichText::new(label)
-                .font(theme::font_medium(canvas.s(23.0)))
-                .color(theme::TEXT_WHITE),
+                .font(theme::font_medium(13.0))
+                .color(theme::ON_SURFACE),
         )
-        .fill(theme::CHIP)
-        .min_size(Vec2::new(ui.available_width(), canvas.s(54.0)))
-        .corner_radius(canvas.radius(12.0));
+        .fill(theme::SURFACE_CONTAINER_LOW)
+        .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
+        .min_size(Vec2::new(ui.available_width(), 34.0))
+        .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
         if ui.add(btn).clicked() {
             intent = UiIntent::OpenHistoryItem(item);
         }
-        ui.add_space(canvas.s(8.0));
+        ui.add_space(6.0);
     }
 
     intent
 }
 
-fn render_browse(ui: &mut Ui, canvas: &Canvas) -> UiIntent {
+fn render_browse(ui: &mut Ui) -> UiIntent {
     let mut intent = UiIntent::None;
     ui.horizontal_wrapped(|ui| {
         for &(label, query) in BROWSE_PRESETS {
-            if action_btn(ui, canvas, label, false) {
+            if action_btn(ui, label, false) {
                 intent = UiIntent::BrowsePreset(query.to_string());
             }
         }
@@ -601,28 +608,28 @@ fn render_browse(ui: &mut Ui, canvas: &Canvas) -> UiIntent {
     intent
 }
 
-fn render_diagnostics(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_diagnostics(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
     if state.modals.running_diagnostics {
         ui.label(
-            egui::RichText::new("Running MovieBox self-test...")
-                .font(theme::font_medium(canvas.s(26.0)))
-                .color(theme::FOCUS_CYAN),
+            egui::RichText::new("Running MovieBox self-test…")
+                .font(theme::font_medium(13.5))
+                .color(theme::PRIMARY),
         );
     } else {
         for line in &state.modals.diagnostics_lines {
             ui.label(
                 egui::RichText::new(line)
-                    .font(theme::font_regular(canvas.s(22.0)))
-                    .color(theme::TEXT_WHITE),
+                    .font(theme::font_mono(12.0))
+                    .color(theme::ON_SURFACE_VARIANT),
             );
         }
-        ui.add_space(canvas.s(16.0));
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if action_btn(ui, canvas, "Re-Run Self-Test", false) {
+            if action_btn(ui, "Re-Run Self-Test", false) {
                 intent = UiIntent::RunDiagnostics;
             }
-            if action_btn(ui, canvas, "Export to Documents", true) {
+            if action_btn(ui, "Export to Documents", true) {
                 intent = UiIntent::ExportDiagnostics;
             }
         });
@@ -630,25 +637,25 @@ fn render_diagnostics(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiI
     intent
 }
 
-fn render_updater(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
+fn render_updater(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
     if let Some(status) = &state.modals.update_status {
         ui.label(
             egui::RichText::new(status)
-                .font(theme::font_medium(canvas.s(24.0)))
-                .color(theme::FOCUS_CYAN),
+                .font(theme::font_medium(13.0))
+                .color(theme::PRIMARY),
         );
-        ui.add_space(canvas.s(12.0));
+        ui.add_space(8.0);
     }
     if let Some(rel) = &state.modals.pending_update {
         ui.label(
             egui::RichText::new(format!("{} ({})", rel.title, rel.tag_name))
-                .font(theme::font_bold(canvas.s(30.0)))
-                .color(theme::TEXT_WHITE),
+                .font(theme::font_bold(16.0))
+                .color(theme::ON_SURFACE),
         );
         ui.label(
             egui::RichText::new(format!(
-                "Package: {} ({})  •  SHA-256 verification: {}",
+                "Package: {} ({})  ·  SHA-256 verification: {}",
                 rel.asset.name,
                 format_bytes(rel.asset.size_bytes),
                 if rel.checksums_url.is_some() {
@@ -657,35 +664,29 @@ fn render_updater(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiInten
                     "Missing (blocked)"
                 }
             ))
-            .font(theme::font_regular(canvas.s(22.0)))
-            .color(theme::TEXT_MUTED),
+            .font(theme::font_mono(12.0))
+            .color(theme::ON_SURFACE_VARIANT),
         );
         if !rel.notes.is_empty() {
-            ui.add_space(canvas.s(12.0));
+            ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(&rel.notes)
-                    .font(theme::font_regular(canvas.s(21.0)))
-                    .color(theme::TEXT_MUTED),
+                    .font(theme::font_regular(12.5))
+                    .color(theme::ON_SURFACE_VARIANT),
             );
         }
-        ui.add_space(canvas.s(18.0));
-        if action_btn(ui, canvas, "Download & Verify SHA-256", true) {
+        ui.add_space(12.0);
+        if action_btn(ui, "Download & Verify SHA-256", true) {
             intent = UiIntent::InstallPendingUpdate;
         }
-    } else if action_btn(ui, canvas, "Check GitHub Releases Now", true) {
+    } else if action_btn(ui, "Check GitHub Releases Now", true) {
         intent = UiIntent::CheckForUpdates;
     }
     intent
 }
 
 /// Needs a second click (within 10 s) before reporting `true`.
-fn confirm_btn(
-    ui: &mut Ui,
-    canvas: &Canvas,
-    state: &mut AppState,
-    key: &'static str,
-    label: &str,
-) -> bool {
+fn confirm_btn(ui: &mut Ui, state: &mut AppState, key: &'static str, label: &str) -> bool {
     let armed_for = state
         .modals
         .pending_confirm
@@ -696,11 +697,10 @@ fn confirm_btn(
     } else {
         label.to_string()
     };
-    if !action_btn(ui, canvas, &text, false) {
+    if !action_btn(ui, &text, false) {
         return false;
     }
     match armed_for {
-        // Ignore the second half of an accidental double-click.
         Some(age) if age.as_millis() >= 600 => {
             state.modals.pending_confirm = None;
             true
@@ -713,32 +713,39 @@ fn confirm_btn(
     }
 }
 
-fn section_heading(ui: &mut Ui, canvas: &Canvas, text: &str) {
+fn section_heading(ui: &mut Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
-            .font(theme::font_bold(canvas.s(30.0)))
-            .color(theme::TEXT_MUTED),
+            .font(theme::font_bold(13.5))
+            .color(theme::ON_SURFACE_VARIANT),
     );
-    ui.add_space(canvas.s(8.0));
+    ui.add_space(6.0);
 }
 
-fn action_btn(ui: &mut Ui, canvas: &Canvas, label: &str, primary: bool) -> bool {
+fn action_btn(ui: &mut Ui, label: &str, primary: bool) -> bool {
     let btn = egui::Button::new(
         egui::RichText::new(label)
-            .font(theme::font_bold(canvas.s(28.0)))
+            .font(theme::font_medium(12.5))
             .color(if primary {
-                theme::BG_BLACK
+                theme::ON_PRIMARY
             } else {
-                theme::TEXT_WHITE
+                theme::ON_SURFACE
             }),
     )
     .fill(if primary {
-        theme::FOCUS_CYAN
+        theme::PRIMARY
     } else {
-        theme::CHIP
+        theme::SURFACE_CONTAINER_LOW
     })
-    .stroke(egui::Stroke::new(1.5_f32, theme::LINE))
-    .min_size(Vec2::new(canvas.s(160.0), canvas.s(68.0)))
-    .corner_radius(canvas.radius(12.0));
+    .stroke(Stroke::new(
+        1.0,
+        if primary {
+            theme::PRIMARY
+        } else {
+            theme::OUTLINE_VARIANT
+        },
+    ))
+    .min_size(Vec2::new(88.0, 32.0))
+    .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL));
     ui.add(btn).clicked()
 }

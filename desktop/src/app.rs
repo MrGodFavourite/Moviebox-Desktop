@@ -736,13 +736,13 @@ impl MovieBoxApp {
                     } else if i.key_pressed(Key::ArrowRight) {
                         self.state.livetv.move_grid(1);
                     } else if i.key_pressed(Key::ArrowUp) {
-                        self.state.livetv.move_grid(-6);
+                        self.state.livetv.move_grid(-4);
                     } else if i.key_pressed(Key::ArrowDown) {
-                        self.state.livetv.move_grid(6);
+                        self.state.livetv.move_grid(4);
                     } else if i.key_pressed(Key::PageUp) {
-                        self.state.livetv.move_grid(-18);
+                        self.state.livetv.move_grid(-12);
                     } else if i.key_pressed(Key::PageDown) {
-                        self.state.livetv.move_grid(18);
+                        self.state.livetv.move_grid(12);
                     } else if i.key_pressed(Key::Home) {
                         self.state.livetv.move_grid(-(i32::MAX as isize));
                     } else if i.key_pressed(Key::End) {
@@ -1344,24 +1344,32 @@ impl eframe::App for MovieBoxApp {
                     }
                 }
 
-                // Toast notification banner (bottom-right)
+                // Toast notification banner (bottom-right, fluid desktop coordinates)
                 if let Some(toast) = &self.state.toast {
-                    let toast_rect = canvas.rect(1700.0, 1280.0, 810.0, 68.0);
+                    let toast_w = (canvas.width() - 48.0).clamp(240.0, 420.0);
+                    let toast_h = 40.0;
+                    let toast_rect = egui::Rect::from_min_size(
+                        egui::Pos2::new(
+                            canvas.bounds.max.x - toast_w - 24.0,
+                            canvas.bounds.max.y - toast_h - 40.0,
+                        ),
+                        egui::Vec2::new(toast_w, toast_h),
+                    );
                     canvas.draw_panel(
                         ui.painter(),
                         toast_rect,
-                        16.0,
-                        theme::PANEL,
-                        Some((2.0, theme::FOCUS_CYAN)),
+                        theme::RADIUS_CONTROL,
+                        theme::SURFACE_CONTAINER_HIGH,
+                        Some((1.0, theme::PRIMARY)),
                     );
                     canvas.draw_text_ellipsis(
                         ui.painter(),
                         toast_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         &toast.message,
-                        theme::font_medium(canvas.s(24.0)),
-                        theme::TEXT_WHITE,
-                        760.0,
+                        theme::font_medium(13.0),
+                        theme::ON_SURFACE,
+                        toast_w - 24.0,
                     );
                     ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 }

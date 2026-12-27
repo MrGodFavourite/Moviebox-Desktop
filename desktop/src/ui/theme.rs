@@ -1,29 +1,70 @@
-//! Design palette and font configuration (Roboto with Segoe UI / system sans fallback).
+//! Design palette, tonal surface tokens, corner radii, and font configuration
+//! (Roboto with system sans fallback and monospace tabular numerals).
 
 use std::path::Path;
 use std::sync::Arc;
 
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Visuals};
+use egui::{
+    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals,
+};
 
-// Modern dark desktop palette (restrained slate surfaces, crisp contrast, subtle borders).
-pub const BG_BLACK: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x10);
-pub const PANEL: Color32 = Color32::from_rgb(0x13, 0x15, 0x1B);
-pub const PANEL_DARK: Color32 = Color32::from_rgb(0x0F, 0x11, 0x16);
-pub const PILL_BG: Color32 = Color32::from_rgb(0x16, 0x18, 0x20);
-pub const HINT_BG: Color32 = Color32::from_rgb(0x18, 0x1A, 0x22);
-pub const CHIP: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x27);
-pub const TAB_ACTIVE: Color32 = Color32::from_rgb(0x25, 0x29, 0x36);
-pub const LINE: Color32 = Color32::from_rgb(0x27, 0x2B, 0x37);
-pub const LINE_HOVER: Color32 = Color32::from_rgb(0x46, 0x4C, 0x60);
-pub const TEXT_WHITE: Color32 = Color32::from_rgb(0xF2, 0xF4, 0xF8);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x96, 0x9B, 0xAA);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x69, 0x6E, 0x7E);
-pub const FOCUS_CYAN: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
-pub const MENU_RED: Color32 = Color32::from_rgb(0xCC, 0x00, 0x1F);
-pub const LIVE_RED: Color32 = Color32::from_rgb(0xE5, 0x09, 0x14);
-pub const BADGE_BG: Color32 = Color32::from_rgba_premultiplied(0x11, 0x13, 0x18, 0xE0);
-pub const PROGRESS_TRACK: Color32 = Color32::from_rgba_premultiplied(0x66, 0x66, 0x66, 0x66);
-pub const PROGRESS_FILL: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xE5);
+// --- Layered Slate Surface Tokens ---
+pub const SURFACE: Color32 = Color32::from_rgb(0x11, 0x13, 0x19);
+pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x14);
+pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x19, 0x1B, 0x22);
+pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x1D, 0x1F, 0x26);
+pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x28, 0x2A, 0x30);
+pub const SURFACE_CONTAINER_HIGHEST: Color32 = Color32::from_rgb(0x33, 0x35, 0x3B);
+
+// --- Text & Outline Roles ---
+pub const ON_SURFACE: Color32 = Color32::from_rgb(0xE2, 0xE2, 0xEA);
+pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xBD, 0xC8, 0xD1);
+pub const OUTLINE: Color32 = Color32::from_rgb(0x87, 0x92, 0x9A);
+pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x3E, 0x48, 0x4F);
+
+// --- Restrained Accents ---
+/// Primary (focus, active nav, primary CTA).
+pub const PRIMARY: Color32 = Color32::from_rgb(0x8E, 0xD5, 0xFF);
+pub const PRIMARY_BRIGHT: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
+pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x00, 0x35, 0x4A);
+
+/// Secondary (Live TV badge & active channel border only).
+pub const SECONDARY: Color32 = Color32::from_rgb(0xE1, 0x01, 0x11);
+pub const ON_SECONDARY_CONTAINER: Color32 = Color32::from_rgb(0xFF, 0xF1, 0xEF);
+
+/// Tertiary (ratings & 4K/HDR badges).
+pub const TERTIARY: Color32 = Color32::from_rgb(0xFF, 0xC1, 0x76);
+pub const TERTIARY_AMBER: Color32 = Color32::from_rgb(0xF1, 0xA0, 0x2B);
+
+// --- Backwards-Compatible Palette Aliases ---
+pub const BG_BLACK: Color32 = SURFACE;
+pub const PANEL: Color32 = SURFACE_CONTAINER;
+pub const PANEL_DARK: Color32 = SURFACE_CONTAINER_LOW;
+pub const PILL_BG: Color32 = SURFACE_CONTAINER;
+pub const HINT_BG: Color32 = SURFACE_CONTAINER_LOW;
+pub const CHIP: Color32 = SURFACE_CONTAINER;
+pub const TAB_ACTIVE: Color32 = SURFACE_CONTAINER_HIGH;
+pub const LINE: Color32 = OUTLINE_VARIANT;
+pub const LINE_HOVER: Color32 = OUTLINE;
+pub const TEXT_WHITE: Color32 = ON_SURFACE;
+pub const TEXT_MUTED: Color32 = ON_SURFACE_VARIANT;
+pub const TEXT_DIM: Color32 = OUTLINE;
+pub const FOCUS_CYAN: Color32 = PRIMARY_BRIGHT;
+pub const MENU_RED: Color32 = SECONDARY;
+pub const LIVE_RED: Color32 = SECONDARY;
+pub const BADGE_BG: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x0E, 0x14, 0xE6);
+pub const PROGRESS_TRACK: Color32 = SURFACE_CONTAINER_HIGHEST;
+pub const PROGRESS_FILL: Color32 = PRIMARY_BRIGHT;
+
+// --- Corner Radii Tokens (logical desktop px) ---
+pub const RADIUS_BADGE: f32 = 4.0;
+pub const RADIUS_CONTROL: f32 = 8.0;
+pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_PILL: f32 = 255.0;
+
+pub fn corner_radius(px: f32) -> CornerRadius {
+    CornerRadius::same(px.round().clamp(0.0, 255.0) as u8)
+}
 
 pub const FONT_BOLD: &str = "roboto_bold";
 pub const FONT_MEDIUM: &str = "roboto_medium";
@@ -40,39 +81,46 @@ pub fn font_bold(size: f32) -> FontId {
     FontId::new(size.max(8.0), FontFamily::Name(Arc::from(FONT_BOLD)))
 }
 
+pub fn font_mono(size: f32) -> FontId {
+    FontId::new(size.max(8.0), FontFamily::Monospace)
+}
+
 pub fn install_theme(ctx: &Context) {
     let mut visuals = Visuals::dark();
-    visuals.panel_fill = BG_BLACK;
-    visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = PANEL_DARK;
-    visuals.override_text_color = Some(TEXT_WHITE);
-    // Subtle desktop widget & scrollbar styling (no harsh white bars or loud red hover outlines).
-    visuals.widgets.noninteractive.bg_fill = PANEL;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x34, 0x39, 0x48);
-    visuals.widgets.inactive.weak_bg_fill = CHIP;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x4A, 0x51, 0x66);
-    visuals.widgets.hovered.weak_bg_fill = TAB_ACTIVE;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, LINE_HOVER);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x5E, 0x66, 0x7E);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, TEXT_MUTED);
+    visuals.panel_fill = SURFACE;
+    visuals.window_fill = SURFACE_CONTAINER;
+    visuals.extreme_bg_color = SURFACE_CONTAINER_LOWEST;
+    visuals.override_text_color = Some(ON_SURFACE);
+
+    // Crisp 1px ghost borders and restrained slate hover states.
+    visuals.widgets.noninteractive.bg_fill = SURFACE_CONTAINER_LOW;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, OUTLINE_VARIANT);
+    visuals.widgets.inactive.bg_fill = SURFACE_CONTAINER;
+    visuals.widgets.inactive.weak_bg_fill = SURFACE_CONTAINER;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, OUTLINE_VARIANT);
+    visuals.widgets.hovered.bg_fill = SURFACE_CONTAINER_HIGH;
+    visuals.widgets.hovered.weak_bg_fill = SURFACE_CONTAINER_HIGH;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, OUTLINE);
+    visuals.widgets.active.bg_fill = SURFACE_CONTAINER_HIGHEST;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
+    visuals.selection.bg_fill = Color32::from_rgba_premultiplied(0x38, 0xBD, 0xF8, 0x38);
+    visuals.selection.stroke = Stroke::new(1.0_f32, PRIMARY);
     ctx.set_visuals(visuals);
 
     // Thin, dark, non-overlapping desktop scrollbars globally.
     ctx.style_mut(|style| {
         let mut scroll = egui::style::ScrollStyle::solid();
         scroll.bar_width = 6.0;
-        scroll.bar_inner_margin = 6.0;
+        scroll.bar_inner_margin = 4.0;
         scroll.bar_outer_margin = 2.0;
         scroll.handle_min_length = 28.0;
         scroll.foreground_color = false;
         scroll.dormant_background_opacity = 0.0;
-        scroll.active_background_opacity = 0.20;
-        scroll.interact_background_opacity = 0.35;
-        scroll.dormant_handle_opacity = 0.45;
-        scroll.active_handle_opacity = 0.75;
-        scroll.interact_handle_opacity = 0.95;
+        scroll.active_background_opacity = 0.18;
+        scroll.interact_background_opacity = 0.30;
+        scroll.dormant_handle_opacity = 0.40;
+        scroll.active_handle_opacity = 0.72;
+        scroll.interact_handle_opacity = 0.92;
         style.spacing.scroll = scroll;
     });
 
@@ -97,8 +145,6 @@ pub fn install_theme(ctx: &Context) {
         ))),
     );
 
-    // Optional system fallback fonts for non-Latin scripts (Devanagari, CJK, Arabic, etc.)
-    // and Segoe UI fallback.
     let mut fallback_keys = Vec::new();
     for (idx, path) in system_fallback_font_paths().into_iter().enumerate() {
         if let Ok(bytes) = std::fs::read(path) {
