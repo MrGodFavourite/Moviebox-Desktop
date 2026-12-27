@@ -135,6 +135,8 @@ mod real {
                 .ok_or_else(|| "no OpenGL (glow) context available".to_string())?;
 
             let mpv = Mpv::with_initializer(|init| {
+                let log_path = std::env::temp_dir().join("moviebox-mpv.log");
+                init.set_property("log-file", log_path.to_string_lossy().as_ref())?;
                 init.set_property("vo", "libmpv")?;
                 init.set_property("idle", "yes")?;
                 init.set_property("terminal", "no")?;
@@ -150,7 +152,7 @@ mod real {
                 init.set_property("demuxer-lavf-analyzeduration", 5.0f64)?;
                 init.set_property(
                     "demuxer-lavf-o",
-                    "allowed_extensions=ALL,fflags=+discardcorrupt",
+                    "allowed_extensions=ALL,extension_picky=0,fflags=+discardcorrupt",
                 )?;
                 init.set_property("network-timeout", 25.0f64)?;
                 init.set_property("cache", "yes")?;

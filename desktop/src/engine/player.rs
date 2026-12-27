@@ -372,6 +372,7 @@ pub fn launch_media_spawn(
             "--hwdec=auto-safe",
             "--framedrop=vo",
             "--demuxer-lavf-o-add=allowed_extensions=ALL",
+            "--demuxer-lavf-o-add=extension_picky=0",
             "--demuxer-lavf-o-add=fflags=+discardcorrupt",
             "--alang=hi,hin,en,eng",
             "--network-timeout=25",
