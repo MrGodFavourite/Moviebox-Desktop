@@ -5,7 +5,7 @@
 //! chips, and high-density interactive stream table).
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use moviebox_tui::providers::models::{ProviderKind, Release};
+use moviebox_tui::providers::models::Release;
 use moviebox_tui::tui::widgets::extract_nuvio_badges;
 
 use crate::media::images::ImageCache;
@@ -19,6 +19,7 @@ use crate::ui::theme;
 use crate::ui::topbar::{self, TOPBAR_H};
 
 const BREADCRUMB_H: f32 = 42.0;
+const ROW_H: f32 = 64.0;
 const PAGE_MARGIN: f32 = 24.0;
 const SPLIT_GAP: f32 = 24.0;
 
@@ -57,11 +58,12 @@ pub fn render(
             let area = Rect::from_min_max(bc_rect.min, canvas.bounds.max);
             let p = ui.painter();
             canvas.draw_image_cover(p, &tex, area, 0.0);
-            p.rect_filled(
-                area,
-                egui::CornerRadius::ZERO,
-                Color32::from_black_alpha(220),
-            );
+            // Artwork shows at the top and melts into the page behind the streams.
+            let mid = area.min.y + area.height() * 0.42;
+            let clear = theme::SURFACE.gamma_multiply(0.55);
+            let dense = theme::SURFACE.gamma_multiply(0.93);
+            fade(p, Rect::from_min_max(area.min, Pos2::new(area.max.x, mid)), clear, dense);
+            fade(p, Rect::from_min_max(Pos2::new(area.min.x, mid), area.max), dense, theme::SURFACE);
         }
     }
 
@@ -151,10 +153,9 @@ pub fn render(
         } else {
             theme::ON_SURFACE_VARIANT
         };
-        icons::draw_download(p, Pos2::new(dl_btn_rect.min.x + 16.0, bc_cy), 13.0, col);
-        p.text(
-            Pos2::new(dl_btn_rect.min.x + 28.0, bc_cy),
-            Align2::LEFT_CENTER,
+                p.text(
+            dl_btn_rect.center(),
+            Align2::CENTER_CENTER,
             "Downloads",
             theme::font_medium(12.0),
             col,
@@ -303,7 +304,7 @@ pub fn render(
     let body_bottom = canvas.bounds.max.y - 20.0;
     let body_h = (body_bottom - body_top).max(200.0);
     let content_w = (canvas.width() - PAGE_MARGIN * 2.0).max(560.0);
-    let side_w = ((content_w - SPLIT_GAP) * 0.25).clamp(220.0, 320.0);
+    let side_w = ((content_w - SPLIT_GAP) * 0.28).clamp(230.0, 360.0);
     let main_w = (content_w - SPLIT_GAP - side_w).max(360.0);
 
     let side_rect = Rect::from_min_size(
@@ -324,7 +325,7 @@ pub fn render(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let sw = side_w - 14.0;
-                let poster_h = (sw * 1.5).min((body_h * 0.54).max(240.0));
+                let poster_h = (sw * 1.5).min((body_h * 0.66).max(240.0));
                 let (poster_rect, _) =
                     ui.allocate_exact_size(Vec2::new(sw, poster_h), Sense::hover());
                 let p = ui.painter();
@@ -654,10 +655,10 @@ pub fn render(
             + 18.0;
         canvas.draw_text_ellipsis(
             p,
-            Pos2::new(rx, cur_y + 20.0),
+            Pos2::new(rx, cur_y + 24.0),
             Align2::LEFT_CENTER,
             &det_state.details.title,
-            theme::font_bold(34.0),
+            theme::font_bold(42.0),
             theme::ON_SURFACE,
             (rw - count_w - 16.0).max(120.0),
         );
@@ -680,7 +681,7 @@ pub fn render(
             theme::ON_SURFACE_VARIANT,
         );
     }
-    cur_y += 46.0;
+    cur_y += 58.0;
 
     // Concise synopsis (max-w-prose ~ 660px)
     if let Some(desc) = det_state
@@ -699,7 +700,7 @@ pub fn render(
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(desc.trim())
-                            .font(theme::font_regular(13.5))
+                            .font(theme::font_regular(15.0))
                             .color(theme::ON_SURFACE_VARIANT),
                     );
                 });
@@ -952,9 +953,21 @@ pub fn render(
         })
         .sum();
     // Three dropdowns need roughly 390px beside the chips.
-    let wrap = chips_w + 390.0 > rw;
+    let wrap = chips_w + 480.0 > rw;
     let drop_cy = if wrap { chip_cy + 32.0 } else { chip_cy };
-    let mut fx = rx + rw;
+    let drops_w: f32 = [
+        ("Source", det_state.filter.source.as_deref()),
+        ("Quality", det_state.filter.quality.as_deref()),
+        ("Language", det_state.filter.language.as_deref()),
+    ]
+    .iter()
+    .map(|(name, val)| {
+        let text = format!("{name}: {}", val.unwrap_or("All"));
+        let galley = ui.painter().layout_no_wrap(text, chip_font.clone(), theme::ON_SURFACE);
+        (galley.size().x + 24.0).min(170.0)
+    })
+    .sum();
+    let mut fx = if wrap { rx + drops_w + 12.0 } else { rx + rw };
     for (fi, kind) in [
         FilterKind::Language,
         FilterKind::Quality,
@@ -975,7 +988,7 @@ pub fn render(
             .size()
             .x
             + 24.0)
-            .min(124.0);
+            .min(170.0);
         let rect = Rect::from_min_size(Pos2::new(fx - w, drop_cy - 13.0), Vec2::new(w, 26.0));
         let resp = ui.interact(rect, ui.id().with(("det_adv_f", fi)), Sense::click());
         if resp.hovered() {
@@ -1095,20 +1108,18 @@ pub fn render(
     }
 
     // --- High-Density Interactive Stream Table ---
-    let table_h = (body_bottom - cur_y).max(160.0);
+    let rows_h = visible.len().max(1) as f32 * ROW_H + 8.0;
+    let table_h = rows_h.min((body_bottom - cur_y).max(ROW_H + 8.0));
     let table_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw, table_h));
     canvas.draw_panel(
         ui.painter(),
         table_rect,
         theme::RADIUS_CARD,
-        theme::SURFACE_CONTAINER,
+        theme::SURFACE_CONTAINER_LOW,
         Some((1.0, theme::OUTLINE_VARIANT)),
     );
 
-    // Table header (34px)
-    let hdr_h = 34.0;
-    let hdr_rect = Rect::from_min_size(table_rect.min, Vec2::new(rw, hdr_h));
-    let actions_col_w = 128.0;
+    let actions_col_w = 172.0;
     let seeds_col_w = 72.0;
     let size_col_w = 84.0;
     let qual_col_w = 86.0;
@@ -1122,62 +1133,11 @@ pub fn render(
     let x_qual = x_src + src_col_w + 8.0;
     let x_size = x_qual + qual_col_w + size_col_w;
     let x_seeds = x_size + seeds_col_w;
-    let x_actions_right = table_rect.max.x - 15.0 - scrollbar_w;
-
-    {
-        let p = ui.painter();
-        p.rect_filled(
-            hdr_rect.shrink(1.0),
-            theme::corner_radius(theme::RADIUS_CARD - 1.0),
-            theme::SURFACE_CONTAINER_LOW,
-        );
-        p.line_segment(
-            [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-            Stroke::new(1.0, theme::OUTLINE_VARIANT),
-        );
-        let h_font = theme::font_bold(11.0);
-        let h_cy = hdr_rect.center().y;
-        p.text(
-            Pos2::new(x_src, h_cy),
-            Align2::LEFT_CENTER,
-            "RELEASE / ADDON SOURCE",
-            h_font.clone(),
-            theme::OUTLINE,
-        );
-        p.text(
-            Pos2::new(x_qual, h_cy),
-            Align2::LEFT_CENTER,
-            "QUALITY",
-            h_font.clone(),
-            theme::OUTLINE,
-        );
-        p.text(
-            Pos2::new(x_size - 8.0, h_cy),
-            Align2::RIGHT_CENTER,
-            "SIZE",
-            h_font.clone(),
-            theme::OUTLINE,
-        );
-        p.text(
-            Pos2::new(x_seeds - 8.0, h_cy),
-            Align2::RIGHT_CENTER,
-            "SEEDS",
-            h_font.clone(),
-            theme::OUTLINE,
-        );
-        p.text(
-            Pos2::new(x_actions_right, h_cy),
-            Align2::RIGHT_CENTER,
-            "ACTIONS",
-            h_font,
-            theme::OUTLINE,
-        );
-    }
 
     // Table body
     let list_inner = Rect::from_min_max(
-        Pos2::new(table_rect.min.x + 1.0, hdr_rect.max.y),
-        Pos2::new(table_rect.max.x - 1.0, table_rect.max.y - 1.0),
+        Pos2::new(table_rect.min.x + 4.0, table_rect.min.y + 4.0),
+        Pos2::new(table_rect.max.x - 4.0, table_rect.max.y - 4.0),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(list_inner), |ui| {
         if det_state.loading_streams && det_state.streams.is_empty() {
@@ -1222,7 +1182,7 @@ pub fn render(
         egui::ScrollArea::vertical()
             .id_salt("det_streams_scroll")
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (vis_idx, &orig_idx) in visible.iter().enumerate() {
@@ -1233,7 +1193,7 @@ pub fn render(
                         && det_state.zone == DetailsZone::Streams
                         && vis_idx == det_state.stream_index;
 
-                    let row_h = 54.0;
+                    let row_h = ROW_H;
                     let (row_rect, row_resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), row_h),
                         Sense::click(),
@@ -1257,8 +1217,8 @@ pub fn render(
                         Vec2::new(62.0, 28.0),
                     );
                     let dl_btn_rect = Rect::from_min_size(
-                        Pos2::new(play_btn_rect.min.x - 6.0 - 30.0, row_rect.center().y - 14.0),
-                        Vec2::new(30.0, 28.0),
+                        Pos2::new(play_btn_rect.min.x - 8.0 - 86.0, row_rect.center().y - 14.0),
+                        Vec2::new(86.0, 28.0),
                     );
                     let play_resp = ui.interact(
                         play_btn_rect,
@@ -1283,16 +1243,9 @@ pub fn render(
                     } else if vis_idx % 2 == 1 {
                         theme::ROW_STRIPE
                     } else {
-                        theme::SURFACE_CONTAINER
+                        theme::SURFACE_CONTAINER_LOW
                     };
-                    p.rect_filled(row_rect, egui::CornerRadius::ZERO, row_bg);
-                    p.line_segment(
-                        [row_rect.left_bottom(), row_rect.right_bottom()],
-                        Stroke::new(
-                            1.0,
-                            Color32::from_rgba_premultiplied(0x3E, 0x48, 0x4F, 0x55),
-                        ),
-                    );
+                    p.rect_filled(row_rect, theme::corner_radius(theme::RADIUS_CONTROL), row_bg);
                     if kb_selected {
                         let accent = Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h));
                         p.rect_filled(accent, egui::CornerRadius::ZERO, theme::PRIMARY_BRIGHT);
@@ -1300,11 +1253,10 @@ pub fn render(
 
                     // Col 1: Release / Addon Source + compact badges + filename
                     let r_x_src = row_rect.min.x + 15.0;
-                    let src_text =
-                        format!("{} · {}", provider_tag(rel.provider), rel.source_label());
+                    let src_text = rel.source_label().to_owned();
                     let src_rect = canvas.draw_text_ellipsis(
                         p,
-                        Pos2::new(r_x_src, row_rect.min.y + 18.0),
+                        Pos2::new(r_x_src, row_rect.min.y + 22.0),
                         Align2::LEFT_CENTER,
                         &src_text,
                         theme::font_medium(13.0),
@@ -1327,7 +1279,7 @@ pub fn render(
                             break;
                         }
                         let t_rect = Rect::from_min_size(
-                            Pos2::new(bx, row_rect.min.y + 10.0),
+                            Pos2::new(bx, row_rect.min.y + 14.0),
                             Vec2::new(tw, 16.0),
                         );
                         canvas.draw_panel(
@@ -1353,7 +1305,7 @@ pub fn render(
 
                     canvas.draw_text_ellipsis(
                         p,
-                        Pos2::new(r_x_src, row_rect.min.y + 38.0),
+                        Pos2::new(r_x_src, row_rect.min.y + 44.0),
                         Align2::LEFT_CENTER,
                         &rel.filename,
                         theme::font_regular(11.5),
@@ -1368,22 +1320,6 @@ pub fn render(
                     let q_rect = Rect::from_min_size(
                         Pos2::new(x_qual - 1.0, row_rect.center().y - 11.0),
                         Vec2::new(66.0, 22.0),
-                    );
-                    canvas.draw_panel(
-                        p,
-                        q_rect,
-                        theme::RADIUS_BADGE,
-                        theme::SURFACE_CONTAINER_HIGHEST,
-                        Some((
-                            1.0,
-                            if is_4k {
-                                theme::TERTIARY_AMBER
-                            } else if is_1080 {
-                                theme::PRIMARY
-                            } else {
-                                theme::OUTLINE_VARIANT
-                            },
-                        )),
                     );
                     p.text(
                         q_rect.center(),
@@ -1414,7 +1350,12 @@ pub fn render(
                     );
 
                     // Col 4: Seeds (monospace right-aligned)
-                    let seeds_str = extract_seeds(rel);
+                    let mut seeds_str = extract_seeds(rel);
+                    if seeds_str.parse::<u64>().is_ok() {
+                        seeds_str.push_str(" seeds");
+                    } else if seeds_str == "HTTP" {
+                        seeds_str.clear();
+                    }
                     p.text(
                         Pos2::new(x_seeds - 9.0, row_rect.center().y),
                         Align2::RIGHT_CENTER,
@@ -1446,15 +1387,12 @@ pub fn render(
                             },
                         )),
                     );
-                    icons::draw_download(
-                        p,
+                    p.text(
                         dl_btn_rect.center(),
-                        13.0,
-                        if dl_resp.hovered() {
-                            theme::ON_SURFACE
-                        } else {
-                            theme::ON_SURFACE_VARIANT
-                        },
+                        Align2::CENTER_CENTER,
+                        "Download",
+                        theme::font_medium(12.0),
+                        theme::ON_SURFACE_VARIANT,
                     );
 
                     canvas.draw_panel(
@@ -1475,15 +1413,9 @@ pub fn render(
                     } else {
                         theme::ON_SURFACE
                     };
-                    icons::draw_play(
-                        p,
-                        Pos2::new(play_btn_rect.min.x + 15.0, play_btn_rect.center().y),
-                        10.0,
-                        play_fg,
-                    );
                     p.text(
-                        Pos2::new(play_btn_rect.min.x + 25.0, play_btn_rect.center().y),
-                        Align2::LEFT_CENTER,
+                        play_btn_rect.center(),
+                        Align2::CENTER_CENTER,
                         "Play",
                         theme::font_bold(12.0),
                         play_fg,
@@ -1509,24 +1441,24 @@ pub fn render(
     intent
 }
 
+/// Vertical gradient between two colours.
+fn fade(painter: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.left_top(), top);
+    mesh.colored_vertex(r.right_top(), top);
+    mesh.colored_vertex(r.right_bottom(), bottom);
+    mesh.colored_vertex(r.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn redirect_wheel_horizontal(ui: &Ui, rect: Rect) {
     if ui.rect_contains_pointer(rect) {
         ui.input_mut(|i| {
             i.smooth_scroll_delta.x += i.smooth_scroll_delta.y;
             i.smooth_scroll_delta.y = 0.0;
         });
-    }
-}
-
-fn provider_tag(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::MovieBox => "MB",
-        ProviderKind::FourKHdHub => "4KHD",
-        ProviderKind::BdixCircleFtp => "CFTP",
-        ProviderKind::BdixDhakaFlix => "DFLIX",
-        ProviderKind::Addons => "Addon",
-        ProviderKind::Dramachi => "Drama",
-        ProviderKind::MxPlayer => "MX",
     }
 }
 

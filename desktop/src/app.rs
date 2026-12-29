@@ -1355,6 +1355,11 @@ impl eframe::App for MovieBoxApp {
                 let avail = ui.available_rect_before_wrap();
                 let canvas = Canvas::fit(avail);
 
+                // Screens sit to the right of the navigation rail; overlays cover both.
+                let mut content = avail;
+                content.min.x += crate::ui::topbar::RAIL_W;
+                let page = Canvas::fit(content);
+
                 // Keep wheel input for the overlay, not the screen behind it.
                 let overlay = self.state.menu.open || self.state.modals.active != ActiveModal::None;
                 let held_scroll = if overlay {
@@ -1363,18 +1368,20 @@ impl eframe::App for MovieBoxApp {
                     egui::Vec2::ZERO
                 };
 
-                // Base screen
+                // Base screen. Each screen clips itself to the page beside the rail.
+                let full_clip = ui.clip_rect();
                 let screen_intent = match self.state.screen {
                     Screen::Home => {
-                        crate::ui::home::render(ui, &canvas, &mut self.state, &mut self.images)
+                        crate::ui::home::render(ui, &page, &mut self.state, &mut self.images)
                     }
                     Screen::Details => {
-                        crate::ui::details::render(ui, &canvas, &mut self.state, &mut self.images)
+                        crate::ui::details::render(ui, &page, &mut self.state, &mut self.images)
                     }
                     Screen::LiveTv => {
-                        crate::ui::livetv::render(ui, &canvas, &mut self.state, &mut self.images)
+                        crate::ui::livetv::render(ui, &page, &mut self.state, &mut self.images)
                     }
                 };
+                ui.set_clip_rect(full_clip);
                 if !matches!(screen_intent, UiIntent::None) {
                     ui_intent = screen_intent;
                 }

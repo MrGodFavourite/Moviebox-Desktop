@@ -304,7 +304,8 @@ impl MovieBoxApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(&ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(Color32::from_black_alpha(190))
+                        .fill(Color32::from_black_alpha(205))
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(28)))
                         .corner_radius(12.0)
                         .inner_margin(egui::Margin::symmetric(18, 12))
                         .show(ui, |ui| {
@@ -335,22 +336,21 @@ impl MovieBoxApp {
             .fixed_pos(rect.min)
             .show(&ctx, |ui| {
                 let (r, _) =
-                    ui.allocate_exact_size(egui::vec2(rect.width(), 64.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(r, 0.0, Color32::from_black_alpha(150));
+                    ui.allocate_exact_size(egui::vec2(rect.width(), 96.0), egui::Sense::hover());
+                scrim(ui.painter(), r, 210, 0);
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(r.shrink2(egui::vec2(24.0, 14.0)))
+                        .max_rect(r.shrink2(egui::vec2(24.0, 22.0)))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
+                glass_controls(&mut child);
                 if child.button("← Back").clicked() {
                     action = Some(Action::Stop);
                 }
                 child.add_space(12.0);
                 child.label(
                     egui::RichText::new(&name)
-                        .size(22.0)
-                        .strong()
+                        .font(theme::font_bold(20.0))
                         .color(theme::TEXT_WHITE),
                 );
                 child.add_space(10.0);
@@ -370,54 +370,69 @@ impl MovieBoxApp {
             });
 
         // Bottom bar: transport + volume.
+        let dock_w = (rect.width() - 48.0).clamp(360.0, 760.0);
         egui::Area::new("embed_bottom".into())
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(rect.min.x, rect.max.y - 72.0))
+            .fixed_pos(egui::pos2(rect.center().x - dock_w / 2.0, rect.max.y - 152.0))
             .show(&ctx, |ui| {
-                let (r, _) =
-                    ui.allocate_exact_size(egui::vec2(rect.width(), 72.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(r, 0.0, Color32::from_black_alpha(150));
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(r.shrink2(egui::vec2(24.0, 16.0)))
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                if child.button("⏮ Prev").clicked() {
-                    action = Some(Action::Prev);
-                }
-                if child
-                    .button(if paused { "▶ Play" } else { "⏸ Pause" })
-                    .clicked()
-                {
-                    action = Some(Action::Pause);
-                }
-                if child.button("Next ⏭").clicked() {
-                    action = Some(Action::Next);
-                }
-                child.add_space(18.0);
-                if child
-                    .button(if muted { "Unmute" } else { "Mute" })
-                    .clicked()
-                {
-                    action = Some(Action::Mute);
-                }
-                let mut vol = volume as f32;
-                if child
-                    .add(egui::Slider::new(&mut vol, 0.0..=130.0).show_value(false))
-                    .changed()
-                {
-                    action = Some(Action::Volume((vol as i64) - volume));
-                }
-                child.label(egui::RichText::new(format!("{volume}%")).color(theme::TEXT_MUTED));
-                child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Fullscreen").clicked() {
-                        action = Some(Action::Fullscreen);
-                    }
-                    if failed && ui.button("Retry").clicked() {
-                        action = Some(Action::Retry);
-                    }
-                });
+                egui::Frame::NONE
+                    .fill(Color32::from_black_alpha(215))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(28)))
+                    .corner_radius(theme::corner_radius(20.0))
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(dock_w - 40.0);
+                        glass_controls(ui);
+
+                        // Row 1: transport, centred.
+                        ui.horizontal(|ui| {
+                            ui.add_space(((ui.available_width() - 320.0) / 2.0).max(0.0));
+                            if ui.button("⏮ Prev").clicked() {
+                                action = Some(Action::Prev);
+                            }
+                            let play = egui::Button::new(
+                                egui::RichText::new(if paused { "▶ Play" } else { "⏸ Pause" })
+                                    .color(theme::ON_PRIMARY),
+                            )
+                            .fill(theme::PRIMARY)
+                            .min_size(egui::vec2(120.0, 44.0));
+                            if ui.add(play).clicked() {
+                                action = Some(Action::Pause);
+                            }
+                            if ui.button("Next ⏭").clicked() {
+                                action = Some(Action::Next);
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        // Row 2: volume on the left, window actions on the right.
+                        ui.horizontal(|ui| {
+                            if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() {
+                                action = Some(Action::Mute);
+                            }
+                            let mut vol = volume as f32;
+                            if ui
+                                .add(egui::Slider::new(&mut vol, 0.0..=130.0).show_value(false))
+                                .changed()
+                            {
+                                action = Some(Action::Volume((vol as i64) - volume));
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{volume}%")).color(theme::TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Fullscreen").clicked() {
+                                        action = Some(Action::Fullscreen);
+                                    }
+                                    if failed && ui.button("Retry").clicked() {
+                                        action = Some(Action::Retry);
+                                    }
+                                },
+                            );
+                        });
+                    });
             });
 
         if let Some(a) = action {
@@ -427,4 +442,36 @@ impl MovieBoxApp {
             self.apply_embedded_action(&ctx, a);
         }
     }
+}
+
+/// Vertical black fade behind the player controls, so video stays visible.
+fn scrim(painter: &egui::Painter, r: egui::Rect, top: u8, bottom: u8) {
+    let mut mesh = egui::Mesh::default();
+    for (pos, alpha) in [
+        (r.left_top(), top),
+        (r.right_top(), top),
+        (r.right_bottom(), bottom),
+        (r.left_bottom(), bottom),
+    ] {
+        mesh.colored_vertex(pos, Color32::from_black_alpha(alpha));
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Translucent buttons sized for use over video.
+fn glass_controls(ui: &mut egui::Ui) {
+    let style = ui.style_mut();
+    style.spacing.button_padding = egui::vec2(16.0, 9.0);
+    style.spacing.interact_size.y = 36.0;
+    style.spacing.slider_width = 130.0;
+    let w = &mut style.visuals.widgets;
+    for (state, alpha) in [(&mut w.inactive, 22), (&mut w.hovered, 48), (&mut w.active, 70)] {
+        state.weak_bg_fill = Color32::from_white_alpha(alpha);
+        state.bg_fill = Color32::from_white_alpha(alpha);
+        state.bg_stroke = egui::Stroke::NONE;
+        state.corner_radius = theme::corner_radius(theme::RADIUS_PILL);
+    }
+    style.visuals.selection.bg_fill = theme::PRIMARY;
 }

@@ -1,4 +1,4 @@
-//! Shared compact 56px desktop top navigation bar used across Home, Details, and Live TV.
+//! Shared shell for Home, Details and Live TV: a left navigation rail and a page header.
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
 
@@ -11,7 +11,8 @@ use crate::ui::canvas::Canvas;
 use crate::ui::icons;
 use crate::ui::theme;
 
-pub const TOPBAR_H: f32 = 56.0;
+pub const TOPBAR_H: f32 = 68.0;
+pub const RAIL_W: f32 = 88.0;
 
 pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, bool) {
     let mut intent = UiIntent::None;
@@ -29,29 +30,22 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
 
     let cy = bar_rect.center().y;
     let mut left_x = bar_rect.min.x + 24.0;
+    let rail = Rect::from_min_max(
+        Pos2::new(canvas.bounds.min.x - RAIL_W, canvas.bounds.min.y),
+        Pos2::new(canvas.bounds.min.x, canvas.bounds.max.y),
+    );
+    painter.rect_filled(rail, egui::CornerRadius::ZERO, theme::SURFACE_CONTAINER_LOW);
+    painter.vline(rail.max.x, rail.y_range(), egui::Stroke::new(1.0_f32, theme::OUTLINE_VARIANT));
 
-    // --- Left: MOVIEBOX wordmark + #38BDF8 dot ---
-    let brand_font = theme::font_bold(16.0);
-    let brand_galley =
-        painter.layout_no_wrap("MOVIEBOX".to_owned(), brand_font.clone(), theme::ON_SURFACE);
-    let brand_w = brand_galley.size().x + 14.0;
-    let brand_rect = Rect::from_min_size(Pos2::new(left_x, cy - 16.0), Vec2::new(brand_w, 32.0));
-    let brand_resp = ui.interact(brand_rect, ui.id().with("tb_brand"), Sense::click());
+    let brand_rect = Rect::from_center_size(Pos2::new(rail.center().x, cy), Vec2::splat(40.0));
+    let brand_resp = ui
+        .interact(brand_rect, ui.id().with("tb_brand"), Sense::click())
+        .on_hover_text("MovieBox");
     if brand_resp.hovered() {
         hovered_any = true;
     }
-    painter.text(
-        Pos2::new(left_x, cy),
-        Align2::LEFT_CENTER,
-        "MOVIEBOX",
-        brand_font,
-        theme::ON_SURFACE,
-    );
-    painter.circle_filled(
-        Pos2::new(left_x + brand_galley.size().x + 6.0, cy - 4.0),
-        3.5,
-        theme::PRIMARY_BRIGHT,
-    );
+    canvas.draw_panel(painter, brand_rect, theme::RADIUS_CARD, theme::PRIMARY, None);
+    painter.text(brand_rect.center(), Align2::CENTER_CENTER, "M", theme::font_bold(20.0), theme::ON_PRIMARY);
     if brand_resp.clicked() {
         if state.screen == Screen::Details {
             state.previous_screen = Screen::Home;
@@ -60,9 +54,6 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
             intent = UiIntent::Back;
         }
     }
-    left_x += brand_w + 18.0;
-
-    // --- Left: Compact Nav Tabs (Home, Live TV, Favorites) ---
     let is_fav_active =
         state.screen == Screen::Home && state.home.focused_row_kind == Some(RowKind::Favorites);
     let is_home_active = state.screen == Screen::Home && !is_fav_active;
@@ -84,50 +75,42 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
         ),
     ];
 
-    let tab_font = theme::font_medium(13.0);
+    let tab_font = theme::font_medium(11.5);
+    let mut tab_y = bar_rect.max.y + 12.0;
     for (label, active, kb_focus, idx) in tabs {
-        let tw = painter
-            .layout_no_wrap(label.to_owned(), tab_font.clone(), theme::ON_SURFACE)
-            .size()
-            .x;
-        let w = tw + 24.0;
-        let rect = Rect::from_min_size(Pos2::new(left_x, cy - 16.0), Vec2::new(w, 32.0));
+        let rect = Rect::from_min_size(Pos2::new(rail.min.x + 8.0, tab_y), Vec2::new(RAIL_W - 16.0, 60.0));
         let resp = ui.interact(rect, ui.id().with(("tb_nav", idx)), Sense::click());
         if resp.hovered() {
             hovered_any = true;
         }
-        let fill = if resp.hovered() {
+        let fill = if active {
             theme::SURFACE_CONTAINER_HIGH
+        } else if resp.hovered() {
+            theme::SURFACE_CONTAINER
         } else {
             Color32::TRANSPARENT
         };
-        let stroke = if kb_focus {
-            Some((2.0, theme::PRIMARY_BRIGHT))
-        } else if resp.hovered() && !active {
-            Some((1.0, theme::OUTLINE))
+        let stroke = kb_focus.then_some((2.0, theme::PRIMARY_BRIGHT));
+        canvas.draw_panel(painter, rect, theme::RADIUS_CARD, fill, stroke);
+        let color = if active {
+            theme::PRIMARY
+        } else if resp.hovered() {
+            theme::ON_SURFACE
         } else {
-            None
+            theme::ON_SURFACE_VARIANT
         };
-        canvas.draw_panel(painter, rect, theme::RADIUS_CONTROL, fill, stroke);
-        if active {
-            let line = Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.max.y + 3.0),
-                Vec2::new(24.0, 3.0),
-            );
-            painter.rect_filled(line, theme::corner_radius(2.0), theme::PRIMARY);
+        let icon_at = Pos2::new(rect.center().x, rect.min.y + 21.0);
+        match idx {
+            0 => icons::draw_browse(painter, icon_at, 18.0, color),
+            1 => icons::draw_tv(painter, icon_at, 18.0, color),
+            _ => icons::draw_heart(painter, icon_at, 18.0, color, active),
         }
         painter.text(
-            rect.center(),
+            Pos2::new(rect.center().x, rect.max.y - 12.0),
             Align2::CENTER_CENTER,
             label,
             tab_font.clone(),
-            if active {
-                theme::PRIMARY
-            } else if resp.hovered() {
-                theme::ON_SURFACE
-            } else {
-                theme::ON_SURFACE_VARIANT
-            },
+            color,
         );
         if resp.clicked() {
             match idx {
@@ -149,8 +132,23 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
                 _ => {}
             }
         }
-        left_x += w + 4.0;
+        tab_y += 68.0;
     }
+
+    let title = match state.screen {
+        Screen::Details => "Details",
+        Screen::LiveTv => "Live TV",
+        Screen::Home if is_fav_active => "Favorites",
+        Screen::Home => "Discover",
+    };
+    let title_rect = painter.text(
+        Pos2::new(left_x, cy),
+        Align2::LEFT_CENTER,
+        title,
+        theme::font_bold(22.0),
+        theme::ON_SURFACE,
+    );
+    left_x = title_rect.max.x + 24.0;
 
     // --- Right: Settings (F10), Reload (F5), Player Pill, Provider Pill ---
     let mut right_x = bar_rect.max.x - 24.0;
@@ -472,6 +470,9 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
     if hovered_any {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+
+    // Set after the rail is drawn, so scrolled page content cannot cover it.
+    ui.set_clip_rect(ui.clip_rect().intersect(canvas.bounds));
 
     (intent, hovered_any)
 }

@@ -1,7 +1,7 @@
 //! Details screen state: metadata, action buttons, season/episode/language pickers,
 //! stream filter bar (Source, Quality, Language), and stream list.
 
-use moviebox_tui::providers::models::{MediaDetails, Release, SubtitleOption};
+use moviebox_tui::providers::models::{MediaDetails, ProviderKind, Release, SubtitleOption};
 use moviebox_tui::tui::widgets::extract_nuvio_badges;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +238,7 @@ impl DetailsState {
         }
         if ignore != Some(FilterKind::Source) {
             if let Some(src) = &self.filter.source {
-                if !rel.source_label().eq_ignore_ascii_case(src) {
+                if !source_keys(rel).iter().any(|k| k.eq_ignore_ascii_case(src)) {
                     return false;
                 }
             }
@@ -273,9 +273,8 @@ impl DetailsState {
         for rel in base {
             match kind {
                 FilterKind::Source => {
-                    let s = rel.source_label().trim();
-                    if !s.is_empty() {
-                        *counts.entry(s.to_string()).or_insert(0) += 1;
+                    for key in source_keys(rel) {
+                        *counts.entry(key.to_string()).or_insert(0) += 1;
                     }
                 }
                 FilterKind::Quality => {
@@ -291,6 +290,18 @@ impl DetailsState {
                         }
                     }
                 }
+            }
+        }
+        // Keep the active choice listed while streams are still arriving, or
+        // when another filter leaves it with no matches, so it can be seen.
+        let current = match kind {
+            FilterKind::Source => &self.filter.source,
+            FilterKind::Quality => &self.filter.quality,
+            FilterKind::Language => &self.filter.language,
+        };
+        if let Some(cur) = current {
+            if !counts.keys().any(|k| k.eq_ignore_ascii_case(cur)) {
+                counts.insert(cur.clone(), 0);
             }
         }
         for (val, count) in counts {
@@ -325,6 +336,25 @@ impl DetailsState {
             self.stream_index = 0;
         }
     }
+}
+
+/// The source names a release can be filtered by. Addon mirror labels look like
+/// "Addon · host" or "Addon · Torrent · 12 seeds", so only the addon name counts.
+/// A release merged from several addons belongs to each of them.
+fn source_keys(rel: &Release) -> Vec<&str> {
+    let is_addon = matches!(rel.provider, ProviderKind::Addons);
+    let mut keys: Vec<&str> = if is_addon && !rel.mirrors.is_empty() {
+        rel.mirrors
+            .iter()
+            .map(|m| m.label.split(" · ").next().unwrap_or_default().trim())
+            .collect()
+    } else {
+        vec![rel.source_label().trim()]
+    };
+    keys.retain(|k| !k.is_empty());
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 pub fn quality_bucket(rel: &Release) -> String {

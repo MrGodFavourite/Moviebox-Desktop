@@ -9,24 +9,24 @@ use egui::{
 };
 
 // --- Layered Slate Surface Tokens ---
-pub const SURFACE: Color32 = Color32::from_rgb(0x08, 0x08, 0x0A);
-pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x03, 0x03, 0x04);
-pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x10);
-pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x17, 0x17, 0x1B);
-pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x24, 0x24, 0x2A);
-pub const SURFACE_CONTAINER_HIGHEST: Color32 = Color32::from_rgb(0x33, 0x33, 0x3B);
+pub const SURFACE: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
+pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x06, 0x07, 0x0A);
+pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x11, 0x14, 0x1B);
+pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x18, 0x1C, 0x25);
+pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x22, 0x27, 0x34);
+pub const SURFACE_CONTAINER_HIGHEST: Color32 = Color32::from_rgb(0x30, 0x37, 0x47);
 
 // --- Text & Outline Roles ---
-pub const ON_SURFACE: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
-pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xC4, 0xC4, 0xCC);
-pub const OUTLINE: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x99);
-pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x24, 0x24, 0x2A);
+pub const ON_SURFACE: Color32 = Color32::from_rgb(0xF2, 0xF1, 0xEE);
+pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xB9, 0xBD, 0xC9);
+pub const OUTLINE: Color32 = Color32::from_rgb(0x7F, 0x86, 0x99);
+pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x27, 0x2D, 0x3A);
 
 // --- Restrained Accents ---
 /// Primary (focus, active nav, primary CTA).
-pub const PRIMARY: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
-pub const PRIMARY_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0C);
+pub const PRIMARY: Color32 = Color32::from_rgb(0xF0, 0xB6, 0x5A);
+pub const PRIMARY_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0xD0, 0x8A);
+pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x17, 0x11, 0x0A);
 
 /// Secondary (Live TV badge & active channel border only).
 pub const SECONDARY: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x5E);
@@ -52,15 +52,15 @@ pub const TEXT_DIM: Color32 = OUTLINE;
 pub const FOCUS_CYAN: Color32 = PRIMARY_BRIGHT;
 pub const MENU_RED: Color32 = SECONDARY;
 pub const LIVE_RED: Color32 = SECONDARY;
-pub const ROW_STRIPE: Color32 = Color32::from_rgb(0x1A, 0x1F, 0x2B);
+pub const ROW_STRIPE: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
 pub const BADGE_BG: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x0E, 0x14, 0xE6);
 pub const PROGRESS_TRACK: Color32 = SURFACE_CONTAINER_HIGHEST;
 pub const PROGRESS_FILL: Color32 = PRIMARY_BRIGHT;
 
 // --- Corner Radii Tokens (logical desktop px) ---
 pub const RADIUS_BADGE: f32 = 6.0;
-pub const RADIUS_CONTROL: f32 = 18.0;
-pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_CONTROL: f32 = 10.0;
+pub const RADIUS_CARD: f32 = 14.0;
 pub const RADIUS_PILL: f32 = 255.0;
 
 pub fn corner_radius(px: f32) -> CornerRadius {
@@ -105,7 +105,7 @@ pub fn install_theme(ctx: &Context) {
     visuals.widgets.active.bg_fill = SURFACE_CONTAINER_HIGHEST;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
     // Unmultiplied: the premultiplied form made selected text glow.
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x40);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xF0, 0xB6, 0x5A, 0x48);
     for w in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -116,6 +116,19 @@ pub fn install_theme(ctx: &Context) {
         w.corner_radius = corner_radius(RADIUS_CONTROL);
     }
     visuals.selection.stroke = Stroke::new(1.0_f32, PRIMARY);
+    // Soft depth for menus, popups and windows.
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_black_alpha(140),
+    };
+    visuals.window_shadow = shadow;
+    visuals.popup_shadow = shadow;
+    visuals.window_stroke = Stroke::new(1.0_f32, OUTLINE_VARIANT);
+    visuals.window_corner_radius = corner_radius(RADIUS_CARD);
+    visuals.menu_corner_radius = corner_radius(RADIUS_CARD);
+    visuals.slider_trailing_fill = true;
     ctx.set_visuals(visuals);
 
     // Thin, dark, non-overlapping desktop scrollbars globally.
@@ -133,7 +146,16 @@ pub fn install_theme(ctx: &Context) {
         scroll.active_handle_opacity = 0.72;
         scroll.interact_handle_opacity = 0.92;
         style.spacing.scroll = scroll;
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.button_padding = egui::vec2(14.0, 7.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        for (role, font) in [
+            (egui::TextStyle::Heading, font_bold(22.0)),
+            (egui::TextStyle::Body, font_regular(14.0)),
+            (egui::TextStyle::Button, font_medium(13.5)),
+            (egui::TextStyle::Small, font_regular(11.5)),
+        ] {
+            style.text_styles.insert(role, font);
+        }
         style.animation_time = 0.14;
     });
 
