@@ -9,18 +9,18 @@ use egui::{
 };
 
 // --- Layered Slate Surface Tokens ---
-pub const SURFACE: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
-pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x06, 0x07, 0x0A);
-pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x11, 0x14, 0x1B);
-pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x18, 0x1C, 0x25);
-pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x22, 0x27, 0x34);
-pub const SURFACE_CONTAINER_HIGHEST: Color32 = Color32::from_rgb(0x30, 0x37, 0x47);
+pub const SURFACE: Color32 = Color32::from_rgb(0x08, 0x09, 0x0D);
+pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x04, 0x05, 0x07);
+pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x0E, 0x10, 0x16);
+pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x15, 0x18, 0x20);
+pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x1F, 0x23, 0x2E);
+pub const SURFACE_CONTAINER_HIGHEST: Color32 = Color32::from_rgb(0x2C, 0x32, 0x40);
 
 // --- Text & Outline Roles ---
 pub const ON_SURFACE: Color32 = Color32::from_rgb(0xF2, 0xF1, 0xEE);
 pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xB9, 0xBD, 0xC9);
 pub const OUTLINE: Color32 = Color32::from_rgb(0x7F, 0x86, 0x99);
-pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x27, 0x2D, 0x3A);
+pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x22, 0x27, 0x32);
 
 // --- Restrained Accents ---
 /// Primary (focus, active nav, primary CTA).

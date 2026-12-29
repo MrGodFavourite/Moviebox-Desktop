@@ -155,7 +155,7 @@ impl Canvas {
         };
 
         let shape =
-            egui::epaint::RectShape::filled(rect, self.radius(radius_px), Color32::WHITE)
+            egui::epaint::RectShape::filled(rect, self.radius(radius_px), fade_in_tint(painter, tex))
                 .with_texture(tex.id(), uv);
         painter.add(egui::Shape::Rect(shape));
     }
@@ -177,10 +177,25 @@ impl Canvas {
         let draw_rect = Rect::from_center_size(rect.center(), draw_size);
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let shape =
-            egui::epaint::RectShape::filled(draw_rect, self.radius(radius_px), Color32::WHITE)
+            egui::epaint::RectShape::filled(draw_rect, self.radius(radius_px), fade_in_tint(painter, tex))
                 .with_texture(tex.id(), uv);
         painter.add(egui::Shape::Rect(shape));
     }
+}
+
+/// Tint that fades a texture in over its first 220 ms on screen. Repaints are
+/// requested only while the fade is running.
+fn fade_in_tint(painter: &Painter, tex: &TextureHandle) -> Color32 {
+    let ctx = painter.ctx();
+    let now = ctx.input(|i| i.time);
+    let id = egui::Id::new(("image_fade", tex.id()));
+    let start = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+    let t = ((now - start) / 0.22).clamp(0.0, 1.0) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    let ease_out = 1.0 - (1.0 - t) * (1.0 - t);
+    Color32::from_white_alpha((ease_out * 255.0).round() as u8)
 }
 
 #[cfg(test)]

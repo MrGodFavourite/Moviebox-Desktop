@@ -15,6 +15,8 @@ use crate::ui::topbar::{self, TOPBAR_H};
 
 const TOOLBAR_H: f32 = 44.0;
 const FOOTER_H: f32 = 28.0;
+/// Narrowest content width that fits Continue Watching beside the hero.
+const SIDE_MIN_W: f32 = 860.0;
 const PAGE_MARGIN: f32 = 24.0;
 const GRID_GUTTER: f32 = 16.0;
 
@@ -268,22 +270,81 @@ pub fn render(
                 }
 
                 let browsing = state.home.query.trim().is_empty();
+                let mut side_shown = false;
                 if browsing {
                     let featured = filtered_rows
                         .iter()
                         .find(|r| r.kind == RowKind::Results)
                         .and_then(|r| r.cards.first());
                     if let Some(card) = featured {
-                        let (clicked, hov) = draw_hero(ui, canvas, card, inner_w, images);
-                        hovered_interactive |= hov;
-                        if clicked {
-                            intent = UiIntent::OpenCard(card.clone());
-                        }
-                        ui.add_space(24.0);
+                        let side = filtered_rows
+                            .iter()
+                            .enumerate()
+                            .find(|(_, r)| r.kind == RowKind::ContinueWatching)
+                            .filter(|_| inner_w >= SIDE_MIN_W);
+                        let side_w = (inner_w * 0.25).clamp(260.0, 340.0);
+                        let hero_w = if side.is_some() {
+                            inner_w - side_w - GRID_GUTTER
+                        } else {
+                            inner_w
+                        };
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let (clicked, hov) = draw_hero(ui, canvas, card, hero_w, images);
+                            hovered_interactive |= hov;
+                            if clicked {
+                                intent = UiIntent::OpenCard(card.clone());
+                            }
+                            let Some((row_idx, row)) = side else {
+                                return;
+                            };
+                            ui.add_space(GRID_GUTTER);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(
+                                    egui::RichText::new(&row.title)
+                                        .font(theme::font_bold(15.0))
+                                        .color(theme::ON_SURFACE),
+                                );
+                                let focus_row = state.home.focused_row == Some(row_idx);
+                                let selected = state.home.col_for(row.kind, row.cards.len());
+                                state.home.grid_cols.insert(row.kind, row.cards.len().max(1));
+                                // Four rows fit beside the hero; follow the selection.
+                                let first = selected.saturating_sub(3);
+                                for (idx, card) in
+                                    row.cards.iter().enumerate().skip(first).take(4)
+                                {
+                                    let (clicked, removed, hov) = draw_side_card(
+                                        ui,
+                                        canvas,
+                                        card,
+                                        side_w,
+                                        kb_nav && focus_row && idx == selected,
+                                        images,
+                                        idx,
+                                    );
+                                    hovered_interactive |= hov;
+                                    if removed {
+                                        intent = UiIntent::RemoveHistory(
+                                            card.provider,
+                                            card.id.clone(),
+                                        );
+                                    } else if clicked {
+                                        state.home.select_card(row_idx, row.kind, idx);
+                                        intent = UiIntent::OpenCard(card.clone());
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(20.0);
+                        side_shown = side.is_some();
                     }
                 }
 
                 for (row_idx, row) in filtered_rows.iter().enumerate() {
+                    if side_shown && row.kind == RowKind::ContinueWatching {
+                        continue;
+                    }
                     let is_focus_row = state.home.focused_row == Some(row_idx);
                     let row_focused = kb_nav && is_focus_row;
                     let selected_col = state.home.col_for(row.kind, row.cards.len());
@@ -292,17 +353,11 @@ pub fn render(
                     let mut step = 0.0;
                     ui.horizontal(|ui| {
                         ui.add_space(PAGE_MARGIN);
-                        let title = ui.label(
+                        ui.label(
                             egui::RichText::new(&row.title)
-                                .font(theme::font_bold(22.0))
+                                .font(theme::font_bold(16.0))
                                 .color(theme::ON_SURFACE),
                         );
-                        let line = Rect::from_min_size(
-                            Pos2::new(title.rect.min.x, title.rect.max.y + 3.0),
-                            Vec2::new(40.0, 3.0),
-                        );
-                        ui.painter()
-                            .rect_filled(line, theme::corner_radius(2.0), theme::PRIMARY);
                         if browsing {
                             ui.add_space(16.0);
                             if ui.button("  <  ").clicked() {
@@ -313,7 +368,7 @@ pub fn render(
                             }
                         }
                     });
-                    ui.add_space(16.0);
+                    ui.add_space(8.0);
                     let mut rail = egui::ScrollArea::horizontal()
                         .id_salt(("home_rail", row_idx));
                     if step != 0.0 {
@@ -363,7 +418,7 @@ pub fn render(
                             .row_scroll_offsets
                             .insert(row.kind, out.state.offset.x);
                     } else if browsing {
-                        let card_w = (inner_w / 6.3).clamp(150.0, 200.0);
+                        let card_w = (inner_w / 8.2).clamp(120.0, 170.0);
                         let poster_h = (card_w * 1.5).round();
                         state.home.grid_cols.insert(row.kind, row.cards.len().max(1));
 
@@ -462,13 +517,13 @@ fn draw_hero(
     let mut hovered = false;
     ui.horizontal(|ui| {
         ui.add_space(PAGE_MARGIN);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 320.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 240.0), Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
         }
         let button = Rect::from_min_size(
-            Pos2::new(rect.min.x + 32.0, rect.max.y - 72.0),
-            Vec2::new(150.0, 40.0),
+            Pos2::new(rect.min.x + 175.0, rect.max.y - 52.0),
+            Vec2::new(128.0, 32.0),
         );
         let resp = ui.interact(button, ui.id().with("hero_open"), Sense::click());
         clicked = resp.clicked();
@@ -485,22 +540,19 @@ fn draw_hero(
             p.rect_filled(
                 rect,
                 canvas.radius(theme::RADIUS_CARD),
-                Color32::from_black_alpha(205),
+                Color32::from_black_alpha(195),
             );
-            let art = Rect::from_min_max(
-                Pos2::new(rect.max.x - rect.width() * 0.45, rect.min.y + 16.0),
-                rect.max - Vec2::new(24.0, 16.0),
-            );
-            canvas.draw_image_contain(p, &tex, art, theme::RADIUS_CARD);
+            let art = Rect::from_min_size(rect.min + Vec2::splat(16.0), Vec2::new(139.0, 208.0));
+            canvas.draw_image_cover(p, &tex, art, theme::RADIUS_CONTROL);
         }
 
-        let text_w = rect.width() * 0.5 - 32.0;
+        let text_w = rect.width() - 195.0;
         canvas.draw_text_ellipsis(
             p,
-            Pos2::new(rect.min.x + 32.0, rect.max.y - 140.0),
+            Pos2::new(rect.min.x + 175.0, rect.max.y - 100.0),
             Align2::LEFT_CENTER,
             &card.title,
-            theme::font_bold(36.0),
+            theme::font_bold(26.0),
             theme::ON_SURFACE,
             text_w,
         );
@@ -511,7 +563,7 @@ fn draw_hero(
         }
         canvas.draw_text_ellipsis(
             p,
-            Pos2::new(rect.min.x + 32.0, rect.max.y - 104.0),
+            Pos2::new(rect.min.x + 175.0, rect.max.y - 72.0),
             Align2::LEFT_CENTER,
             &meta,
             theme::font_regular(14.0),
@@ -533,6 +585,77 @@ fn draw_hero(
         );
     });
     (clicked, hovered)
+}
+
+/// Compact Continue Watching row: thumbnail, title, time left and progress.
+fn draw_side_card(
+    ui: &mut Ui,
+    canvas: &Canvas,
+    card: &HomeCard,
+    width: f32,
+    kb_focused: bool,
+    images: &mut ImageCache,
+    idx: usize,
+) -> (bool, bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 49.0), Sense::click());
+    let close_rect = Rect::from_center_size(
+        Pos2::new(rect.max.x - 16.0, rect.center().y),
+        Vec2::splat(24.0),
+    );
+    let close = ui.interact(close_rect, ui.id().with(("cw_side_remove", idx)), Sense::click());
+    let hovered = ui.rect_contains_pointer(rect);
+    let p = ui.painter();
+    let (fill, stroke) = if kb_focused {
+        (theme::SURFACE_CONTAINER_HIGH, Some((2.0, theme::PRIMARY)))
+    } else if hovered {
+        (theme::SURFACE_CONTAINER_HIGH, None)
+    } else {
+        (theme::SURFACE_CONTAINER_LOW, None)
+    };
+    canvas.draw_panel(p, rect, theme::RADIUS_CONTROL, fill, stroke);
+    let thumb = Rect::from_min_size(rect.min + Vec2::splat(5.0), Vec2::new(64.0, 39.0));
+    canvas.draw_panel(p, thumb, theme::RADIUS_BADGE, theme::SURFACE_CONTAINER_HIGHEST, None);
+    if let Some(tex) = card
+        .poster_url
+        .as_deref()
+        .and_then(|u| images.get_or_request(ui.ctx(), u))
+    {
+        canvas.draw_image_cover(p, &tex, thumb, theme::RADIUS_BADGE);
+    }
+    let x = thumb.max.x + 10.0;
+    let text_w = (rect.max.x - x - 34.0).max(20.0);
+    canvas.draw_text_ellipsis(
+        p,
+        Pos2::new(x, rect.min.y + 13.0),
+        Align2::LEFT_CENTER,
+        &card.title,
+        theme::font_medium(12.5),
+        theme::ON_SURFACE,
+        text_w,
+    );
+    let sub = remaining_label(card).unwrap_or_else(|| card.media_label());
+    canvas.draw_text_ellipsis(
+        p,
+        Pos2::new(x, rect.min.y + 29.0),
+        Align2::LEFT_CENTER,
+        &sub,
+        theme::font_regular(11.0),
+        theme::OUTLINE,
+        text_w,
+    );
+    let pct = card.progress.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    let track = Rect::from_min_size(Pos2::new(x, rect.max.y - 9.0), Vec2::new(text_w, 2.0));
+    p.rect_filled(track, theme::corner_radius(1.0), theme::SURFACE_CONTAINER_HIGHEST);
+    let bar = Rect::from_min_size(track.min, Vec2::new(text_w * pct, 2.0));
+    p.rect_filled(bar, theme::corner_radius(1.0), theme::PRIMARY);
+    let cross = if close.hovered() {
+        theme::SECONDARY
+    } else {
+        theme::OUTLINE
+    };
+    p.text(close_rect.center(), Align2::CENTER_CENTER, "×", theme::font_regular(16.0), cross);
+    let removed = close.clicked() || resp.secondary_clicked();
+    (resp.clicked(), removed, hovered)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -561,7 +684,19 @@ fn draw_continue_card(
     );
     let close = ui.interact(close_rect, ui.id().with(("cw_remove", idx)), Sense::click());
 
+    // Gentle lift and shadow, matching the poster cards.
+    let lift = ui.ctx().animate_bool(resp.id, hovered || kb_focused);
+    let rect = rect.expand(3.0 * lift);
     let p = ui.painter();
+    if lift > 0.0 {
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha((150.0 * lift) as u8),
+        };
+        p.add(shadow.as_shape(rect, canvas.radius(theme::RADIUS_CARD)));
+    }
     canvas.draw_panel(p, rect, theme::RADIUS_CARD, theme::SURFACE_CONTAINER, None);
     if let Some(tex) = card
         .poster_url

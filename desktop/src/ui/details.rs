@@ -19,7 +19,7 @@ use crate::ui::theme;
 use crate::ui::topbar::{self, TOPBAR_H};
 
 const BREADCRUMB_H: f32 = 42.0;
-const ROW_H: f32 = 64.0;
+const ROW_H: f32 = 52.0;
 const PAGE_MARGIN: f32 = 24.0;
 const SPLIT_GAP: f32 = 24.0;
 
@@ -304,7 +304,7 @@ pub fn render(
     let body_bottom = canvas.bounds.max.y - 20.0;
     let body_h = (body_bottom - body_top).max(200.0);
     let content_w = (canvas.width() - PAGE_MARGIN * 2.0).max(560.0);
-    let side_w = ((content_w - SPLIT_GAP) * 0.28).clamp(230.0, 360.0);
+    let side_w = ((content_w - SPLIT_GAP) * 0.22).clamp(210.0, 280.0);
     let main_w = (content_w - SPLIT_GAP - side_w).max(360.0);
 
     let side_rect = Rect::from_min_size(
@@ -634,8 +634,64 @@ pub fn render(
 
     // --- Right Main Column ---
     let mut cur_y = main_rect.min.y;
-    let rx = main_rect.min.x;
-    let rw = main_rect.width();
+    let mut rx = main_rect.min.x;
+    let mut rw = main_rect.width();
+
+    // Episode column between the poster and the streams (wide windows, series only).
+    let ep_column = !det_state.details.seasons.is_empty() && rw >= 700.0;
+    if ep_column {
+        let col = Rect::from_min_size(main_rect.min, Vec2::new(230.0, main_rect.height()));
+        rx += 230.0 + SPLIT_GAP;
+        rw -= 230.0 + SPLIT_GAP;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(col), |ui| {
+            ui.set_clip_rect(col);
+            ui.horizontal_wrapped(|ui| {
+                for (i, s) in det_state.details.seasons.iter().enumerate() {
+                    let label = format!("Season {}", s.number);
+                    let resp = ui.selectable_label(i == det_state.season_index, label);
+                    hovered_interactive |= resp.hovered();
+                    if resp.clicked() {
+                        intent = UiIntent::SelectSeason(i);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let Some(season) = det_state.details.seasons.get(det_state.season_index) else {
+                return;
+            };
+            egui::ScrollArea::vertical()
+                .id_salt("det_episode_column")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (i, ep) in season.episodes.iter().enumerate() {
+                        let active = i == det_state.episode_index;
+                        let text = egui::RichText::new(format!("Episode {:02}", ep.number))
+                            .font(theme::font_medium(13.0))
+                            .color(if active {
+                                theme::PRIMARY
+                            } else {
+                                theme::ON_SURFACE
+                            });
+                        let btn = egui::Button::new(text)
+                            .fill(if active {
+                                theme::SURFACE_CONTAINER_HIGH
+                            } else {
+                                theme::SURFACE_CONTAINER_LOW
+                            })
+                            .min_size(Vec2::new(ui.available_width(), 38.0));
+                        let resp = ui.add(btn);
+                        hovered_interactive |= resp.hovered();
+                        if active && det_state.scroll_chips_to_focus {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if resp.clicked() {
+                            intent = UiIntent::SelectEpisode(i);
+                        }
+                    }
+                });
+        });
+    }
 
     // Title (36px bold) + inline stream count pill
     {
@@ -709,7 +765,7 @@ pub fn render(
     }
 
     // Season / Episode / Language compact horizontal strips (for series / multi-dub)
-    if !det_state.details.seasons.is_empty() {
+    if !ep_column && !det_state.details.seasons.is_empty() {
         let strip_rect = Rect::from_min_size(Pos2::new(rx, cur_y), Vec2::new(rw, 34.0));
         redirect_wheel_horizontal(ui, strip_rect);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
@@ -1279,7 +1335,7 @@ pub fn render(
                             break;
                         }
                         let t_rect = Rect::from_min_size(
-                            Pos2::new(bx, row_rect.min.y + 14.0),
+                            Pos2::new(bx, row_rect.min.y + 9.0),
                             Vec2::new(tw, 16.0),
                         );
                         canvas.draw_panel(
@@ -1305,7 +1361,7 @@ pub fn render(
 
                     canvas.draw_text_ellipsis(
                         p,
-                        Pos2::new(r_x_src, row_rect.min.y + 44.0),
+                        Pos2::new(r_x_src, row_rect.min.y + 36.0),
                         Align2::LEFT_CENTER,
                         &rel.filename,
                         theme::font_regular(11.5),

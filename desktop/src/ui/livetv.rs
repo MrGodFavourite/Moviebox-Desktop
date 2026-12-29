@@ -302,7 +302,17 @@ pub fn render(
         });
     }
     let categories = ordered_categories(&state.livetv.categories());
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cats_rect), |ui| {
+    // Wide windows list categories in a sidebar instead of toolbar chips.
+    let wide = canvas.width() >= 1000.0;
+    let chips_rect = if wide {
+        Rect::from_min_size(cats_rect.min, Vec2::ZERO)
+    } else {
+        cats_rect
+    };
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(chips_rect), |ui| {
+        if wide {
+            return;
+        }
         egui::ScrollArea::horizontal()
             .id_salt("ltv_cats_scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -354,11 +364,80 @@ pub fn render(
             });
     });
 
-    // --- 3. 4-Column Live Channel Grid ---
-    let grid_rect = Rect::from_min_max(
+    // --- 3. Category sidebar, channel grid, preview panel ---
+    let mut grid_rect = Rect::from_min_max(
         Pos2::new(canvas.bounds.min.x, toolbar_rect.max.y),
         Pos2::new(canvas.bounds.max.x, canvas.bounds.max.y - STATUS_H),
     );
+    if wide {
+        let side = Rect::from_min_max(
+            grid_rect.min + Vec2::new(PAGE_MARGIN, 12.0),
+            Pos2::new(grid_rect.min.x + PAGE_MARGIN + 160.0, grid_rect.max.y),
+        );
+        let panel = Rect::from_min_max(
+            Pos2::new(grid_rect.max.x - PAGE_MARGIN - 260.0, grid_rect.min.y + 12.0),
+            grid_rect.max - Vec2::new(PAGE_MARGIN, 0.0),
+        );
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(side), |ui| {
+            ui.set_clip_rect(side);
+            egui::ScrollArea::vertical()
+                .id_salt("ltv_side_cats")
+                .show(ui, |ui| {
+                    for cat in &categories {
+                        if cat.eq_ignore_ascii_case("Favorites") {
+                            continue;
+                        }
+                        let active = state.livetv.selected_category.eq_ignore_ascii_case(cat);
+                        let resp = ui.add_sized(
+                            [150.0, 28.0],
+                            egui::SelectableLabel::new(active, cat.as_str()),
+                        );
+                        hovered_interactive |= resp.hovered();
+                        if resp.clicked() {
+                            state.livetv.selected_category = cat.clone();
+                            state.livetv.focused_index = 0;
+                        }
+                    }
+                });
+        });
+        let focused = filtered
+            .get(state.livetv.focused_index)
+            .and_then(|&i| state.livetv.channels.get(i))
+            .cloned();
+        if let Some(ch) = focused {
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(panel), |ui| {
+                ui.label(
+                    egui::RichText::new(&ch.name)
+                        .font(theme::font_bold(18.0))
+                        .color(theme::ON_SURFACE),
+                );
+                ui.label(
+                    egui::RichText::new(format!("● LIVE · {}", ch.category.trim()))
+                        .font(theme::font_regular(12.0))
+                        .color(theme::SECONDARY),
+                );
+                ui.add_space(8.0);
+                let watch = egui::Button::new(
+                    egui::RichText::new("Watch")
+                        .font(theme::font_bold(13.0))
+                        .color(theme::ON_PRIMARY),
+                )
+                .fill(theme::PRIMARY)
+                .min_size(Vec2::new(260.0, 34.0));
+                if ui.add(watch).clicked() {
+                    intent = UiIntent::PlayLiveChannel(ch.clone());
+                }
+                let is_fav = state.livetv.favorite_keys.contains(&ch.identity_key());
+                let label = if is_fav { "Remove favorite" } else { "+ Favorite" };
+                let fav = egui::Button::new(label).min_size(Vec2::new(260.0, 30.0));
+                if ui.add(fav).clicked() {
+                    intent = UiIntent::ToggleLiveFavorite(ch.clone());
+                }
+            });
+        }
+        grid_rect.min.x = side.max.x - PAGE_MARGIN + 8.0;
+        grid_rect.max.x = panel.min.x + PAGE_MARGIN - 8.0;
+    }
     let player_label = {
         if cfg!(feature = "embedded-player") {
             Some("libmpv".to_string())
@@ -424,7 +503,7 @@ pub fn render(
         }
 
         let inner_w = (grid_rect.width() - PAGE_MARGIN * 2.0 - 12.0).max(320.0);
-        let cols = Canvas::responsive_cols(inner_w, 260.0, GRID_GUTTER, 2, 4);
+        let cols = Canvas::responsive_cols(inner_w, 210.0, GRID_GUTTER, 2, 6);
         let card_w = ((inner_w - GRID_GUTTER * (cols as f32 - 1.0)) / cols as f32).max(200.0);
         state.livetv.grid_cols = cols;
         let preview_h = ((card_w - 20.0) * 9.0 / 16.0).round().clamp(96.0, 172.0);

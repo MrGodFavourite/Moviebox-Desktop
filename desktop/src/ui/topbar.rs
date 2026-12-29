@@ -45,7 +45,8 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> (UiIntent, 
         hovered_any = true;
     }
     canvas.draw_panel(painter, brand_rect, theme::RADIUS_CARD, theme::PRIMARY, None);
-    painter.text(brand_rect.center(), Align2::CENTER_CENTER, "M", theme::font_bold(20.0), theme::ON_PRIMARY);
+    // Logo mark: a play glyph on the accent tile.
+    crate::ui::icons::draw_play(painter, brand_rect.center(), 18.0, theme::ON_PRIMARY);
     if brand_resp.clicked() {
         if state.screen == Screen::Details {
             state.previous_screen = Screen::Home;

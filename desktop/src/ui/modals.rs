@@ -132,94 +132,182 @@ pub fn render(ui: &mut Ui, canvas: &Canvas, state: &mut AppState) -> UiIntent {
 fn render_settings(ui: &mut Ui, state: &mut AppState) -> UiIntent {
     let mut intent = UiIntent::None;
 
-    section_heading(ui, "Playback & Storage");
-    ui.horizontal_wrapped(|ui| {
-        if action_btn(
-            ui,
-            &format!("Player: {}", state.modals.selected_player),
-            false,
-        ) {
+    settings_card(ui, "Playback & Storage", |ui| {
+        let player = state.modals.selected_player.clone();
+        if setting_row(ui, "Default player", &player, "Change") {
             intent = UiIntent::OpenModal(ActiveModal::PlayerPicker);
         }
-        if action_btn(ui, "Download Folder", false) {
+        if setting_row(ui, "Download folder", "Where downloads are saved", "Change") {
             intent = UiIntent::OpenModal(ActiveModal::DownloadFolder);
         }
-        if action_btn(ui, "Open Downloads", false) {
+        if setting_row(ui, "Downloads", "Show your saved files", "Open") {
             intent = UiIntent::OpenDownloadFolder;
         }
-        if action_btn(
-            ui,
-            if state.is_fullscreen {
-                "Exit Fullscreen (F11)"
-            } else {
-                "Fullscreen (F11)"
-            },
-            false,
-        ) {
+        let mut full = state.is_fullscreen;
+        if toggle_row(ui, "Fullscreen", "Shortcut: F11", &mut full) {
             intent = UiIntent::ToggleFullscreen;
         }
     });
 
-    ui.add_space(16.0);
-    section_heading(ui, "Enabled Providers");
-    ui.spacing_mut().icon_width = 18.0;
-    ui.spacing_mut().interact_size.y = 26.0;
-    ui.style_mut().override_font_id = Some(theme::font_medium(13.5));
-    let mut changed = false;
-    changed |= ui
-        .checkbox(&mut state.config.moviebox_enabled, "MovieBox")
-        .changed();
-    changed |= ui
-        .checkbox(&mut state.config.fourkhdhub_enabled, "4KHDHub")
-        .changed();
-    changed |= ui
-        .checkbox(&mut state.config.dramachi_enabled, "Dramachi")
-        .changed();
-    changed |= ui
-        .checkbox(&mut state.config.mxplayer_enabled, "MX Player")
-        .changed();
-    changed |= ui
-        .checkbox(&mut state.config.addons_enabled, "Stremio Addons")
-        .changed();
-    changed |= ui
-        .checkbox(&mut state.config.bdix_circleftp_enabled, "CircleFTP (BDIX)")
-        .changed();
-    changed |= ui
-        .checkbox(&mut state.config.bdix_dhakaflix_enabled, "DhakaFlix (BDIX)")
-        .changed();
-    if changed {
-        intent = UiIntent::SaveConfig;
-    }
-    ui.style_mut().override_font_id = None;
+    settings_card(ui, "Providers", |ui| {
+        let c = &mut state.config;
+        let mut changed = false;
+        changed |= toggle_row(ui, "MovieBox", "Movies and series", &mut c.moviebox_enabled);
+        changed |= toggle_row(
+            ui,
+            "4KHDHub",
+            "High quality files",
+            &mut c.fourkhdhub_enabled,
+        );
+        changed |= toggle_row(ui, "Dramachi", "Asian drama", &mut c.dramachi_enabled);
+        changed |= toggle_row(ui, "MX Player", "Free catalogue", &mut c.mxplayer_enabled);
+        changed |= toggle_row(
+            ui,
+            "Stremio Addons",
+            "Your installed addons",
+            &mut c.addons_enabled,
+        );
+        changed |= toggle_row(
+            ui,
+            "CircleFTP (BDIX)",
+            "BDIX networks only",
+            &mut c.bdix_circleftp_enabled,
+        );
+        changed |= toggle_row(
+            ui,
+            "DhakaFlix (BDIX)",
+            "BDIX networks only",
+            &mut c.bdix_dhakaflix_enabled,
+        );
+        if changed {
+            intent = UiIntent::SaveConfig;
+        }
+    });
 
-    ui.add_space(16.0);
-    section_heading(ui, "Network, Addons & Maintenance");
-    ui.horizontal_wrapped(|ui| {
-        if action_btn(ui, "Addons & Sources", false) {
+    settings_card(ui, "Network & Addons", |ui| {
+        if setting_row(
+            ui,
+            "Addons & sources",
+            "Add, remove or set up from phone",
+            "Manage",
+        ) {
             intent = UiIntent::OpenModal(ActiveModal::Addons);
         }
-        if action_btn(
-            ui,
-            &format!("DNS-over-HTTPS ({})", state.modals.doh_provider),
-            false,
-        ) {
+        let doh = state.modals.doh_provider.clone();
+        if setting_row(ui, "DNS-over-HTTPS", &doh, "Change") {
             intent = UiIntent::OpenModal(ActiveModal::DohSettings);
         }
-        if action_btn(ui, "Backup User Data", false) {
+    });
+
+    settings_card(ui, "Maintenance", |ui| {
+        if setting_row(
+            ui,
+            "Back up user data",
+            "Save a copy of your data",
+            "Back up",
+        ) {
             intent = UiIntent::BackupDataNow;
         }
-        if confirm_btn(ui, state, "restore", "Restore Backup") {
-            intent = UiIntent::RestoreDataNow;
-        }
-        if action_btn(ui, "Diagnostics / Self-Test", false) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Restore from backup")
+                    .font(theme::font_medium(14.0))
+                    .color(theme::ON_SURFACE),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if confirm_btn(ui, state, "restore", "Restore Backup") {
+                    intent = UiIntent::RestoreDataNow;
+                }
+            });
+        });
+        if setting_row(ui, "Diagnostics", "Run a self-test", "Run") {
             intent = UiIntent::RunDiagnostics;
         }
-        if action_btn(ui, "Check for Updates", false) {
+        if setting_row(ui, "Updates", "Check GitHub releases", "Check") {
             intent = UiIntent::CheckForUpdates;
         }
     });
 
     intent
+}
+
+fn settings_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    section_heading(ui, title);
+    egui::Frame::new()
+        .fill(theme::SURFACE_CONTAINER_LOW)
+        .corner_radius(theme::corner_radius(theme::RADIUS_CARD))
+        .inner_margin(egui::Margin::symmetric(16, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            body(ui);
+        });
+    ui.add_space(16.0);
+}
+
+fn row_text(ui: &mut Ui, title: &str, detail: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(
+            egui::RichText::new(title)
+                .font(theme::font_medium(14.0))
+                .color(theme::ON_SURFACE),
+        );
+        ui.label(
+            egui::RichText::new(detail)
+                .font(theme::font_regular(12.5))
+                .color(theme::ON_SURFACE_VARIANT),
+        );
+    });
+}
+
+/// A labelled row with one button on the right.
+fn setting_row(ui: &mut Ui, title: &str, detail: &str, button: &str) -> bool {
+    ui.horizontal(|ui| {
+        row_text(ui, title, detail);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            action_btn(ui, button, false)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A labelled on/off switch. Tab focuses it; Space or Enter flips it.
+fn toggle_row(ui: &mut Ui, title: &str, detail: &str, on: &mut bool) -> bool {
+    ui.horizontal(|ui| {
+        row_text(ui, title, detail);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::click());
+            if resp.clicked() {
+                *on = !*on;
+                resp.mark_changed();
+            }
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, title)
+            });
+            let t = ui.ctx().animate_bool(resp.id, *on);
+            let track = if *on {
+                theme::PRIMARY
+            } else {
+                theme::SURFACE_CONTAINER_HIGHEST
+            };
+            let p = ui.painter();
+            p.rect_filled(rect, theme::corner_radius(13.0), track);
+            let x = egui::lerp((rect.left() + 13.0)..=(rect.right() - 13.0), t);
+            p.circle_filled(egui::pos2(x, rect.center().y), 10.0, theme::ON_SURFACE);
+            if resp.has_focus() {
+                p.circle_stroke(
+                    egui::pos2(x, rect.center().y),
+                    12.0,
+                    Stroke::new(2.0, theme::PRIMARY_BRIGHT),
+                );
+            }
+            resp.changed()
+        })
+        .inner
+    })
+    .inner
 }
 
 fn render_addons(ui: &mut Ui, state: &mut AppState) -> UiIntent {
