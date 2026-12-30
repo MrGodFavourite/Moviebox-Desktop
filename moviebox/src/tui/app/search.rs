@@ -190,6 +190,7 @@ impl App {
                 "4khdhub" | "4khd" => Some(crate::providers::models::ProviderKind::FourKHdHub),
                 "dramachi" => Some(crate::providers::models::ProviderKind::Dramachi),
                 "mxplayer" | "mx" => Some(crate::providers::models::ProviderKind::MxPlayer),
+                "anifam" => Some(crate::providers::models::ProviderKind::AniFam),
                 "addons" | "addon" => Some(crate::providers::models::ProviderKind::Addons),
                 _ => None,
             };

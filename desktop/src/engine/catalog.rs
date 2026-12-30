@@ -212,6 +212,14 @@ pub async fn fetch_home(
                 .map_err(|e| e.user_message(provider));
             listing_event(req, provider, "MX Player", result)
         }
+        ProviderKind::AniFam => {
+            let result = service
+                .anifam_client
+                .home()
+                .await
+                .map_err(|e| e.user_message(provider));
+            listing_event(req, provider, "AniFam", result)
+        }
         other => EngineEvent::HomeLoaded {
             req,
             provider: other,

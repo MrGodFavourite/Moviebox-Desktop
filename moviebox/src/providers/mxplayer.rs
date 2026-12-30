@@ -14,6 +14,7 @@ const API: &str = "https://api.mxplayer.in/v1/web";
 const CDN: &str = "https://d3sgzbosmwirao.cloudfront.net";
 const SITE: &str = "https://www.mxplayer.in";
 const HOME_TAB: &str = "/home/tab/87c3ddc974dcf12294e9412bec44b097";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
 /// Ids are "type~id". Search results are kept for titles and posters.
 #[derive(Clone, Default)]
@@ -44,13 +45,35 @@ fn poster(v: &Value) -> Option<String> {
     text(best, "url").map(|u| absolute(&u))
 }
 
-fn stream_url(stream: &Value) -> Option<String> {
-    ["/hls/high", "/hls/base", "/hls/main", "/thirdParty/hlsUrl", "/altBalaji/hlsUrl",
-     "/mxplay/hls/high", "/dash/high", "/dash/base", "/thirdParty/dashUrl"]
-        .iter()
-        .filter_map(|p| stream.pointer(p)?.as_str())
-        .find(|s| !s.is_empty())
-        .map(absolute)
+/// Playable URLs, HLS first. DASH is kept so there is a second choice.
+fn stream_urls(stream: &Value) -> Vec<(&'static str, String)> {
+    let first = |paths: &[&str]| {
+        paths
+            .iter()
+            .filter_map(|p| stream.pointer(p)?.as_str())
+            .find(|s| !s.is_empty() && *s != "null")
+            .map(absolute)
+    };
+    let hls = first(&[
+        "/hls/high",
+        "/hls/base",
+        "/hls/main",
+        "/thirdParty/hlsUrl",
+        "/altBalaji/hlsUrl",
+        "/mxplay/hls/high",
+    ]);
+    let dash = first(&[
+        "/dash/high",
+        "/dash/base",
+        "/dash/main",
+        "/thirdParty/dashUrl",
+        "/altBalaji/dashUrl",
+        "/mxplay/dash/high",
+    ]);
+    [("HLS", hls), ("DASH", dash)]
+        .into_iter()
+        .filter_map(|(kind, url)| Some((kind, url?)))
+        .collect()
 }
 
 async fn call(path: &str, query: &[(&str, &str)], post: bool) -> Result<Value, ProviderError> {
@@ -72,6 +95,7 @@ async fn call(path: &str, query: &[(&str, &str)], post: bool) -> Result<Value, P
     };
     let fail = |e: reqwest::Error| ProviderError::Unavailable(format!("MX Player: {e}"));
     let body = request
+        .header("User-Agent", USER_AGENT)
         .header("Referer", format!("{SITE}/"))
         .header("Origin", SITE)
         .send()
@@ -107,6 +131,13 @@ async fn episodes(season_id: &str) -> Result<Vec<Value>, ProviderError> {
     Ok(all)
 }
 
+/// The first number in a title such as "Season 2".
+fn number_in(title: &str) -> Option<usize> {
+    title
+        .split(|c: char| !c.is_ascii_digit())
+        .find_map(|part| part.parse().ok())
+}
+
 /// (season number, season id)
 async fn seasons(kind: &str, id: &str) -> Result<Vec<(usize, String)>, ProviderError> {
     if kind == "season" {
@@ -119,7 +150,12 @@ async fn seasons(kind: &str, id: &str) -> Result<Vec<(usize, String)>, ProviderE
         .flatten()
         .enumerate()
         .filter_map(|(i, s)| {
-            let number = s["seasonNo"].as_u64().map_or(i + 1, |n| n as usize);
+            let number = s["seasonNo"]
+                .as_u64()
+                .or_else(|| s["season_no"].as_u64())
+                .map(|n| n as usize)
+                .or_else(|| number_in(s["title"].as_str()?))
+                .unwrap_or(i + 1);
             Some((number.max(1), text(s, "id")?))
         })
         .collect();
@@ -132,7 +168,7 @@ fn number_of(episode: &Value, index: usize) -> usize {
 }
 
 fn is_show(kind: &str) -> bool {
-    matches!(kind, "tvshow" | "season")
+    matches!(kind, "tvshow" | "season" | "show" | "series")
 }
 
 impl MxPlayerClient {
@@ -168,22 +204,44 @@ impl MxPlayerClient {
         out
     }
 
-    /// Movies and shows from the sections of MX Player's web home tab.
+    /// Movies and shows from the first pages of MX Player's web home tab.
     pub async fn home(&self) -> Result<Vec<CatalogItem>, ProviderError> {
-        let data = call(HOME_TAB, &[("pageSize", "50")], false).await?;
-        let items = data["sections"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|section| section["items"].as_array().into_iter().flatten())
-            .filter(|item| {
-                matches!(
-                    item["type"].as_str(),
-                    Some("movie" | "tvshow" | "season")
-                )
-            })
-            .collect();
-        Ok(self.catalog(items))
+        let mut found: Vec<Value> = Vec::new();
+        let mut next = String::new();
+        for _ in 0..3 {
+            let extra: Vec<(String, String)> = reqwest::Url::parse(&format!("{SITE}/?{next}"))
+                .map(|u| u.query_pairs().into_owned().collect())
+                .unwrap_or_default();
+            let mut query: Vec<(&str, &str)> = Vec::new();
+            if !extra.iter().any(|(k, _)| k == "pageSize") {
+                query.push(("pageSize", "20"));
+            }
+            query.extend(extra.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            let data = match call(HOME_TAB, &query, false).await {
+                Ok(data) => data,
+                // Keep what earlier pages returned.
+                Err(_) if !found.is_empty() => break,
+                Err(e) => return Err(e),
+            };
+            found.extend(
+                data["sections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|section| section["items"].as_array().into_iter().flatten())
+                    .filter(|item| {
+                        item["type"]
+                            .as_str()
+                            .is_some_and(|t| t == "movie" || is_show(t))
+                    })
+                    .cloned(),
+            );
+            match text(&data, "next") {
+                Some(n) if n != next => next = n,
+                _ => break,
+            }
+        }
+        Ok(self.catalog(found.iter().collect()))
     }
 }
 
@@ -236,6 +294,18 @@ impl Provider for MxPlayerClient {
                         .collect(),
                 });
             }
+            // Some shows list no season, only a first video.
+            if list.is_empty() && item["firstVideo"].is_object() {
+                list.push(Season {
+                    number: 1,
+                    episodes: vec![Episode {
+                        season: 1,
+                        number: 1,
+                        title: text(&item["firstVideo"], "title"),
+                        overview: None,
+                    }],
+                });
+            }
         }
         Ok(MediaDetails {
             id: ProviderMediaId { provider: ProviderKind::MxPlayer, value: value.to_string() },
@@ -273,31 +343,36 @@ impl ReleaseProvider for MxPlayerClient {
         let (kind, id) = value.split_once('~').unwrap_or(("movie", value));
         let video = if is_show(kind) {
             let list = seasons(kind, id).await?;
-            let Some((_, season_id)) = list.iter().find(|s| s.0 == season.max(1)) else {
-                return Ok(Vec::new());
-            };
-            let found = episodes(season_id).await?;
-            found
-                .into_iter()
-                .enumerate()
-                .find(|(i, e)| number_of(e, *i) == episode.max(1))
-                .map(|(_, e)| e)
-                .unwrap_or_default()
+            if list.is_empty() && season <= 1 && episode <= 1 {
+                let data = call("/detail/video", &[("type", kind), ("id", id)], false).await?;
+                data["firstVideo"].clone()
+            } else {
+                let Some((_, season_id)) = list.iter().find(|s| s.0 == season.max(1)) else {
+                    return Ok(Vec::new());
+                };
+                let found = episodes(season_id).await?;
+                found
+                    .into_iter()
+                    .enumerate()
+                    .find(|(i, e)| number_of(e, *i) == episode.max(1))
+                    .map(|(_, e)| e)
+                    .unwrap_or_default()
+            }
         } else {
             call("/detail/video", &[("type", kind), ("id", id)], false).await?
         };
-        let mut url = stream_url(&video["stream"]);
-        if url.is_none()
+        let mut urls = stream_urls(&video["stream"]);
+        if urls.is_empty()
             && let (Some(t), Some(i)) = (text(&video, "type"), text(&video, "id"))
         {
             let full = call("/detail/video", &[("type", &t), ("id", &i)], false).await?;
-            url = stream_url(&full["stream"]);
+            urls = stream_urls(&full["stream"]);
         }
-        Ok(url
+        Ok(urls
             .into_iter()
-            .map(|resolver_url| Release {
+            .map(|(format, resolver_url)| Release {
                 provider: ProviderKind::MxPlayer,
-                filename: "MX Player Auto".into(),
+                filename: format!("MX Player {format}"),
                 quality: Some("Auto".into()),
                 codec: None,
                 language: None,
@@ -305,9 +380,12 @@ impl ReleaseProvider for MxPlayerClient {
                 season: (season > 0).then_some(season),
                 episode: (episode > 0).then_some(episode),
                 mirrors: vec![SourceMirror {
-                    label: "MX Player CDN".into(),
+                    label: format!("MX Player {format}"),
                     resolver_url,
-                    headers: vec![("Referer".into(), format!("{SITE}/"))],
+                    headers: vec![
+                        ("Referer".into(), format!("{SITE}/")),
+                        ("User-Agent".into(), USER_AGENT.into()),
+                    ],
                     direct_file: true,
                 }],
                 resource_id: None,

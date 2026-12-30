@@ -938,6 +938,7 @@ impl App {
                     || self.current_subject_provider() == ProviderKind::Addons
                     || self.current_subject_provider() == ProviderKind::Dramachi
                     || self.current_subject_provider() == ProviderKind::MxPlayer
+                    || self.current_subject_provider() == ProviderKind::AniFam
                     || self.current_subject_provider().is_bdix()
                 {
                     if let Some(release) = self.get_selected_release() {
@@ -1018,6 +1019,7 @@ impl App {
                         let client = if release.provider == ProviderKind::Addons
                             || release.provider == ProviderKind::Dramachi
                             || release.provider == ProviderKind::MxPlayer
+                            || release.provider == ProviderKind::AniFam
                             || release.provider == ProviderKind::BdixCircleFtp
                             || release.provider == ProviderKind::BdixDhakaFlix
                         {

@@ -169,6 +169,7 @@ pub fn provider_origin_tag(provider: ProviderKind) -> &'static str {
         ProviderKind::Addons => "[Addon]",
         ProviderKind::Dramachi => "[Dramachi]",
         ProviderKind::MxPlayer => "[MX]",
+        ProviderKind::AniFam => "[AniFam]",
     }
 }
 
@@ -192,6 +193,7 @@ pub fn provider_badge_span<'a>(
             ProviderKind::Addons => theme.accent,
             ProviderKind::Dramachi => theme.rosewater,
             ProviderKind::MxPlayer => theme.rosewater,
+            ProviderKind::AniFam => theme.teal,
         };
         Span::styled(tag, style)
     }

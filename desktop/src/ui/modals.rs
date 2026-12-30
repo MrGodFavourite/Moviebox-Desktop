@@ -161,6 +161,7 @@ fn render_settings(ui: &mut Ui, state: &mut AppState) -> UiIntent {
         );
         changed |= toggle_row(ui, "Dramachi", "Asian drama", &mut c.dramachi_enabled);
         changed |= toggle_row(ui, "MX Player", "Free catalogue", &mut c.mxplayer_enabled);
+        changed |= toggle_row(ui, "AniFam", "Anime, sub and dub", &mut c.anifam_enabled);
         changed |= toggle_row(
             ui,
             "Stremio Addons",

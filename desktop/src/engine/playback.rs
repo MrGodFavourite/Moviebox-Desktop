@@ -64,6 +64,11 @@ where
             .episode_streams(subject_id, season, episode)
             .await
             .map_err(|e| e.user_message(provider))?,
+        ProviderKind::AniFam => service
+            .anifam_client
+            .episode_streams(subject_id, season, episode)
+            .await
+            .map_err(|e| e.user_message(provider))?,
         ProviderKind::BdixCircleFtp => service
             .circleftp_client
             .episode_streams(subject_id, season, episode)
@@ -190,6 +195,18 @@ pub async fn resolve_release(
         .map_err(|e| format!("Torrent error: {e}"))?;
         source.url = prepared;
     }
+
+    // AniFam subtitles belong to the chosen stream.
+    let own_subtitles = if release.provider == ProviderKind::AniFam {
+        service.anifam_client.subtitles_for(&source.url)
+    } else {
+        Vec::new()
+    };
+    let subtitles = if own_subtitles.is_empty() {
+        subtitles
+    } else {
+        own_subtitles.as_slice()
+    };
 
     // Download the best English (or first) subtitle to a local file for playback.
     if intent == ResolutionIntent::Playback && source.subtitle.is_none() && !subtitles.is_empty() {

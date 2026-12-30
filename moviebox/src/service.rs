@@ -18,6 +18,7 @@ pub struct MovieBoxService {
     pub addon_client: crate::providers::addons::AddonClient,
     pub dramachi_client: crate::providers::dramachi::DramachiClient,
     pub mx_client: crate::providers::mxplayer::MxPlayerClient,
+    pub anifam_client: crate::providers::anifam::AniFamClient,
     pub http_client: reqwest::Client,
 }
 
@@ -39,6 +40,7 @@ impl MovieBoxService {
             addon_client: crate::providers::addons::AddonClient::new(),
             dramachi_client: crate::providers::dramachi::DramachiClient::new(),
             mx_client: Default::default(),
+            anifam_client: Default::default(),
             http_client,
         }
     }
@@ -60,6 +62,7 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::capabilities(&self.addon_client),
             ProviderKind::Dramachi => Provider::capabilities(&self.dramachi_client),
             ProviderKind::MxPlayer => Provider::capabilities(&self.mx_client),
+            ProviderKind::AniFam => Provider::capabilities(&self.anifam_client),
         }
     }
 
@@ -95,6 +98,7 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::search(&self.addon_client, query, page).await,
             ProviderKind::Dramachi => Provider::search(&self.dramachi_client, query, page).await,
             ProviderKind::MxPlayer => Provider::search(&self.mx_client, query, page).await,
+            ProviderKind::AniFam => Provider::search(&self.anifam_client, query, page).await,
         }
     }
 
@@ -273,6 +277,7 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::details(&self.addon_client, subject_id).await,
             ProviderKind::Dramachi => Provider::details(&self.dramachi_client, subject_id).await,
             ProviderKind::MxPlayer => Provider::details(&self.mx_client, subject_id).await,
+            ProviderKind::AniFam => Provider::details(&self.anifam_client, subject_id).await,
         }
     }
 

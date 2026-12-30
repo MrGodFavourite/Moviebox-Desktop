@@ -80,6 +80,7 @@ impl HomeFilter {
             Self::Anime => {
                 let lower = card.title.to_ascii_lowercase();
                 card.provider == ProviderKind::Dramachi
+                    || card.provider == ProviderKind::AniFam
                     || lower.contains("anime")
                     || lower.contains("shingeki")
                     || lower.contains("jujutsu")

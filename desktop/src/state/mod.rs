@@ -234,6 +234,9 @@ impl AppState {
         if self.config.mxplayer_enabled {
             out.push(ProviderKind::MxPlayer);
         }
+        if self.config.anifam_enabled {
+            out.push(ProviderKind::AniFam);
+        }
         if self.config.addons_enabled {
             out.push(ProviderKind::Addons);
         }
