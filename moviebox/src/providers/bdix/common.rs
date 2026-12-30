@@ -20,18 +20,7 @@ pub fn detect_audio_language(text: &str) -> Option<String> {
 }
 
 pub fn detect_resolution(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    if lower.contains("2160p") || lower.contains("4k") {
-        Some("4K".to_string())
-    } else if lower.contains("1080p") {
-        Some("1080p".to_string())
-    } else if lower.contains("720p") {
-        Some("720p".to_string())
-    } else if lower.contains("480p") {
-        Some("480p".to_string())
-    } else {
-        None
-    }
+    crate::providers::addons::adapter::parse_quality(text).map(|q| if q == "2160p" { "4K".to_string() } else { q })
 }
 
 pub fn detect_codec(text: &str) -> Option<String> {

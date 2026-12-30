@@ -2,7 +2,6 @@
 //! stream filter bar (Source, Quality, Language), and stream list.
 
 use moviebox_tui::providers::models::{MediaDetails, ProviderKind, Release, SubtitleOption};
-use moviebox_tui::tui::widgets::extract_nuvio_badges;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
@@ -21,66 +20,8 @@ impl FilterKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QuickChip {
-    #[default]
-    All,
-    Uhd4k,
-    FullHd,
-    DolbyVision,
-    Atmos,
-}
-
-impl QuickChip {
-    pub const ALL: [Self; 5] = [
-        Self::All,
-        Self::Uhd4k,
-        Self::FullHd,
-        Self::DolbyVision,
-        Self::Atmos,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Uhd4k => "4K (2160p)",
-            Self::FullHd => "1080p",
-            Self::DolbyVision => "Dolby Vision",
-            Self::Atmos => "Atmos",
-        }
-    }
-
-    pub fn matches(self, rel: &Release) -> bool {
-        let lower_name = rel.filename.to_ascii_lowercase();
-        let lower_src = rel.source_label().to_ascii_lowercase();
-        match self {
-            Self::All => true,
-            Self::Uhd4k => rel.resolution_i64() >= 2160 || lower_name.contains("2160"),
-            Self::FullHd => rel.resolution_i64() == 1080 || lower_name.contains("1080"),
-            Self::DolbyVision => {
-                let b = extract_nuvio_badges(rel);
-                b.hdr.is_some_and(|h| {
-                    h.to_ascii_lowercase().contains("dv")
-                        || h.to_ascii_lowercase().contains("vision")
-                }) || lower_name.contains("dolby vision")
-                    || lower_name.contains(".dv.")
-                    || lower_name.contains("dovi")
-                    || lower_src.contains("dv")
-            }
-            Self::Atmos => {
-                let b = extract_nuvio_badges(rel);
-                b.audio
-                    .is_some_and(|a| a.to_ascii_lowercase().contains("atmos"))
-                    || lower_name.contains("atmos")
-                    || lower_src.contains("atmos")
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamFilter {
-    pub quick: QuickChip,
     pub source: Option<String>,
     pub quality: Option<String>,
     pub language: Option<String>,
@@ -92,7 +33,6 @@ impl StreamFilter {
     }
 
     pub fn clear(&mut self) {
-        self.quick = QuickChip::All;
         self.source = None;
         self.quality = None;
         self.language = None;
@@ -233,9 +173,6 @@ impl DetailsState {
     }
 
     pub fn stream_matches_filter(&self, rel: &Release, ignore: Option<FilterKind>) -> bool {
-        if !self.filter.quick.matches(rel) {
-            return false;
-        }
         if ignore != Some(FilterKind::Source) {
             if let Some(src) = &self.filter.source {
                 if !source_keys(rel).iter().any(|k| k.eq_ignore_ascii_case(src)) {

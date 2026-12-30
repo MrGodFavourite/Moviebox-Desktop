@@ -397,22 +397,8 @@ fn parse_season_episode(value: &str) -> Option<(usize, usize)> {
 }
 
 fn detect_quality(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("2160p")
-        || lower.contains("2160")
-        || lower.contains("4k")
-        || lower.contains("uhd")
-    {
-        Some("2160p".to_string())
-    } else if lower.contains("1080p") || lower.contains("1080") || lower.contains("fhd") {
-        Some("1080p".to_string())
-    } else if lower.contains("720p") || lower.contains("720") || lower.contains("hd") {
-        Some("720p".to_string())
-    } else if lower.contains("480p") || lower.contains("480") || lower.contains("sd") {
-        Some("480p".to_string())
-    } else {
-        None
-    }
+    // Whole words only, so the "4kHdHub.Com" suffix is not read as 4K.
+    crate::providers::addons::adapter::parse_quality(value)
 }
 
 fn detect_codec(value: &str) -> Option<String> {

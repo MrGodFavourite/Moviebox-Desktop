@@ -436,7 +436,7 @@ pub fn render(
             });
         }
         grid_rect.min.x = side.max.x - PAGE_MARGIN + 8.0;
-        grid_rect.max.x = panel.min.x + PAGE_MARGIN - 8.0;
+        grid_rect.max.x = panel.min.x - 8.0;
     }
     let player_label = {
         if cfg!(feature = "embedded-player") {

@@ -3,7 +3,6 @@
 //! 6-column 2:3 Trending / Library poster grid, and compact 28px footer.
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use moviebox_tui::providers::models::ProviderKind;
 
 use crate::media::images::ImageCache;
 use crate::state::home::{HomeCard, HomeFilter, RowKind};
@@ -1009,10 +1008,8 @@ fn infer_quality_badge(card: &HomeCard) -> Option<&'static str> {
     let lower = card.title.to_ascii_lowercase();
     if lower.contains("hdr") || lower.contains("dolby vision") {
         Some("HDR")
-    } else if card.provider == ProviderKind::FourKHdHub
-        || lower.contains("4k")
-        || lower.contains("2160")
-        || lower.contains("uhd")
+    } else if moviebox_tui::providers::addons::adapter::parse_quality(&card.title).as_deref()
+        == Some("2160p")
     {
         Some("4K")
     } else {

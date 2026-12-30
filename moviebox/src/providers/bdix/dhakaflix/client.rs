@@ -56,15 +56,11 @@ fn parse_title_and_year(raw_title: &str) -> (String, Option<String>) {
 }
 
 fn quality_score(name: &str) -> u8 {
-    let lower = name.to_lowercase();
-    if lower.contains("2160p") || lower.contains("4k") {
-        3
-    } else if lower.contains("1080p") {
-        2
-    } else if lower.contains("720p") {
-        1
-    } else {
-        0
+    match crate::providers::addons::adapter::parse_quality(name).as_deref() {
+        Some("2160p") => 3,
+        Some("1080p") => 2,
+        Some("720p") => 1,
+        _ => 0,
     }
 }
 

@@ -10,7 +10,7 @@ use moviebox_tui::tui::widgets::extract_nuvio_badges;
 
 use crate::media::images::ImageCache;
 use crate::platform::format_bytes;
-use crate::state::details::{DetailsZone, FilterKind, QuickChip, quality_bucket};
+use crate::state::details::{DetailsZone, FilterKind, quality_bucket};
 use crate::state::settings::ActiveModal;
 use crate::state::{AppState, UiIntent};
 use crate::ui::canvas::Canvas;
@@ -322,6 +322,7 @@ pub fn render(
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(side_rect), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("det_sidebar_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let sw = side_w - 14.0;
@@ -927,90 +928,10 @@ pub fn render(
         }
     }
 
-    // --- Inline Quality / Codec Filter Chip Bar + Source/Language Dropdowns ---
+    // --- Source / Quality / Language dropdowns ---
     let chip_bar_h = 34.0;
     let chip_cy = cur_y + chip_bar_h * 0.5;
-    let mut cx = rx;
     let chip_font = theme::font_medium(12.0);
-    for chip in QuickChip::ALL {
-        let label = chip.label();
-        let tw = ui
-            .painter()
-            .layout_no_wrap(label.to_owned(), chip_font.clone(), theme::ON_SURFACE)
-            .size()
-            .x;
-        let w = tw + 22.0;
-        let rect = Rect::from_min_size(Pos2::new(cx, chip_cy - 13.0), Vec2::new(w, 26.0));
-        let resp = ui.interact(
-            rect,
-            ui.id().with(("det_qchip", chip as u8)),
-            Sense::click(),
-        );
-        if resp.hovered() {
-            hovered_interactive = true;
-        }
-        let is_on = chip == det_state.filter.quick
-            && (chip != QuickChip::All || !det_state.filter.is_active());
-        let p = ui.painter();
-        canvas.draw_panel(
-            p,
-            rect,
-            theme::RADIUS_PILL,
-            if is_on || resp.hovered() {
-                theme::SURFACE_CONTAINER_HIGH
-            } else {
-                theme::SURFACE_CONTAINER
-            },
-            Some((
-                1.0,
-                if is_on {
-                    theme::PRIMARY
-                } else if resp.hovered() {
-                    theme::OUTLINE
-                } else {
-                    theme::OUTLINE_VARIANT
-                },
-            )),
-        );
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            chip_font.clone(),
-            if is_on {
-                theme::PRIMARY
-            } else if resp.hovered() {
-                theme::ON_SURFACE
-            } else {
-                theme::ON_SURFACE_VARIANT
-            },
-        );
-        if resp.clicked() {
-            if chip == QuickChip::All {
-                intent = UiIntent::ClearStreamFilters;
-            } else if let Some(ds) = state.details.as_mut() {
-                ds.filter.quick = chip;
-                ds.stream_index = 0;
-                ui.ctx().request_repaint();
-            }
-        }
-        cx += w + 6.0;
-    }
-
-    // Right-aligned Source & Language filter dropdown pills (preserves addon/language filtering)
-    let chips_w: f32 = QuickChip::ALL
-        .iter()
-        .map(|c| {
-            ui.painter()
-                .layout_no_wrap(c.label().to_owned(), chip_font.clone(), theme::ON_SURFACE)
-                .size()
-                .x
-                + 28.0
-        })
-        .sum();
-    // Three dropdowns need roughly 390px beside the chips.
-    let wrap = chips_w + 480.0 > rw;
-    let drop_cy = if wrap { chip_cy + 32.0 } else { chip_cy };
     let drops_w: f32 = [
         ("Source", det_state.filter.source.as_deref()),
         ("Quality", det_state.filter.quality.as_deref()),
@@ -1023,7 +944,8 @@ pub fn render(
         (galley.size().x + 24.0).min(170.0)
     })
     .sum();
-    let mut fx = if wrap { rx + drops_w + 12.0 } else { rx + rw };
+    // Laid out right to left, so start at the right end of a left-aligned row.
+    let mut fx = rx + drops_w + 12.0;
     for (fi, kind) in [
         FilterKind::Language,
         FilterKind::Quality,
@@ -1045,7 +967,7 @@ pub fn render(
             .x
             + 24.0)
             .min(170.0);
-        let rect = Rect::from_min_size(Pos2::new(fx - w, drop_cy - 13.0), Vec2::new(w, 26.0));
+        let rect = Rect::from_min_size(Pos2::new(fx - w, chip_cy - 13.0), Vec2::new(w, 26.0));
         let resp = ui.interact(rect, ui.id().with(("det_adv_f", fi)), Sense::click());
         if resp.hovered() {
             hovered_interactive = true;
@@ -1101,7 +1023,7 @@ pub fn render(
         }
         fx -= w + 6.0;
     }
-    cur_y += chip_bar_h + 10.0 + if wrap { 32.0 } else { 0.0 };
+    cur_y += chip_bar_h + 10.0;
 
     // Optional expanded Source / Language filter tray
     if let Some(open_kind) = det_state.open_filter {

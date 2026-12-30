@@ -219,29 +219,8 @@ pub fn extract_resolution(title: &str, quality: Option<&str>) -> Option<i64> {
         }
     }
 
-    let title_lower = title.to_ascii_lowercase();
-    if title_lower.contains("2160p")
-        || title_lower.contains("2160")
-        || title_lower.contains("4k")
-        || title_lower.contains("uhd")
-    {
-        Some(2160)
-    } else if title_lower.contains("1080p")
-        || title_lower.contains("1080")
-        || title_lower.contains("fhd")
-    {
-        Some(1080)
-    } else if title_lower.contains("720p") || title_lower.contains("720") {
-        Some(720)
-    } else if title_lower.contains("480p") || title_lower.contains("480") {
-        Some(480)
-    } else if title_lower.contains("576p") || title_lower.contains("576") {
-        Some(576)
-    } else if title_lower.contains("360p") || title_lower.contains("360") {
-        Some(360)
-    } else {
-        None
-    }
+    crate::providers::addons::adapter::parse_quality(title)
+        .and_then(|q| q.trim_end_matches('p').parse().ok())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -252,21 +231,29 @@ pub struct MediaTags {
     pub source: Option<&'static str>,
 }
 
+/// (Dolby Vision, HDR) markers in an already lowercased release name.
+fn dv_hdr_words(lower: &str) -> (bool, bool) {
+    let mut dv = lower.contains("dolby vision")
+        || lower.contains("dolby.vision")
+        || lower.contains("dolbyvision");
+    let mut hdr = false;
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        dv |= matches!(word, "dv" | "dovi" | "dvhdr" | "hdrdv");
+        hdr |= word.starts_with("hdr10") || matches!(word, "hdr" | "dvhdr" | "hdrdv");
+    }
+    (dv, hdr)
+}
+
 pub fn extract_media_tags(title: &str, codec_name: &str) -> MediaTags {
     let lower_title = title.to_ascii_lowercase();
     let lower_codec = codec_name.to_ascii_lowercase();
 
+    let (has_dv, has_hdr) = dv_hdr_words(&lower_title);
     let hdr = if lower_title.contains("hdr10+") || lower_title.contains("hdr10plus") {
         Some("HDR10+")
-    } else if lower_title.contains("dovi")
-        || lower_title.contains("dolby vision")
-        || lower_title.contains("dolbyvision")
-        || lower_title.contains(".dv.")
-        || lower_title.contains(" dv ")
-        || lower_title.contains("-dv")
-    {
+    } else if has_dv {
         Some("DV")
-    } else if lower_title.contains("hdr") {
+    } else if has_hdr {
         Some("HDR")
     } else {
         None
@@ -467,19 +454,11 @@ pub fn extract_nuvio_badges(release: &crate::providers::models::Release) -> Nuvi
 
     let base_tags = extract_media_tags(&combined, codec_hint);
 
-    let hdr = if lower.contains("dolby vision")
-        || lower.contains("dolbyvision")
-        || lower.contains("dovi")
-        || lower.contains("dv+hdr")
-        || lower.contains("hdr+dv")
-        || lower.contains(".dv.")
-        || lower.contains(" dv ")
-        || lower.contains("-dv")
-        || lower.contains("|dv")
-    {
+    let (has_dv, has_hdr) = dv_hdr_words(&lower);
+    let hdr = if has_dv {
         if lower.contains("hdr10+") || lower.contains("hdr10plus") {
             Some("DV·HDR10+")
-        } else if lower.contains("hdr") {
+        } else if has_hdr {
             Some("DV·HDR")
         } else {
             Some("DV")

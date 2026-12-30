@@ -178,14 +178,18 @@ pub fn parse_quality(text: &str) -> Option<String> {
         .iter()
         .enumerate()
         .any(|(i, w)| *w == "HD" && (i == 0 || words[i - 1] != "DTS"));
-    let quality = if has(&["2160P"]) {
+    let quality = if has(&["2160P", "2160"]) {
         "2160p"
-    } else if has(&["1080P", "1080I"]) {
+    } else if has(&["1080P", "1080I", "1080"]) {
         "1080p"
-    } else if has(&["720P"]) {
+    } else if has(&["720P", "720"]) {
         "720p"
+    } else if has(&["576P"]) {
+        "576p"
     } else if has(&["480P"]) {
         "480p"
+    } else if has(&["360P"]) {
+        "360p"
     } else if has(&["4K", "UHD"]) {
         "2160p"
     } else if has(&["FHD", "FULLHD"]) {
