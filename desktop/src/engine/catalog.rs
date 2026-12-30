@@ -2,7 +2,7 @@
 
 use moviebox_tui::favorites::FavoritesManager;
 use moviebox_tui::history::HistoryManager;
-use moviebox_tui::providers::models::{MediaType, ProviderKind};
+use moviebox_tui::providers::models::{CatalogItem, MediaType, ProviderError, ProviderKind};
 use moviebox_tui::service::MovieBoxService;
 
 use crate::engine::EngineEvent;
@@ -186,11 +186,78 @@ pub async fn fetch_home(
                 },
             }
         }
+        ProviderKind::FourKHdHub => {
+            let result = match service.fourk_client.as_ref() {
+                Some(client) => client
+                    .latest()
+                    .await
+                    .map_err(|e| ProviderError::from(e).user_message(provider)),
+                None => Err("4KHDHub client unavailable".to_string()),
+            };
+            listing_event(req, provider, "Latest on 4KHDHub", result)
+        }
+        ProviderKind::Dramachi => {
+            let result = service
+                .dramachi_client
+                .browse()
+                .await
+                .map_err(|e| ProviderError::from(e).user_message(provider));
+            listing_event(req, provider, "Browse Dramachi", result)
+        }
+        ProviderKind::MxPlayer => {
+            let result = service
+                .mx_client
+                .home()
+                .await
+                .map_err(|e| e.user_message(provider));
+            listing_event(req, provider, "MX Player", result)
+        }
         other => EngineEvent::HomeLoaded {
             req,
             provider: other,
             title: format!("{} — Press M or / to search", other.label()),
             cards: Vec::new(),
+        },
+    }
+}
+
+fn listing_event(
+    req: u64,
+    provider: ProviderKind,
+    title: &str,
+    result: Result<Vec<CatalogItem>, String>,
+) -> EngineEvent {
+    match result {
+        Ok(items) if !items.is_empty() => EngineEvent::HomeLoaded {
+            req,
+            provider,
+            title: title.to_string(),
+            cards: items
+                .into_iter()
+                .map(|item| HomeCard {
+                    id: item.id.value,
+                    provider: item.id.provider,
+                    title: item.title,
+                    year: item.year.unwrap_or_default(),
+                    duration: None,
+                    rating: None,
+                    media_type: item.media_type,
+                    poster_url: item.poster_url,
+                    season: 0,
+                    episode: if item.media_type == MediaType::Series { 1 } else { 0 },
+                    progress: None,
+                })
+                .collect(),
+        },
+        Ok(_) => EngineEvent::HomeFailed {
+            req,
+            provider,
+            error: format!("{} returned no titles. Press / to search.", provider.label()),
+        },
+        Err(error) => EngineEvent::HomeFailed {
+            req,
+            provider,
+            error,
         },
     }
 }

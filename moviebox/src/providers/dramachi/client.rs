@@ -167,6 +167,34 @@ impl DramachiClient {
         Ok(results)
     }
 
+    /// Home catalogue. The API has no known listing call, so this merges a few
+    /// broad searches and shows the newest years first.
+    pub async fn browse(&self) -> Result<Vec<CatalogItem>, DramachiError> {
+        let (a, b, c) = tokio::join!(
+            self.search("love", 1),
+            self.search("the", 1),
+            self.search("my", 1)
+        );
+        let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::new();
+        let mut error = None;
+        for result in [a, b, c] {
+            match result {
+                Ok(found) => items.extend(
+                    found
+                        .into_iter()
+                        .filter(|item| seen.insert(item.id.value.clone())),
+                ),
+                Err(err) => error = Some(err),
+            }
+        }
+        if let (true, Some(err)) = (items.is_empty(), error) {
+            return Err(err);
+        }
+        items.sort_by(|x, y| y.year.cmp(&x.year));
+        Ok(items)
+    }
+
     pub async fn details(&self, id: &str) -> Result<MediaDetails, DramachiError> {
         let (title_id, target_dub_rip) = match id.split_once("::") {
             Some((t_id, rip)) => (t_id.trim(), Some(rip.trim())),

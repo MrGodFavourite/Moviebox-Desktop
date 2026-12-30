@@ -13,6 +13,7 @@ use super::{Provider, ProviderCapabilities, ReleaseProvider};
 const API: &str = "https://api.mxplayer.in/v1/web";
 const CDN: &str = "https://d3sgzbosmwirao.cloudfront.net";
 const SITE: &str = "https://www.mxplayer.in";
+const HOME_TAB: &str = "/home/tab/87c3ddc974dcf12294e9412bec44b097";
 
 /// Ids are "type~id". Search results are kept for titles and posters.
 #[derive(Clone, Default)]
@@ -134,6 +135,58 @@ fn is_show(kind: &str) -> bool {
     matches!(kind, "tvshow" | "season")
 }
 
+impl MxPlayerClient {
+    fn catalog(&self, items: Vec<&Value>) -> Vec<CatalogItem> {
+        let mut out: Vec<CatalogItem> = Vec::new();
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for item in items {
+            let (Some(id), Some(title)) = (text(item, "id"), text(item, "title")) else {
+                continue;
+            };
+            let kind = text(item, "type").unwrap_or_else(|| "movie".into()).to_lowercase();
+            let value = format!("{kind}~{id}");
+            if poster(item).is_none() || out.iter().any(|o| o.id.value == value) {
+                continue;
+            }
+            seen.insert(value.clone(), item.clone());
+            out.push(CatalogItem {
+                id: ProviderMediaId {
+                    provider: ProviderKind::MxPlayer,
+                    value,
+                },
+                title,
+                media_type: if is_show(&kind) {
+                    MediaType::Series
+                } else {
+                    MediaType::Movie
+                },
+                year: text(item, "releaseDate").and_then(|d| d.get(..4).map(str::to_string)),
+                poster_url: poster(item),
+                season_count: None,
+            });
+        }
+        out
+    }
+
+    /// Movies and shows from the sections of MX Player's web home tab.
+    pub async fn home(&self) -> Result<Vec<CatalogItem>, ProviderError> {
+        let data = call(HOME_TAB, &[("pageSize", "50")], false).await?;
+        let items = data["sections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|section| section["items"].as_array().into_iter().flatten())
+            .filter(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("movie" | "tvshow" | "season")
+                )
+            })
+            .collect();
+        Ok(self.catalog(items))
+    }
+}
+
 impl Provider for MxPlayerClient {
     fn id(&self) -> ProviderKind {
         ProviderKind::MxPlayer
@@ -155,26 +208,7 @@ impl Provider for MxPlayerClient {
         for section in data["sections"].as_array().into_iter().flatten() {
             items.extend(section["items"].as_array().into_iter().flatten());
         }
-        let mut out: Vec<CatalogItem> = Vec::new();
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        for item in items {
-            let (Some(id), Some(title)) = (text(item, "id"), text(item, "title")) else { continue };
-            let kind = text(item, "type").unwrap_or_else(|| "movie".into()).to_lowercase();
-            let value = format!("{kind}~{id}");
-            if poster(item).is_none() || out.iter().any(|o| o.id.value == value) {
-                continue;
-            }
-            seen.insert(value.clone(), item.clone());
-            out.push(CatalogItem {
-                id: ProviderMediaId { provider: ProviderKind::MxPlayer, value },
-                title,
-                media_type: if is_show(&kind) { MediaType::Series } else { MediaType::Movie },
-                year: text(item, "releaseDate").and_then(|d| d.get(..4).map(str::to_string)),
-                poster_url: poster(item),
-                season_count: None,
-            });
-        }
-        Ok(out)
+        Ok(self.catalog(items))
     }
 
     async fn details(&self, value: &str) -> Result<MediaDetails, ProviderError> {
