@@ -1,5 +1,5 @@
 //! Embedded Live TV player session: resolve -> play -> auto re-resolve on drops, plus the
-//! full-window video view with auto-hiding controls and keyboard zapping.
+//! full-window video view with auto-hiding controls and volume shortcuts.
 
 use std::time::{Duration, Instant};
 
@@ -31,8 +31,6 @@ pub struct EmbedSession {
 
 enum Action {
     Stop,
-    Prev,
-    Next,
     Pause,
     Mute,
     Volume(i64),
@@ -72,21 +70,6 @@ impl MovieBoxApp {
         self.embed = None;
         if let Some(p) = self.embedded.as_mut() {
             p.stop();
-        }
-    }
-
-    /// Switch to the previous/next channel of the current (filtered) list.
-    fn zap_embedded(&mut self, delta: isize) {
-        let filtered = self.state.livetv.filtered_indices();
-        if filtered.is_empty() {
-            return;
-        }
-        let next = (self.state.livetv.focused_index as isize + delta)
-            .rem_euclid(filtered.len() as isize) as usize;
-        self.state.livetv.focused_index = next;
-        self.state.livetv.scroll_to_focus = true;
-        if let Some(ch) = self.state.livetv.channels.get(filtered[next]).cloned() {
-            self.start_embedded(ch);
         }
     }
 
@@ -190,7 +173,9 @@ impl MovieBoxApp {
         let mut actions = Vec::new();
         let mut touched = false;
         ctx.input(|i| {
+            let wheel = i.raw_scroll_delta.y;
             touched = i.pointer.delta() != egui::Vec2::ZERO
+                || wheel != 0.0
                 || i.events
                     .iter()
                     .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }));
@@ -209,17 +194,12 @@ impl MovieBoxApp {
             if i.key_pressed(Key::R) {
                 actions.push(Action::Retry);
             }
-            if i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::PageUp) {
-                actions.push(Action::Prev);
-            }
-            if i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::PageDown) {
-                actions.push(Action::Next);
-            }
-            if i.key_pressed(Key::ArrowLeft) {
-                actions.push(Action::Volume(-5));
-            }
-            if i.key_pressed(Key::ArrowRight) {
+            // Volume: Up/Down arrows or the mouse wheel.
+            if i.key_pressed(Key::ArrowUp) || wheel > 0.0 {
                 actions.push(Action::Volume(5));
+            }
+            if i.key_pressed(Key::ArrowDown) || wheel < 0.0 {
+                actions.push(Action::Volume(-5));
             }
         });
         if touched {
@@ -235,8 +215,6 @@ impl MovieBoxApp {
     fn apply_embedded_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Stop => self.stop_embedded(),
-            Action::Prev => self.zap_embedded(-1),
-            Action::Next => self.zap_embedded(1),
             Action::Pause => {
                 if let Some(p) = self.embedded.as_mut() {
                     p.toggle_pause();
@@ -249,6 +227,10 @@ impl MovieBoxApp {
             }
             Action::Volume(delta) => {
                 if let Some(p) = self.embedded.as_mut() {
+                    // Turning the volume up should also unmute.
+                    if delta > 0 && p.is_muted() {
+                        p.toggle_mute();
+                    }
                     p.set_volume(p.volume() + delta);
                 }
             }
@@ -353,12 +335,6 @@ impl MovieBoxApp {
                         .font(theme::font_bold(20.0))
                         .color(theme::TEXT_WHITE),
                 );
-                child.add_space(10.0);
-                child.label(
-                    egui::RichText::new("● LIVE")
-                        .size(14.0)
-                        .color(theme::LIVE_RED),
-                );
                 if height > 0 {
                     child.add_space(10.0);
                     child.label(
@@ -367,72 +343,78 @@ impl MovieBoxApp {
                             .color(theme::TEXT_MUTED),
                     );
                 }
+                if r.width() > 900.0 {
+                    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "↑ ↓ Volume  ·  Space Pause  ·  M Mute  ·  F Fullscreen  ·  Esc Back",
+                            )
+                            .size(13.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+                }
             });
 
-        // Bottom bar: transport + volume.
-        let dock_w = (rect.width() - 48.0).clamp(360.0, 760.0);
+        // Bottom bar: one row. Play and volume on the left, LIVE and fullscreen on the right.
         egui::Area::new("embed_bottom".into())
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(rect.center().x - dock_w / 2.0, rect.max.y - 152.0))
+            .fixed_pos(egui::pos2(rect.min.x, rect.max.y - 96.0))
             .show(&ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_black_alpha(215))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(28)))
-                    .corner_radius(theme::corner_radius(20.0))
-                    .inner_margin(egui::Margin::symmetric(20, 16))
-                    .show(ui, |ui| {
-                        ui.set_width(dock_w - 40.0);
-                        glass_controls(ui);
+                let (r, _) =
+                    ui.allocate_exact_size(egui::vec2(rect.width(), 96.0), egui::Sense::hover());
+                scrim(ui.painter(), r, 0, 225);
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(r.shrink2(egui::vec2(24.0, 18.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                glass_controls(&mut row);
 
-                        // Row 1: transport, centred.
-                        ui.horizontal(|ui| {
-                            ui.add_space(((ui.available_width() - 320.0) / 2.0).max(0.0));
-                            if ui.button("⏮ Prev").clicked() {
-                                action = Some(Action::Prev);
-                            }
-                            let play = egui::Button::new(
-                                egui::RichText::new(if paused { "▶ Play" } else { "⏸ Pause" })
-                                    .color(theme::ON_PRIMARY),
-                            )
-                            .fill(theme::PRIMARY)
-                            .min_size(egui::vec2(120.0, 44.0));
-                            if ui.add(play).clicked() {
-                                action = Some(Action::Pause);
-                            }
-                            if ui.button("Next ⏭").clicked() {
-                                action = Some(Action::Next);
-                            }
-                        });
-                        ui.add_space(6.0);
+                let play = egui::Button::new(
+                    egui::RichText::new(if paused { "▶ Play" } else { "⏸ Pause" })
+                        .color(theme::ON_PRIMARY),
+                )
+                .fill(theme::PRIMARY)
+                .min_size(egui::vec2(110.0, 40.0));
+                if row.add(play).clicked() {
+                    action = Some(Action::Pause);
+                }
+                row.add_space(16.0);
+                let mute = egui::Button::new(if muted { "Unmute" } else { "Mute" })
+                    .min_size(egui::vec2(88.0, 36.0));
+                if row.add(mute).clicked() {
+                    action = Some(Action::Mute);
+                }
+                row.add_space(8.0);
+                if let Some(v) = volume_bar(&mut row, if muted { 0 } else { volume }) {
+                    action = Some(Action::Volume(v - volume));
+                }
+                row.add_space(8.0);
+                row.label(
+                    egui::RichText::new(if muted {
+                        "Muted".to_string()
+                    } else {
+                        format!("{volume}%")
+                    })
+                    .size(15.0)
+                    .color(theme::TEXT_WHITE),
+                );
 
-                        // Row 2: volume on the left, window actions on the right.
-                        ui.horizontal(|ui| {
-                            if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() {
-                                action = Some(Action::Mute);
-                            }
-                            let mut vol = volume as f32;
-                            if ui
-                                .add(egui::Slider::new(&mut vol, 0.0..=130.0).show_value(false))
-                                .changed()
-                            {
-                                action = Some(Action::Volume((vol as i64) - volume));
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("{volume}%")).color(theme::TEXT_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Fullscreen").clicked() {
-                                        action = Some(Action::Fullscreen);
-                                    }
-                                    if failed && ui.button("Retry").clicked() {
-                                        action = Some(Action::Retry);
-                                    }
-                                },
-                            );
-                        });
-                    });
+                row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Fullscreen").clicked() {
+                        action = Some(Action::Fullscreen);
+                    }
+                    if failed && ui.button("Retry").clicked() {
+                        action = Some(Action::Retry);
+                    }
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("● LIVE")
+                            .size(14.0)
+                            .color(theme::LIVE_RED),
+                    );
+                });
             });
 
         if let Some(a) = action {
@@ -442,6 +424,26 @@ impl MovieBoxApp {
             self.apply_embedded_action(&ctx, a);
         }
     }
+}
+
+/// Volume bar (0-130) with a clearly filled part. Returns the new value on click or drag.
+fn volume_bar(ui: &mut egui::Ui, volume: i64) -> Option<i64> {
+    let (r, resp) =
+        ui.allocate_exact_size(egui::vec2(160.0, 36.0), egui::Sense::click_and_drag());
+    let track = egui::Rect::from_center_size(r.center(), egui::vec2(r.width(), 6.0));
+    let x = track.left() + track.width() * (volume as f32 / 130.0).clamp(0.0, 1.0);
+    let filled = egui::Rect::from_min_max(track.min, egui::pos2(x, track.max.y));
+    let painter = ui.painter();
+    painter.rect_filled(track, 3.0, Color32::from_white_alpha(60));
+    painter.rect_filled(filled, 3.0, theme::PRIMARY);
+    painter.circle_filled(egui::pos2(x, track.center().y), 8.0, Color32::WHITE);
+
+    if !(resp.clicked() || resp.dragged()) {
+        return None;
+    }
+    let pos = resp.interact_pointer_pos()?;
+    let part = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+    Some((part * 130.0).round() as i64)
 }
 
 /// Vertical black fade behind the player controls, so video stays visible.
@@ -465,7 +467,6 @@ fn glass_controls(ui: &mut egui::Ui) {
     let style = ui.style_mut();
     style.spacing.button_padding = egui::vec2(16.0, 9.0);
     style.spacing.interact_size.y = 36.0;
-    style.spacing.slider_width = 130.0;
     let w = &mut style.visuals.widgets;
     for (state, alpha) in [(&mut w.inactive, 22), (&mut w.hovered, 48), (&mut w.active, 70)] {
         state.weak_bg_fill = Color32::from_white_alpha(alpha);
@@ -473,5 +474,4 @@ fn glass_controls(ui: &mut egui::Ui) {
         state.bg_stroke = egui::Stroke::NONE;
         state.corner_radius = theme::corner_radius(theme::RADIUS_PILL);
     }
-    style.visuals.selection.bg_fill = theme::PRIMARY;
 }
